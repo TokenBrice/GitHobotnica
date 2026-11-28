@@ -655,6 +655,39 @@ pub(super) fn paint_history_author_node(
     );
 }
 
+/// An author's picture over their disc, `inset` inside its edge, once the
+/// image has loaded; until then, and when it cannot load, the disc's
+/// initials show.
+fn paint_history_avatar(
+    disc: Bounds<Pixels>,
+    uri: &SharedString,
+    inset: Pixels,
+    backdrop: gpui::Rgba,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let resource = gpui::Resource::Uri(gpui::SharedUri::from(uri.clone()));
+    let Some(Ok(image)) = window.use_asset::<gpui::ImgResourceLoader>(&resource, cx) else {
+        return;
+    };
+    let side = (disc.size.width.min(disc.size.height) - inset * 2.0).max(px(0.0));
+    let bounds = Bounds::new(
+        point(disc.center().x - side * 0.5, disc.center().y - side * 0.5),
+        size(side, side),
+    );
+    // Opaque under the picture, so initials never show through a transparent one.
+    super::history_shapes::paint_disc(bounds, backdrop, window);
+    let _ = window.paint_image(
+        bounds,
+        bounds,
+        gpui::Corners::all(side * 0.5),
+        0.0,
+        image,
+        0,
+        false,
+    );
+}
+
 fn paint_author_initials(
     bounds: Bounds<Pixels>,
     author: &HistoryAuthorVm,
@@ -1876,7 +1909,9 @@ pub(super) fn history_commit_row_canvas(
             } else {
                 0.0
             };
+            // A row with a picture keeps its full disc, as every row's does.
             let initials_reveal = if author_run_interior
+                && annotation.avatar.is_none()
                 && branch_chips.is_empty()
                 && tag_names.is_empty()
                 && connect_from_top_col.is_none()
@@ -2341,6 +2376,28 @@ pub(super) fn history_commit_row_canvas(
                 );
             }
 
+            if let (Some(avatar), Some(node_bounds)) = (annotation.avatar.as_ref(), graph_node)
+                && initials_reveal > 0.5
+            {
+                let ring = super::history_node::ring_width(scale, window.scale_factor());
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: graph_bounds,
+                        ..Default::default()
+                    }),
+                    |window| {
+                        paint_history_avatar(
+                            node_bounds,
+                            avatar,
+                            ring,
+                            row_visual.background,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+            }
+
             paint_history_ref_chips(&refs, window, cx);
 
             let summary_text_bounds = if branch_names == HistoryBranchNamesMode::Inline {
@@ -2399,6 +2456,42 @@ pub(super) fn history_commit_row_canvas(
                         );
                     },
                 );
+                // An annotator's detail, quieter, in the width the summary leaves.
+                if let Some(detail) = annotation.detail.as_ref() {
+                    let left = summary_text_bounds.left() + shaped.width + sm_font * 0.75;
+                    let available = summary_text_bounds.right() - left;
+                    if available > sm_font * 4.0 {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = FxHasher::default();
+                        detail.hash(&mut hasher);
+                        let detail_line = shape_truncated_line_cached(
+                            window,
+                            &base_style,
+                            sm_font,
+                            detail,
+                            hasher.finish(),
+                            available,
+                            theme.colors.foreground.secondary,
+                            None,
+                        );
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: summary_text_bounds,
+                                ..Default::default()
+                            }),
+                            |window| {
+                                let _ = detail_line.paint(
+                                    point(left, center_y(sm_line_height)),
+                                    sm_line_height,
+                                    gpui::TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        );
+                    }
+                }
             }
 
             // Hover regions resolved during paint and read by the shared move
@@ -2434,6 +2527,16 @@ pub(super) fn history_commit_row_canvas(
                         1.0,
                         window,
                     );
+                    if let Some(uri) = annotation.avatar.as_ref() {
+                        paint_history_avatar(
+                            avatar,
+                            uri,
+                            px(0.0),
+                            row_visual.background,
+                            window,
+                            cx,
+                        );
+                    }
                 }
 
                 // Signature badge, parked at the trailing edge of the author

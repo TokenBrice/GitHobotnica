@@ -87,6 +87,13 @@ pub struct HistoryRowAnnotation {
     pub leading: Vec<RowMark>,
     pub trailing: Vec<RowMark>,
     pub range: Option<HistoryRangeMark>,
+    /// A picture of the commit's author, by URI, drawn in its graph node (or
+    /// the Author column's disc) once loaded. Initials show until then, and
+    /// when it cannot load. A node with a picture is drawn full size.
+    pub avatar: Option<SharedString>,
+    /// Quieter text after the commit's summary, such as the rest of its
+    /// message, in whatever width the summary leaves.
+    pub detail: Option<SharedString>,
 }
 
 impl Default for HistoryRowAnnotation {
@@ -96,6 +103,8 @@ impl Default for HistoryRowAnnotation {
             leading: Vec::new(),
             trailing: Vec::new(),
             range: None,
+            avatar: None,
+            detail: None,
         }
     }
 }
@@ -120,6 +129,16 @@ impl HistoryRowAnnotation {
 
     pub fn with_range(mut self, range: HistoryRangeMark) -> Self {
         self.range = Some(range);
+        self
+    }
+
+    pub fn with_avatar(mut self, uri: impl Into<SharedString>) -> Self {
+        self.avatar = Some(uri.into());
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 }

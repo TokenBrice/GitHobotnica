@@ -128,6 +128,12 @@ impl HistoryView {
                         result.trailing = next.trailing;
                     }
                     result.range = next.range.or(result.range);
+                    if next.avatar.is_some() {
+                        result.avatar = next.avatar;
+                    }
+                    if next.detail.is_some() {
+                        result.detail = next.detail;
+                    }
                 }
             }
             let mut cache = providers.cache.borrow_mut();

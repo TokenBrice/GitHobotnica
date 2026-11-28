@@ -10,5 +10,10 @@ Copyright (C) 2026 the GitHobotnica contributors
 GitHobotnica is a modified version of GitComet. Modified in November 2026 to
 add GitHub pull requests, reviews, checks and issues: crates/githobotnica and
 crates/githobotnica-github, plus the workspace manifest entries that build
-them. These modifications are licensed under the same AGPL-3.0-only terms.
+them. Also modified in November 2026 so History rows can show an author's
+picture and more of a commit's message, supplied by extensions:
+crates/gitcomet-extension-api/src/annotations.rs,
+crates/gitcomet-ui-gpui/src/view/panes/history/annotations.rs and
+crates/gitcomet-ui-gpui/src/view/rows/history_canvas.rs.
+These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.
