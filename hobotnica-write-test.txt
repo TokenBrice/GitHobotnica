@@ -1,0 +1,5 @@
+GitHobotnica write-path test file
+line two
+line three
+line four
+line five
