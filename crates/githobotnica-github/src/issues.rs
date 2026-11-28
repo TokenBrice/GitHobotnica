@@ -1,0 +1,642 @@
+//! The Issues view: the repository's issues, and the one picked with its
+//! conversation.
+
+use crate::api::{IssueDetail, IssueFilter, IssueSummary, login};
+use crate::github::{Account, GitHub, github, spawn_work};
+use crate::remotes::{GitHubRemote, github_remotes};
+use crate::router::Open;
+use crate::ui::{self, Load};
+use crate::util::ago;
+use gitcomet_extension_api::{MarkdownView, RepositoryViewContext, StateSubscription};
+use gitcomet_ui_kit::components::{Button, ButtonStyle, TextInput};
+use gitcomet_ui_kit::gpui::prelude::*;
+use gitcomet_ui_kit::gpui::{
+    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, WeakEntity, Window, div,
+    px,
+};
+use gitcomet_ui_kit::theme::AppTheme;
+
+pub struct IssuesView {
+    context: RepositoryViewContext,
+    github: Entity<GitHub>,
+    remotes: Vec<GitHubRemote>,
+    remote: usize,
+    filter: IssueFilter,
+    list: Load<Vec<IssueSummary>>,
+    request: u64,
+    selected: Option<u64>,
+    detail: Option<Entity<IssueDetailView>>,
+    _github: Subscription,
+    _remotes: Option<StateSubscription>,
+}
+
+impl IssuesView {
+    pub fn new(context: RepositoryViewContext, cx: &mut Context<Self>) -> Self {
+        let github = github(cx);
+        let observe = cx.observe(&github, |this, _, cx| {
+            if matches!(this.list, Load::Idle | Load::Failed(_)) {
+                this.load(cx);
+            }
+            cx.notify();
+        });
+        let repo_id = context.repository.repo_id();
+        let remotes = context
+            .window
+            .state(cx)
+            .map(|state| github_remotes(&state, repo_id))
+            .unwrap_or_default();
+        let view = cx.weak_entity();
+        let watch = context
+            .window
+            .observe_selected(
+                move |state| github_remotes(state, repo_id),
+                move |_, remotes, cx| {
+                    let remotes = remotes.clone();
+                    let _ = view.update(cx, |this, cx| {
+                        let current = this.remote().map(|remote| remote.remote.clone());
+                        this.remotes = remotes;
+                        this.remote = current
+                            .and_then(|name| {
+                                this.remotes.iter().position(|remote| remote.remote == name)
+                            })
+                            .unwrap_or(0);
+                        this.load(cx);
+                    });
+                },
+                cx,
+            )
+            .ok();
+        let mut this = Self {
+            context,
+            github,
+            remotes,
+            remote: 0,
+            filter: IssueFilter::Open,
+            list: Load::Idle,
+            request: 0,
+            selected: None,
+            detail: None,
+            _github: observe,
+            _remotes: watch,
+        };
+        let pending =
+            crate::router::register_issues(&this.context.repository, cx.weak_entity(), cx);
+        this.load(cx);
+        if let Some(open) = pending {
+            this.open(open, cx);
+        }
+        this
+    }
+
+    fn remote(&self) -> Option<&GitHubRemote> {
+        self.remotes.get(self.remote)
+    }
+
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        let client = self.github.read(cx).client();
+        let (Some(client), Some(remote)) = (client, self.remote().cloned()) else {
+            self.list = Load::Idle;
+            cx.notify();
+            return;
+        };
+        self.request += 1;
+        let request = self.request;
+        let filter = self.filter;
+        self.list = Load::Loading;
+        cx.notify();
+        spawn_work(
+            cx,
+            move || client.search_issues(&remote.repo, filter),
+            move |this, result, cx| {
+                if this.request != request {
+                    return;
+                }
+                this.list = match result {
+                    Ok(issues) => Load::Ready(issues),
+                    Err(error) => Load::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            },
+        );
+    }
+
+    fn set_remote(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.remote != index && index < self.remotes.len() {
+            self.remote = index;
+            self.selected = None;
+            self.detail = None;
+            self.load(cx);
+        }
+    }
+
+    pub fn open(&mut self, open: Open, cx: &mut Context<Self>) {
+        if let Some(name) = &open.remote
+            && let Some(index) = self
+                .remotes
+                .iter()
+                .position(|remote| &remote.remote == name)
+        {
+            self.set_remote(index, cx);
+        }
+        let Some(remote) = self.remote().cloned() else {
+            return;
+        };
+        self.selected = Some(open.number);
+        let context = self.context.clone();
+        let owner = cx.weak_entity();
+        self.detail =
+            Some(cx.new(|cx| IssueDetailView::new(context, remote, open.number, owner, cx)));
+        cx.notify();
+    }
+
+    fn header(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let remotes = (self.remotes.len() > 1).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(self.remotes.iter().enumerate().map(|(index, remote)| {
+                    Button::new(
+                        SharedString::from(format!("gh-issues-remote-{index}")),
+                        format!("{} · {}", remote.remote, remote.repo.slug()),
+                    )
+                    .selected(index == self.remote)
+                    .on_click(theme, cx, move |this, _, _, cx| this.set_remote(index, cx))
+                }))
+        });
+        let filters = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(IssueFilter::ALL.into_iter().map(|filter| {
+                Button::new(
+                    SharedString::from(format!("gh-issues-filter-{filter:?}")),
+                    filter.label(),
+                )
+                .selected(filter == self.filter)
+                .on_click(theme, cx, move |this, _, _, cx| {
+                    if this.filter != filter {
+                        this.filter = filter;
+                        this.load(cx);
+                    }
+                })
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(theme.colors.stroke.subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(
+                        match self.remote() {
+                            Some(remote) => remote.repo.slug(),
+                            None => "Issues".to_string(),
+                        },
+                    ))
+                    .child(
+                        Button::new("gh-issues-new", "New")
+                            .style(ButtonStyle::Filled)
+                            .disabled(self.remote().is_none())
+                            .on_click(theme, cx, |this, _, _, cx| {
+                                if let Some(remote) = this.remote().cloned() {
+                                    crate::dialogs::new_issue(
+                                        &this.context.window,
+                                        &this.context.repository,
+                                        remote,
+                                        cx,
+                                    );
+                                }
+                            }),
+                    )
+                    .child(Button::new("gh-issues-refresh", "Refresh").on_click(
+                        theme,
+                        cx,
+                        |this, _, _, cx| this.load(cx),
+                    )),
+            )
+            .children(remotes)
+            .child(filters)
+            .into_any_element()
+    }
+
+    fn row(&self, issue: &IssueSummary, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let number = issue.number;
+        let selected = self.selected == Some(number);
+        let (icon, color, _) = ui::issue_state(theme, &issue.state);
+        let hover = theme.colors.interaction.hover_background;
+        let selected_background = theme.colors.interaction.selected_background;
+        let secondary = theme.colors.foreground.secondary;
+        let comments = issue.comments.total_count;
+        div()
+            .id(SharedString::from(format!("gh-issue-{number}")))
+            .flex()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.colors.stroke.subtle)
+            .cursor_pointer()
+            .when(selected, |row| row.bg(selected_background))
+            .hover_style(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open(
+                    Open {
+                        remote: None,
+                        number,
+                    },
+                    cx,
+                )
+            }))
+            .child(div().pt(px(2.0)).child(ui::icon(icon, color, 14.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().truncate().child(issue.title.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(theme.ui_text(11.0))
+                            .text_color(secondary)
+                            .child(format!(
+                                "#{number} · {} · {}",
+                                login(&issue.author),
+                                ago(&issue.updated_at)
+                            ))
+                            .when(comments > 0, |meta| {
+                                meta.child(ui::icon(ui::ICON_COMMENT, secondary, 11.0))
+                                    .child(comments.to_string())
+                            })
+                            .children(
+                                issue
+                                    .labels
+                                    .iter()
+                                    .map(|label| ui::label_pill(theme, &label.name, &label.color)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn list(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        match self.github.read(cx).account.clone() {
+            Account::Checking => {
+                return ui::empty(theme, "Connecting to GitHub…").into_any_element();
+            }
+            Account::SignedOut(reason) => {
+                return div()
+                    .p_3()
+                    .child(ui::muted(theme, reason))
+                    .into_any_element();
+            }
+            Account::SignedIn { .. } => {}
+        }
+        if self.remotes.is_empty() {
+            return ui::empty(theme, "This repository has no remote on github.com.")
+                .into_any_element();
+        }
+        match &self.list {
+            Load::Idle | Load::Loading => ui::empty(theme, "Loading issues…").into_any_element(),
+            Load::Failed(error) => div()
+                .p_3()
+                .child(ui::error_text(theme, error.clone()))
+                .into_any_element(),
+            Load::Ready(issues) if issues.is_empty() => {
+                ui::empty(theme, "No issues here.").into_any_element()
+            }
+            Load::Ready(issues) => {
+                let rows: Vec<AnyElement> = issues
+                    .iter()
+                    .map(|issue| self.row(issue, theme, cx))
+                    .collect();
+                div()
+                    .id("gh-issues-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+impl Render for IssuesView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.context.window.theme(cx);
+        let detail = match &self.detail {
+            Some(detail) => div().size_full().child(detail.clone()).into_any_element(),
+            None => ui::empty(theme, "Pick an issue").into_any_element(),
+        };
+        div()
+            .id("gh-issues-view")
+            .size_full()
+            .flex()
+            .text_color(theme.colors.foreground.primary)
+            .text_size(theme.ui_text(13.0))
+            .child(
+                div()
+                    .w(px(380.0))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .border_r_1()
+                    .border_color(theme.colors.stroke.subtle)
+                    .child(self.header(theme, cx))
+                    .child(div().flex_1().min_h_0().child(self.list(theme, cx))),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(detail))
+    }
+}
+
+pub struct IssueDetailView {
+    context: RepositoryViewContext,
+    github: Entity<GitHub>,
+    remote: GitHubRemote,
+    number: u64,
+    issue: Load<IssueDetail>,
+    request: u64,
+    body: Option<MarkdownView>,
+    comments: Vec<(String, String, Option<MarkdownView>)>,
+    composer: Entity<TextInput>,
+    busy: Option<SharedString>,
+    error: Option<SharedString>,
+    owner: WeakEntity<IssuesView>,
+}
+
+impl IssueDetailView {
+    fn new(
+        context: RepositoryViewContext,
+        remote: GitHubRemote,
+        number: u64,
+        owner: WeakEntity<IssuesView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            context,
+            github: github(cx),
+            remote,
+            number,
+            issue: Load::Idle,
+            request: 0,
+            body: None,
+            comments: Vec::new(),
+            composer: ui::text_input("Leave a comment", true, cx),
+            busy: None,
+            error: None,
+            owner,
+        };
+        this.load(cx);
+        this
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.github.read(cx).client() else {
+            return;
+        };
+        self.request += 1;
+        let request = self.request;
+        let repo = self.remote.repo.clone();
+        let number = self.number;
+        if self.issue.ready().is_none() {
+            self.issue = Load::Loading;
+        }
+        cx.notify();
+        spawn_work(
+            cx,
+            move || client.issue(&repo, number),
+            move |this, result, cx| {
+                if this.request != request {
+                    return;
+                }
+                match result {
+                    Ok(issue) => {
+                        let window = this.context.window.clone();
+                        this.body = ui::markdown(&window, &issue.body, cx);
+                        this.comments = issue
+                            .comments
+                            .iter()
+                            .map(|comment| {
+                                (
+                                    login(&comment.author).to_string(),
+                                    ago(&comment.created_at),
+                                    ui::markdown(&window, &comment.body, cx),
+                                )
+                            })
+                            .collect();
+                        this.issue = Load::Ready(issue);
+                    }
+                    Err(error) => this.issue = Load::Failed(error.to_string().into()),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn done(&mut self, result: crate::api::Result<()>, clear: bool, cx: &mut Context<Self>) {
+        self.busy = None;
+        match result {
+            Ok(()) => {
+                if clear {
+                    ui::set_input(&self.composer, "", cx);
+                }
+                self.load(cx);
+                let _ = self.owner.update(cx, |list, cx| list.load(cx));
+            }
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    fn comment(&mut self, cx: &mut Context<Self>) {
+        let body = ui::input_text(&self.composer, cx);
+        let Some(client) = self.github.read(cx).client() else {
+            return;
+        };
+        if body.is_empty() {
+            return;
+        }
+        let repo = self.remote.repo.clone();
+        let number = self.number;
+        self.busy = Some("Commenting…".into());
+        self.error = None;
+        cx.notify();
+        spawn_work(
+            cx,
+            move || client.comment(&repo, number, &body),
+            |this, result, cx| this.done(result, true, cx),
+        );
+    }
+
+    fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.github.read(cx).client() else {
+            return;
+        };
+        let repo = self.remote.repo.clone();
+        let number = self.number;
+        self.busy = Some(if open { "Reopening…" } else { "Closing…" }.into());
+        self.error = None;
+        cx.notify();
+        spawn_work(
+            cx,
+            move || client.set_issue_open(&repo, number, open),
+            |this, result, cx| this.done(result, false, cx),
+        );
+    }
+}
+
+impl Render for IssueDetailView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.context.window.theme(cx);
+        let root = div().size_full().flex().flex_col();
+        let issue = match &self.issue {
+            Load::Idle | Load::Loading => return root.child(ui::empty(theme, "Loading issue…")),
+            Load::Failed(error) => {
+                return root.child(div().p_3().child(ui::error_text(theme, error.clone())));
+            }
+            Load::Ready(issue) => issue.clone(),
+        };
+        let (_, color, label) = ui::issue_state(theme, &issue.state);
+        let is_open = issue.state == "OPEN";
+        let url = issue.url.clone();
+        let assignees: Vec<String> = issue
+            .assignees
+            .iter()
+            .map(|actor| actor.login.clone())
+            .collect();
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_b_1()
+            .border_color(theme.colors.stroke.subtle)
+            .child(
+                div()
+                    .text_size(theme.ui_text(17.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{} #{}", issue.title, issue.number)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .text_size(theme.ui_text(12.0))
+                    .text_color(theme.colors.foreground.secondary)
+                    .child(ui::pill(theme, label, color))
+                    .child(format!(
+                        "{} opened this {}",
+                        login(&issue.author),
+                        ago(&issue.created_at)
+                    ))
+                    .when(!assignees.is_empty(), |row| {
+                        row.child(format!("Assigned to {}", assignees.join(", ")))
+                    })
+                    .children(
+                        issue
+                            .labels
+                            .iter()
+                            .map(|label| ui::label_pill(theme, &label.name, &label.color)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(Button::new("gh-issue-open-web", "Open on GitHub").on_click(
+                        theme,
+                        cx,
+                        move |this, _, _, cx| {
+                            let _ = this.context.window.open_url(&url, cx);
+                        },
+                    ))
+                    .when(issue.viewer_can_update, |row| {
+                        row.child(
+                            Button::new(
+                                "gh-issue-state",
+                                if is_open {
+                                    "Close issue"
+                                } else {
+                                    "Reopen issue"
+                                },
+                            )
+                            .disabled(self.busy.is_some())
+                            .on_click(
+                                theme,
+                                cx,
+                                move |this, _, _, cx| this.set_open(!is_open, cx),
+                            ),
+                        )
+                    })
+                    .child(Button::new("gh-issue-refresh", "Refresh").on_click(
+                        theme,
+                        cx,
+                        |this, _, _, cx| this.load(cx),
+                    )),
+            )
+            .children(self.busy.clone().map(|busy| ui::muted(theme, busy)))
+            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
+        let comments = self.comments.iter().map(|(who, when, body)| {
+            ui::card(theme)
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .text_size(theme.ui_text(11.0))
+                        .text_color(theme.colors.foreground.secondary)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.colors.foreground.primary)
+                                .child(who.clone()),
+                        )
+                        .child(format!("· {when}")),
+                )
+                .children(body.as_ref().map(MarkdownView::view))
+        });
+        let composer = ui::card(theme).child(self.composer.clone()).child(
+            div().flex().justify_end().child(
+                Button::new("gh-issue-comment", "Comment")
+                    .style(ButtonStyle::Filled)
+                    .disabled(self.busy.is_some())
+                    .on_click(theme, cx, |this, _, _, cx| this.comment(cx)),
+            ),
+        );
+        root.child(header).child(
+            div().flex_1().min_h_0().child(
+                div()
+                    .id("gh-issue-conversation")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p_3()
+                            .max_w(px(960.0))
+                            .child(
+                                ui::card(theme)
+                                    .children(self.body.as_ref().map(MarkdownView::view)),
+                            )
+                            .children(comments)
+                            .child(composer),
+                    ),
+            ),
+        )
+    }
+}

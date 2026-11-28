@@ -2897,6 +2897,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "githobotnica"
+version = "0.1.0"
+dependencies = [
+ "gitcomet-app",
+ "gitcomet-core",
+ "githobotnica-github",
+ "rustfs-mimalloc",
+]
+
+[[package]]
+name = "githobotnica-github"
+version = "0.1.0"
+dependencies = [
+ "gitcomet-core",
+ "gitcomet-extension-api",
+ "gitcomet-state",
+ "gitcomet-ui-kit",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "gix"
 version = "0.91.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

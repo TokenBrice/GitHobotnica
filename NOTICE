@@ -3,3 +3,12 @@ Contact: info@autoexplore.ai
 
 This project is licensed under the GNU Affero General Public License Version 3
 (AGPL-3.0-only). See LICENSE-AGPL-3.0.
+
+GitHobotnica
+Copyright (C) 2026 the GitHobotnica contributors
+
+GitHobotnica is a modified version of GitComet. Modified in November 2026 to
+add GitHub pull requests, reviews, checks and issues: crates/githobotnica and
+crates/githobotnica-github, plus the workspace manifest entries that build
+them. These modifications are licensed under the same AGPL-3.0-only terms.
+GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

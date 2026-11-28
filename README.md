@@ -1,3 +1,50 @@
+# GitHobotnica
+
+GitHobotnica is [GitComet](https://github.com/Auto-Explore/GitComet) with GitHub built in: pull requests, review in the diff, checks and issues. It is a fork, not affiliated with AutoExplore Oy, and it changes no GitComet code. The GitHub support is an extension in `crates/githobotnica-github`, launched by the `githobotnica` app in `crates/githobotnica`, through GitComet's public extension API.
+
+## What it adds
+
+- **Pull requests**, a view beside History: open, mine, waiting for my review, or closed, from any of the repository's GitHub remotes (upstream, origin, …).
+- **Conversation**: the description and every comment and review, rendered as Markdown, and a box to comment.
+- **Files changed** in GitComet's own diff: review threads sit between the lines they discuss, with Reply and Resolve. Click a line number, or select lines and choose **Comment**, to post a single comment or add one to your pending review, then submit it with **Comment**, **Approve** or **Request changes**.
+- **Checks**, each with a link to its details, and **Merge** with whichever methods the repository allows.
+- **Check out** a pull request: its own branch, or `pr/<number>` for one from a fork.
+- **Create pull request** from the current branch (command palette) or from any branch's menu. The branch is pushed first when it needs to be, and a fork's pull request targets `upstream`.
+- **Issues**, a view beside Pull requests: read, comment, close or reopen, and file new ones.
+- In the status bar: the current branch's pull request and its checks; click to open it.
+
+## Signing in
+
+GitHobotnica uses the GitHub login you already have, in this order: the `GH_TOKEN` or `GITHUB_TOKEN` environment variable, the GitHub CLI (`gh auth login`), or a github.com password stored by Git's credential helper. It stores no token of its own. **Settings → GitHub** shows which login is in use.
+
+## Building
+
+```bash
+cargo build --release -p githobotnica
+./target/release/githobotnica /path/to/repository
+```
+
+The requirements are GitComet's: Rust 1.100, and Clang and mold on Linux.
+
+## Staying in sync with GitComet
+
+The extension only adds crates, so GitComet's changes merge cleanly:
+
+```bash
+git fetch upstream
+git merge upstream/dev
+```
+
+GitComet's extension API is still evolving; a merge can need small changes in `crates/githobotnica-github`.
+
+## License
+
+AGPL-3.0-only, like GitComet. See [NOTICE](NOTICE) and [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0).
+
+---
+
+*GitComet's own README follows.*
+
 
 # <img alt="GitComet logo" src="assets/gitcomet_logo.svg" width="26" /> GitComet
 

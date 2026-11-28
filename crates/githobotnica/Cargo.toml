@@ -1,0 +1,23 @@
+[package]
+name = "githobotnica"
+description = "GitHobotnica: GitComet with GitHub pull requests, reviews, checks and issues."
+version = "0.1.0"
+edition.workspace = true
+authors = ["GitHobotnica contributors"]
+license.workspace = true
+repository = "https://github.com/TokenBrice/GitHobotnica"
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gitcomet-app = { workspace = true, features = ["ui-gpui", "gix"] }
+gitcomet-core = { workspace = true }
+githobotnica-github = { path = "../githobotnica-github" }
+rustfs-mimalloc = { workspace = true }
+
+[[bin]]
+name = "githobotnica"
+path = "src/main.rs"
