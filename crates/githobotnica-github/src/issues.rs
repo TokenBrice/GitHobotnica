@@ -1,7 +1,7 @@
 //! The Issues view: the repository's issues, and the one picked with its
 //! conversation.
 
-use crate::api::{IssueDetail, IssueFilter, IssueSummary, login};
+use crate::api::{IssueDetail, IssueFilter, IssueSummary, Page, login};
 use crate::github::{Account, GitHub, github, spawn_work};
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::Open;
@@ -22,7 +22,8 @@ pub struct IssuesView {
     remotes: Vec<GitHubRemote>,
     remote: usize,
     filter: IssueFilter,
-    list: Load<Vec<IssueSummary>>,
+    list: Load<Page<IssueSummary>>,
+    loading_more: bool,
     request: u64,
     selected: Option<u64>,
     detail: Option<Entity<IssueDetailView>>,
@@ -74,6 +75,7 @@ impl IssuesView {
             filter: IssueFilter::Open,
             list: Load::Idle,
             request: 0,
+            loading_more: false,
             selected: None,
             detail: None,
             _github: observe,
@@ -103,10 +105,11 @@ impl IssuesView {
         let request = self.request;
         let filter = self.filter;
         self.list = Load::Loading;
+        self.loading_more = false;
         cx.notify();
         spawn_work(
             cx,
-            move || client.search_issues(&remote.repo, filter),
+            move || client.search_issues(&remote.repo, filter, None),
             move |this, result, cx| {
                 if this.request != request {
                     return;
@@ -120,6 +123,42 @@ impl IssuesView {
         );
     }
 
+    /// Appends the next page of the list.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        let client = self.github.read(cx).client();
+        let next = self.list.ready().and_then(|page| page.next.clone());
+        let (Some(client), Some(remote), Some(next)) = (client, self.remote().cloned(), next)
+        else {
+            return;
+        };
+        if self.loading_more {
+            return;
+        }
+        self.loading_more = true;
+        let request = self.request;
+        let filter = self.filter;
+        cx.notify();
+        spawn_work(
+            cx,
+            move || client.search_issues(&remote.repo, filter, Some(&next)),
+            move |this, result, cx| {
+                if this.request != request {
+                    return;
+                }
+                this.loading_more = false;
+                match (result, &mut this.list) {
+                    (Ok(more), Load::Ready(page)) => {
+                        page.items.extend(more.items);
+                        page.next = more.next;
+                        page.total = more.total;
+                    }
+                    (Err(error), _) => this.list = Load::Failed(error.to_string().into()),
+                    _ => {}
+                }
+                cx.notify();
+            },
+        );
+    }
     fn set_remote(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.remote != index && index < self.remotes.len() {
             self.remote = index;
@@ -290,6 +329,45 @@ impl IssuesView {
             .into_any_element()
     }
 
+    /// How much of the list is shown, and a way to show more.
+    fn footer(
+        &self,
+        page: &Page<IssueSummary>,
+        theme: AppTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = page.items.len();
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .text_size(theme.ui_text(11.0))
+            .text_color(theme.colors.foreground.secondary)
+            .child(format!("{shown} of {} issues", page.total));
+        let row = if page.next.is_some() {
+            row.child(
+                Button::new(
+                    "gh-issues-more",
+                    if self.loading_more {
+                        "Loading…"
+                    } else {
+                        "Load more"
+                    },
+                )
+                .disabled(self.loading_more)
+                .on_click(theme, cx, |this, _, _, cx| this.load_more(cx)),
+            )
+        } else if (shown as u64) < page.total {
+            row.child("GitHub lists the first 1000 only")
+        } else {
+            row
+        };
+        row.into_any_element()
+    }
+
     fn list(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
         match self.github.read(cx).account.clone() {
             Account::Checking => {
@@ -313,11 +391,13 @@ impl IssuesView {
                 .p_3()
                 .child(ui::error_text(theme, error.clone()))
                 .into_any_element(),
-            Load::Ready(issues) if issues.is_empty() => {
+            Load::Ready(issues) if issues.items.is_empty() => {
                 ui::empty(theme, "No issues here.").into_any_element()
             }
             Load::Ready(issues) => {
+                let footer = self.footer(issues, theme, cx);
                 let rows: Vec<AnyElement> = issues
+                    .items
                     .iter()
                     .map(|issue| self.row(issue, theme, cx))
                     .collect();
@@ -326,6 +406,7 @@ impl IssuesView {
                     .size_full()
                     .overflow_y_scroll()
                     .children(rows)
+                    .child(footer)
                     .into_any_element()
             }
         }

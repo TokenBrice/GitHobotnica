@@ -175,12 +175,14 @@ impl PullDetailView {
         {
             let threads = pull.review_threads.iter().cloned().collect();
             let base = pull.base_ref_name.clone();
+            let base_oid = pull.base_ref_oid.clone();
             let context = self.context.clone();
             let repo = self.remote.repo.clone();
             let number = self.number;
             let owner = cx.weak_entity();
-            self.files =
-                Some(cx.new(|cx| FilesView::new(context, repo, number, base, threads, owner, cx)));
+            self.files = Some(cx.new(|cx| {
+                FilesView::new(context, repo, number, base, base_oid, threads, owner, cx)
+            }));
         }
         cx.notify();
     }
@@ -242,6 +244,7 @@ impl PullDetailView {
                         &remote.repo,
                         number,
                         &pull.base_ref_name,
+                        &pull.base_ref_oid,
                         &token,
                     )?;
                     let branch = format!("pr/{number}");

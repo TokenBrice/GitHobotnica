@@ -80,6 +80,8 @@ pub struct FilesView {
     repo: RepoRef,
     number: u64,
     base: String,
+    /// Where the base was, for when its branch is gone.
+    base_oid: String,
     stage: Stage,
     list: Option<FileList>,
     pane: Option<DiffPane>,
@@ -101,6 +103,7 @@ impl FilesView {
         repo: RepoRef,
         number: u64,
         base: String,
+        base_oid: String,
         threads: Vec<ReviewThread>,
         owner: WeakEntity<PullDetailView>,
         cx: &mut Context<Self>,
@@ -110,6 +113,7 @@ impl FilesView {
             repo,
             number,
             base,
+            base_oid,
             stage: Stage::Fetching,
             list: None,
             pane: None,
@@ -159,10 +163,11 @@ impl FilesView {
         let repo = self.repo.clone();
         let number = self.number;
         let base = self.base.clone();
+        let base_oid = self.base_oid.clone();
         let token = client.token().to_string();
         spawn_work(
             cx,
-            move || crate::git::fetch_pull(&workdir, &repo, number, &base, &token),
+            move || crate::git::fetch_pull(&workdir, &repo, number, &base, &base_oid, &token),
             |this, result, cx| {
                 match result {
                     Ok(commits) => this.fetched(commits, cx),
@@ -709,7 +714,10 @@ impl ThreadView {
             window,
             expanded: !thread.is_resolved,
             thread: ReviewThread {
-                comments: crate::api::Nodes { nodes: Vec::new() },
+                comments: crate::api::Nodes {
+                    nodes: Vec::new(),
+                    page_info: None,
+                },
                 ..thread.clone()
             },
             comments: Vec::new(),

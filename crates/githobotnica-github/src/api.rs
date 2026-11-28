@@ -153,6 +153,11 @@ impl Client {
             .map_err(|error| fail(format!("Unexpected answer from GitHub: {error}")))
     }
 
+    /// Runs a GraphQL document and hands back its `data` as JSON.
+    pub fn query(&self, document: &str, variables: Value) -> Result<Value> {
+        self.graphql(document, variables)
+    }
+
     /// The signed-in user.
     pub fn viewer(&self) -> Result<String> {
         #[derive(Deserialize)]
@@ -163,31 +168,88 @@ impl Client {
         Ok(data.viewer.login)
     }
 
-    pub fn search_pulls(&self, repo: &RepoRef, filter: PullFilter) -> Result<Vec<PullSummary>> {
+    pub fn search_pulls(
+        &self,
+        repo: &RepoRef,
+        filter: PullFilter,
+        after: Option<&str>,
+    ) -> Result<Page<PullSummary>> {
         let query = format!(
             "repo:{} is:pr {} sort:updated-desc",
             repo.slug(),
             filter.qualifiers()
         );
-        self.search(&query, &PULL_SEARCH.replace("SUMMARY", PULL_SUMMARY))
+        self.search(&query, &PULL_SEARCH.replace("SUMMARY", PULL_SUMMARY), after)
     }
 
-    pub fn search_issues(&self, repo: &RepoRef, filter: IssueFilter) -> Result<Vec<IssueSummary>> {
+    pub fn search_issues(
+        &self,
+        repo: &RepoRef,
+        filter: IssueFilter,
+        after: Option<&str>,
+    ) -> Result<Page<IssueSummary>> {
         let query = format!(
             "repo:{} is:issue {} sort:updated-desc",
             repo.slug(),
             filter.qualifiers()
         );
-        self.search(&query, &ISSUE_SEARCH.replace("SUMMARY", ISSUE_SUMMARY))
+        self.search(
+            &query,
+            &ISSUE_SEARCH.replace("SUMMARY", ISSUE_SUMMARY),
+            after,
+        )
     }
 
-    fn search<T: DeserializeOwned>(&self, query: &str, document: &str) -> Result<Vec<T>> {
+    fn search<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        document: &str,
+        after: Option<&str>,
+    ) -> Result<Page<T>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Search<T> {
+            issue_count: u64,
+            #[serde(flatten)]
+            nodes: Nodes<T>,
+        }
         #[derive(Deserialize)]
         struct Data<T> {
-            search: Nodes<T>,
+            search: Search<T>,
         }
-        let data: Data<T> = self.graphql(document, json!({ "q": query }))?;
-        Ok(data.search.nodes.into_iter().flatten().collect())
+        let data: Data<T> = self.graphql(document, json!({ "q": query, "after": after }))?;
+        let next = data.search.nodes.next();
+        Ok(Page {
+            items: data.search.nodes.nodes.into_iter().flatten().collect(),
+            total: data.search.issue_count,
+            next,
+        })
+    }
+
+    /// Fetches the pages of connection `field` of node `id` (a `typename`)
+    /// after the one in `connection`, appending them to it.
+    fn rest<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        typename: &str,
+        field: &str,
+        selection: &str,
+        connection: &mut Nodes<T>,
+    ) -> Result<()> {
+        let mut after = connection.next();
+        while let Some(cursor) = after {
+            let query = format!(
+                "query($id: ID!, $after: String) {{ node(id: $id) {{ ... on {typename} {{ \
+                 {field}(first: 100, after: $after) {{ {PAGE_INFO} nodes {{ {selection} }} }} }} }} }}"
+            );
+            let data: Value = self.graphql(&query, json!({ "id": id, "after": cursor }))?;
+            let page: Nodes<T> = serde_json::from_value(data["node"][field].clone())
+                .map_err(|error| fail(format!("Unexpected answer from GitHub: {error}")))?;
+            after = page.next();
+            connection.nodes.extend(page.nodes);
+        }
+        connection.page_info = None;
+        Ok(())
     }
 
     /// The open pull requests whose head is `branch`, newest first.
@@ -212,13 +274,75 @@ impl Client {
             .collect())
     }
 
+    /// A pull request with all of its comments, reviews, threads and checks,
+    /// however many pages they take.
     pub fn pull(&self, repo: &RepoRef, number: u64) -> Result<PullPage> {
         let data: RepositoryData<PullPage> = self.graphql(
-            PULL_DETAIL,
+            &pull_detail_query(),
             json!({ "owner": repo.owner, "name": repo.name, "number": number }),
         )?;
-        data.repository
-            .ok_or_else(|| fail(format!("{} is not visible to this account", repo.slug())))
+        let mut page = data
+            .repository
+            .ok_or_else(|| fail(format!("{} is not visible to this account", repo.slug())))?;
+        if let Some(pull) = page.pull_request.as_mut() {
+            let id = pull.id.clone();
+            self.rest(
+                &id,
+                "PullRequest",
+                "comments",
+                COMMENT_FIELDS,
+                &mut pull.comments,
+            )?;
+            self.rest(
+                &id,
+                "PullRequest",
+                "reviews",
+                REVIEW_FIELDS,
+                &mut pull.reviews,
+            )?;
+            self.rest(
+                &id,
+                "PullRequest",
+                "reviewRequests",
+                REVIEW_REQUEST_FIELDS,
+                &mut pull.review_requests,
+            )?;
+            self.rest(
+                &id,
+                "PullRequest",
+                "reviewThreads",
+                &thread_fields(),
+                &mut pull.review_threads,
+            )?;
+            for thread in pull.review_threads.nodes.iter_mut().flatten() {
+                let id = thread.id.clone();
+                self.rest(
+                    &id,
+                    "PullRequestReviewThread",
+                    "comments",
+                    THREAD_COMMENT_FIELDS,
+                    &mut thread.comments,
+                )?;
+            }
+            let rollup = pull
+                .last_commit
+                .nodes
+                .iter_mut()
+                .flatten()
+                .next()
+                .and_then(|node| node.commit.status_check_rollup.as_mut());
+            if let Some(rollup) = rollup {
+                let id = rollup.id.clone();
+                self.rest(
+                    &id,
+                    "StatusCheckRollup",
+                    "contexts",
+                    CHECK_FIELDS,
+                    &mut rollup.contexts,
+                )?;
+            }
+        }
+        Ok(page)
     }
 
     pub fn issue(&self, repo: &RepoRef, number: u64) -> Result<IssueDetail> {
@@ -227,12 +351,24 @@ impl Client {
             issue: Option<IssueDetail>,
         }
         let data: RepositoryData<Repository> = self.graphql(
-            ISSUE_DETAIL,
+            &issue_detail_query(),
             json!({ "owner": repo.owner, "name": repo.name, "number": number }),
         )?;
-        data.repository
+        let mut issue = data
+            .repository
             .and_then(|repository| repository.issue)
-            .ok_or_else(|| fail(format!("Issue #{number} was not found")))
+            .ok_or_else(|| fail(format!("Issue #{number} was not found")))?;
+        let id = issue.id.clone();
+        self.rest(
+            &id,
+            "Issue",
+            "comments",
+            COMMENT_FIELDS,
+            &mut issue.comments,
+        )?;
+        self.rest(&id, "Issue", "labels", "name color", &mut issue.labels)?;
+        self.rest(&id, "Issue", "assignees", "login", &mut issue.assignees)?;
+        Ok(issue)
     }
 
     /// Comments on an issue or a pull request's conversation.
@@ -420,15 +556,44 @@ struct RepositoryData<T> {
 
 /// A GraphQL connection's nodes; GitHub sends `null` for deleted ones.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Nodes<T> {
     #[serde(default = "Vec::new")]
     pub nodes: Vec<Option<T>>,
+    /// Present when the query asked for it; `None` once every page is in.
+    #[serde(default)]
+    pub page_info: Option<PageInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PageInfo {
+    pub has_next_page: bool,
+    pub end_cursor: Option<String>,
 }
 
 impl<T> Nodes<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.nodes.iter().flatten()
     }
+
+    /// The cursor of the next page, if there is one.
+    fn next(&self) -> Option<String> {
+        self.page_info
+            .as_ref()
+            .filter(|page| page.has_next_page)
+            .and_then(|page| page.end_cursor.clone())
+    }
+}
+
+/// One page of search results.
+#[derive(Clone, Debug)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// How many results the search has in all (GitHub serves the first 1000).
+    pub total: u64,
+    /// The cursor of the next page, if there is one.
+    pub next: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -525,7 +690,9 @@ impl IssueFilter {
 
 const PULL_SUMMARY: &str = "number title url state isDraft updatedAt headRefName baseRefName     reviewDecision author { login } headRepositoryOwner { login } comments { totalCount }     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
-const PULL_SEARCH: &str = "query($q: String!) { search(query: $q, type: ISSUE, first: 50) {     nodes { ... on PullRequest { SUMMARY } } } }";
+const PULL_SEARCH: &str = "query($q: String!, $after: String) { \
+    search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount \
+    pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { SUMMARY } } } }";
 
 const BRANCH_PULLS: &str = "query($owner: String!, $name: String!, $head: String!) {     repository(owner: $owner, name: $name) { pullRequests(headRefName: $head, states: [OPEN],     first: 5, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { SUMMARY } } } }";
 
@@ -560,7 +727,45 @@ impl PullSummary {
     }
 }
 
-const PULL_DETAIL: &str = "query($owner: String!, $name: String!, $number: Int!) {   repository(owner: $owner, name: $name) {     mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerPermission     pullRequest(number: $number) {       id number title body url state isDraft merged mergeable reviewDecision createdAt       additions deletions changedFiles baseRefName headRefName headRefOid isCrossRepository       author { login } headRepositoryOwner { login }       commitCount: commits { totalCount }       reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }       comments(first: 100) { nodes { id author { login } body createdAt } }       reviews(first: 100) { nodes { id author { login } body state submittedAt } }       reviewThreads(first: 100) { nodes { id isResolved isOutdated path line startLine diffSide         comments(first: 50) { nodes { id databaseId author { login } body createdAt } } } }       lastCommit: commits(last: 1) { nodes { commit { statusCheckRollup { state         contexts(first: 100) { nodes { __typename           ... on CheckRun { name status conclusion detailsUrl }           ... on StatusContext { context state targetUrl description } } } } } } }     } } }";
+const PAGE_INFO: &str = "pageInfo { hasNextPage endCursor }";
+const COMMENT_FIELDS: &str = "id author { login } body createdAt";
+const REVIEW_FIELDS: &str = "id author { login } body state submittedAt";
+const REVIEW_REQUEST_FIELDS: &str =
+    "requestedReviewer { ... on User { login } ... on Team { name } }";
+const THREAD_COMMENT_FIELDS: &str = "id databaseId author { login } body createdAt";
+const CHECK_FIELDS: &str = "__typename \
+    ... on CheckRun { name status conclusion detailsUrl } \
+    ... on StatusContext { context state targetUrl description }";
+
+fn thread_fields() -> String {
+    format!(
+        "id isResolved isOutdated path line startLine diffSide \
+         comments(first: 100) {{ {PAGE_INFO} nodes {{ {THREAD_COMMENT_FIELDS} }} }}"
+    )
+}
+
+/// The first page of everything a pull request shows; [`Client::pull`]
+/// fetches the rest.
+fn pull_detail_query() -> String {
+    let threads = thread_fields();
+    format!(
+        "query($owner: String!, $name: String!, $number: Int!) {{ \
+         repository(owner: $owner, name: $name) {{ \
+         mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerPermission \
+         pullRequest(number: $number) {{ \
+         id number title body url state isDraft merged mergeable reviewDecision createdAt \
+         additions deletions changedFiles baseRefName baseRefOid headRefName headRefOid \
+         isCrossRepository author {{ login }} headRepositoryOwner {{ login }} \
+         commitCount: commits {{ totalCount }} \
+         reviewRequests(first: 100) {{ {PAGE_INFO} nodes {{ {REVIEW_REQUEST_FIELDS} }} }} \
+         comments(first: 100) {{ {PAGE_INFO} nodes {{ {COMMENT_FIELDS} }} }} \
+         reviews(first: 100) {{ {PAGE_INFO} nodes {{ {REVIEW_FIELDS} }} }} \
+         reviewThreads(first: 100) {{ {PAGE_INFO} nodes {{ {threads} }} }} \
+         lastCommit: commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ id state \
+         contexts(first: 100) {{ {PAGE_INFO} nodes {{ {CHECK_FIELDS} }} }} }} }} }} }} \
+         }} }} }}"
+    )
+}
 
 /// A pull request with what its repository allows.
 #[derive(Clone, Debug, Deserialize)]
@@ -613,6 +818,8 @@ pub struct PullDetail {
     pub deletions: u64,
     pub changed_files: u64,
     pub base_ref_name: String,
+    /// The base branch's tip, or where it was when the pull request closed.
+    pub base_ref_oid: String,
     pub head_ref_name: String,
     pub head_ref_oid: String,
     pub is_cross_repository: bool,
@@ -746,6 +953,7 @@ pub struct ChecksCommit {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ChecksRollup {
+    pub id: String,
     /// SUCCESS, FAILURE, ERROR, PENDING or EXPECTED.
     pub state: String,
     pub contexts: Nodes<CheckContext>,
@@ -839,9 +1047,20 @@ impl CheckContext {
 
 const ISSUE_SUMMARY: &str = "number title url state updatedAt author { login }     comments { totalCount } labels(first: 10) { nodes { name color } }";
 
-const ISSUE_SEARCH: &str = "query($q: String!) { search(query: $q, type: ISSUE, first: 50) {     nodes { ... on Issue { SUMMARY } } } }";
+const ISSUE_SEARCH: &str = "query($q: String!, $after: String) { \
+    search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount \
+    pageInfo { hasNextPage endCursor } nodes { ... on Issue { SUMMARY } } } }";
 
-const ISSUE_DETAIL: &str = "query($owner: String!, $name: String!, $number: Int!) {   repository(owner: $owner, name: $name) { issue(number: $number) {     id number title body url state createdAt viewerCanUpdate author { login }     labels(first: 20) { nodes { name color } } assignees(first: 10) { nodes { login } }     comments(first: 100) { nodes { id author { login } body createdAt } } } } }";
+fn issue_detail_query() -> String {
+    format!(
+        "query($owner: String!, $name: String!, $number: Int!) {{ \
+         repository(owner: $owner, name: $name) {{ issue(number: $number) {{ \
+         id number title body url state createdAt viewerCanUpdate author {{ login }} \
+         labels(first: 100) {{ {PAGE_INFO} nodes {{ name color }} }} \
+         assignees(first: 100) {{ {PAGE_INFO} nodes {{ login }} }} \
+         comments(first: 100) {{ {PAGE_INFO} nodes {{ {COMMENT_FIELDS} }} }} }} }} }}"
+    )
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,6 +1,6 @@
 //! The Pull requests view: the repository's pull requests, and the one picked.
 
-use crate::api::{CheckOutcome, PullFilter, PullSummary, login};
+use crate::api::{CheckOutcome, Page, PullFilter, PullSummary, login};
 use crate::github::{Account, GitHub, github, spawn_work};
 use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
@@ -21,7 +21,8 @@ pub struct PullsView {
     remotes: Vec<GitHubRemote>,
     remote: usize,
     filter: PullFilter,
-    list: Load<Vec<PullSummary>>,
+    list: Load<Page<PullSummary>>,
+    loading_more: bool,
     request: u64,
     selected: Option<u64>,
     detail: Option<Entity<PullDetailView>>,
@@ -61,6 +62,7 @@ impl PullsView {
             filter: PullFilter::Open,
             list: Load::Idle,
             request: 0,
+            loading_more: false,
             selected: None,
             detail: None,
             list_hidden: false,
@@ -111,10 +113,11 @@ impl PullsView {
         let request = self.request;
         let filter = self.filter;
         self.list = Load::Loading;
+        self.loading_more = false;
         cx.notify();
         spawn_work(
             cx,
-            move || client.search_pulls(&remote.repo, filter),
+            move || client.search_pulls(&remote.repo, filter, None),
             move |this, result, cx| {
                 if this.request != request {
                     return;
@@ -128,6 +131,42 @@ impl PullsView {
         );
     }
 
+    /// Appends the next page of the list.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        let client = self.github.read(cx).client();
+        let next = self.list.ready().and_then(|page| page.next.clone());
+        let (Some(client), Some(remote), Some(next)) = (client, self.remote().cloned(), next)
+        else {
+            return;
+        };
+        if self.loading_more {
+            return;
+        }
+        self.loading_more = true;
+        let request = self.request;
+        let filter = self.filter;
+        cx.notify();
+        spawn_work(
+            cx,
+            move || client.search_pulls(&remote.repo, filter, Some(&next)),
+            move |this, result, cx| {
+                if this.request != request {
+                    return;
+                }
+                this.loading_more = false;
+                match (result, &mut this.list) {
+                    (Ok(more), Load::Ready(page)) => {
+                        page.items.extend(more.items);
+                        page.next = more.next;
+                        page.total = more.total;
+                    }
+                    (Err(error), _) => this.list = Load::Failed(error.to_string().into()),
+                    _ => {}
+                }
+                cx.notify();
+            },
+        );
+    }
     fn set_filter(&mut self, filter: PullFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
@@ -325,6 +364,45 @@ impl PullsView {
             .into_any_element()
     }
 
+    /// How much of the list is shown, and a way to show more.
+    fn footer(
+        &self,
+        page: &Page<PullSummary>,
+        theme: AppTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = page.items.len();
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .text_size(theme.ui_text(11.0))
+            .text_color(theme.colors.foreground.secondary)
+            .child(format!("{shown} of {} pull requests", page.total));
+        let row = if page.next.is_some() {
+            row.child(
+                Button::new(
+                    "gh-pull-requests-more",
+                    if self.loading_more {
+                        "Loading…"
+                    } else {
+                        "Load more"
+                    },
+                )
+                .disabled(self.loading_more)
+                .on_click(theme, cx, |this, _, _, cx| this.load_more(cx)),
+            )
+        } else if (shown as u64) < page.total {
+            row.child("GitHub lists the first 1000 only")
+        } else {
+            row
+        };
+        row.into_any_element()
+    }
+
     fn list(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
         let account = self.github.read(cx).account.clone();
         match account {
@@ -361,17 +439,22 @@ impl PullsView {
                 .p_3()
                 .child(ui::error_text(theme, error.clone()))
                 .into_any_element(),
-            Load::Ready(pulls) if pulls.is_empty() => {
+            Load::Ready(pulls) if pulls.items.is_empty() => {
                 ui::empty(theme, "No pull requests here.").into_any_element()
             }
             Load::Ready(pulls) => {
-                let rows: Vec<AnyElement> =
-                    pulls.iter().map(|pull| self.row(pull, theme, cx)).collect();
+                let footer = self.footer(pulls, theme, cx);
+                let rows: Vec<AnyElement> = pulls
+                    .items
+                    .iter()
+                    .map(|pull| self.row(pull, theme, cx))
+                    .collect();
                 div()
                     .id("gh-pulls-list")
                     .size_full()
                     .overflow_y_scroll()
                     .children(rows)
+                    .child(footer)
                     .into_any_element()
             }
         }

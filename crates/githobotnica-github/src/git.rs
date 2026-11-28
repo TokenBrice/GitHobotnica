@@ -65,29 +65,31 @@ pub struct PullCommits {
     pub head: String,
 }
 
-/// Fetches pull request `number` and its base branch from `repo`, and finds
-/// where the head left the base, which is what GitHub's "Files changed" compares.
+/// Fetches pull request `number` and its base from `repo`, and finds where
+/// the head left the base, which is what GitHub's "Files changed" compares.
+/// The base is its branch, or `base_oid` once that branch is deleted.
 pub fn fetch_pull(
     workdir: &Path,
     repo: &RepoRef,
     number: u64,
     base_branch: &str,
+    base_oid: &str,
     token: &str,
 ) -> Result<PullCommits, String> {
-    let mut command = git(workdir);
-    with_token(&mut command, token);
-    command
-        .args(["fetch", "--quiet", "--no-tags"])
-        .arg(format!("https://github.com/{}.git", repo.slug()))
-        .arg(format!(
-            "+refs/pull/{number}/head:{}",
-            pull_head_ref(number)
-        ))
-        .arg(format!(
-            "+refs/heads/{base_branch}:{}",
-            pull_base_ref(number)
-        ));
-    run(command)?;
+    let fetch = |base: String| {
+        let mut command = git(workdir);
+        with_token(&mut command, token);
+        command
+            .args(["fetch", "--quiet", "--no-tags"])
+            .arg(format!("https://github.com/{}.git", repo.slug()))
+            .arg(format!(
+                "+refs/pull/{number}/head:{}",
+                pull_head_ref(number)
+            ))
+            .arg(format!("+{base}:{}", pull_base_ref(number)));
+        run(command)
+    };
+    fetch(format!("refs/heads/{base_branch}")).or_else(|_| fetch(base_oid.to_string()))?;
     let head = rev_parse(workdir, &pull_head_ref(number))?;
     let mut command = git(workdir);
     command.args(["merge-base", &pull_base_ref(number), &head]);
@@ -155,6 +157,40 @@ pub fn rev_parse(workdir: &Path, revision: &str) -> Result<String, String> {
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("{revision}^{{commit}}"));
     run(command).map_err(|_| format!("{revision} is not in this clone"))
+}
+
+/// A commit's author email and message body, by full id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitDetail {
+    pub id: String,
+    pub email: String,
+    pub body: String,
+}
+
+/// The author emails (mailmap applied) and bodies of `ids`.
+pub fn commit_details(workdir: &Path, ids: &[String]) -> Result<Vec<CommitDetail>, String> {
+    let mut details = Vec::new();
+    for chunk in ids.chunks(200) {
+        let mut command = git(workdir);
+        command
+            .args([
+                "show",
+                "--no-patch",
+                "--no-notes",
+                "--format=%H%x1f%aE%x1f%b%x1e",
+            ])
+            .args(chunk);
+        let output = run(command)?;
+        details.extend(output.split('\u{1e}').filter_map(|entry| {
+            let mut fields = entry.trim_start_matches('\n').splitn(3, '\u{1f}');
+            Some(CommitDetail {
+                id: fields.next()?.trim().to_string(),
+                email: fields.next()?.trim().to_lowercase(),
+                body: fields.next().unwrap_or_default().trim().to_string(),
+            })
+        }));
+    }
+    Ok(details)
 }
 
 /// The subjects and bodies of the commits in `base..head`, oldest first.

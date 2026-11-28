@@ -1,6 +1,6 @@
 # GitHobotnica
 
-GitHobotnica is [GitComet](https://github.com/Auto-Explore/GitComet) with GitHub built in: pull requests, review in the diff, checks and issues. It is a fork, not affiliated with AutoExplore Oy, and it changes no GitComet code. The GitHub support is an extension in `crates/githobotnica-github`, launched by the `githobotnica` app in `crates/githobotnica`, through GitComet's public extension API.
+GitHobotnica is [GitComet](https://github.com/Auto-Explore/GitComet) with GitHub built in: pull requests, review in the diff, checks and issues. It is a fork, not affiliated with AutoExplore Oy. The GitHub support is an extension in `crates/githobotnica-github`, launched by the `githobotnica` app in `crates/githobotnica`, through GitComet's public extension API. The one change to GitComet itself is small and generic: History rows can show an author's picture and the rest of a commit's message when an extension supplies them.
 
 ## What it adds
 
@@ -12,6 +12,8 @@ GitHobotnica is [GitComet](https://github.com/Auto-Explore/GitComet) with GitHub
 - **Create pull request** from the current branch (command palette) or from any branch's menu. The branch is pushed first when it needs to be, and a fork's pull request targets `upstream`.
 - **Issues**, a view beside Pull requests: read, comment, close or reopen, and file new ones.
 - In the status bar: the current branch's pull request and its checks; click to open it.
+- **History** shows each author's GitHub picture in the graph and the rest of each commit's message after its summary, as GitKraken does.
+- Lists load 50 at a time with **Load more**, and a pull request or issue shows every comment, review, thread and check, however many there are.
 
 ## Signing in
 
@@ -28,7 +30,7 @@ The requirements are GitComet's: Rust 1.100, and Clang and mold on Linux.
 
 ## Staying in sync with GitComet
 
-The extension only adds crates, so GitComet's changes merge cleanly:
+The extension lives in its own crates and the change to GitComet is a few dozen lines, so GitComet's changes merge cleanly:
 
 ```bash
 git fetch upstream

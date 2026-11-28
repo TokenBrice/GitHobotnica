@@ -79,11 +79,20 @@ impl GitHub {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let ready = matches!(account, Account::SignedIn { .. });
                 this.account = account;
                 cx.notify();
+                if ready {
+                    crate::commit_details::account_ready();
+                }
             });
         }));
     }
+}
+
+/// The signed-in client, if the account was checked already; never starts a check.
+pub fn client(cx: &App) -> Option<Client> {
+    cx.try_global::<GitHubGlobal>()?.0.read(cx).client()
 }
 
 /// Runs `work` on the background executor, then `done` with its result on the

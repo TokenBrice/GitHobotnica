@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod auth;
+mod commit_details;
 mod dialogs;
 mod files;
 mod git;
@@ -110,6 +111,10 @@ impl Extension for GitHubExtension {
                 .with_icon(ui::ICON_PULL)
                 .branches_only(),
             );
+        registrar.history_annotator(
+            "commit-details",
+            commit_details::CommitDetails::new().annotator(),
+        );
         for (path, bytes) in ui::ASSETS {
             registrar.asset(path, bytes);
         }
