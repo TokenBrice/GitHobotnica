@@ -604,13 +604,17 @@ impl HomeView {
                 } else {
                     parent
                 };
-                let badge = components::repository_initials_box(
-                    theme,
-                    scale,
-                    components::repository_initials(&name).into(),
-                    selected,
-                )
-                .into_any_element();
+                let badge = if let Some(icon) = crate::repo_icon_cache::image(&path, cx) {
+                    components::repository_icon_box(scale, icon).into_any_element()
+                } else {
+                    components::repository_initials_box(
+                        theme,
+                        scale,
+                        components::repository_initials(&name).into(),
+                        selected,
+                    )
+                    .into_any_element()
+                };
                 let row_id: SharedString =
                     format!("home_recent_{}", session::path_storage_key(&path)).into();
                 let pinned = this.pinned_repos.contains(&path);

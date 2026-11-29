@@ -73,6 +73,7 @@ pub struct PickerPromptItem {
     /// Empty for the single-line rows most pickers use.
     secondary: Vec<PickerPromptItemPart>,
     icon: Option<&'static str>,
+    repository_icon: Option<super::RepositoryIconImage>,
     repository_initials: Option<SharedString>,
     swatch: Option<PickerSwatch>,
     section: Option<SharedString>,
@@ -1011,6 +1012,7 @@ impl PickerPromptItem {
             parts: built_parts,
             secondary: Vec::new(),
             icon: None,
+            repository_icon: None,
             repository_initials: None,
             swatch: None,
             section: None,
@@ -1044,6 +1046,13 @@ impl PickerPromptItem {
     /// This takes precedence over both item and picker-level SVG icons.
     pub fn repository_initials(mut self, repository_name: &str) -> Self {
         self.repository_initials = Some(super::repository_initials(repository_name).into());
+        self
+    }
+
+    /// Uses a pre-rasterized repository icon in place of [`Self::repository_initials`]
+    /// when available, falling back to the initials badge when `None`.
+    pub fn repository_icon(mut self, icon: Option<super::RepositoryIconImage>) -> Self {
+        self.repository_icon = icon;
         self
     }
 
@@ -1426,9 +1435,10 @@ pub fn picker_row<V: 'static>(
         }
     };
     let label = picker_item_label(theme, item, match_range, tooltip_host, cx);
+    let row_repo_icon = item.repository_icon.clone();
     let row_initials = item.repository_initials.clone();
     let row_swatch = item.swatch.as_ref().map(|swatch| swatch.colors(theme));
-    let has_initials = row_initials.is_some() || row_swatch.is_some();
+    let has_initials = row_repo_icon.is_some() || row_initials.is_some() || row_swatch.is_some();
     // Opaque, so hover and selection below flatten onto it instead
     // of replacing it.
     let row_tint = row_swatch.and_then(|colors| colors.row_tint);
@@ -1470,12 +1480,21 @@ pub fn picker_row<V: 'static>(
         .when_some(row_swatch, |row, colors| {
             row.child(swatch_dot(ui_scale, colors.dot).debug_selector(part_selector("swatch")))
         })
-        .when_some(row_initials, |row, initials| {
+        .when_some(row_repo_icon.clone(), |row, repo_icon| {
             row.child(
-                super::repository_initials_box(theme, ui_scale, initials, selected || marked)
+                super::repository_icon_box(ui_scale, repo_icon.image())
                     .debug_selector(part_selector("repository_badge")),
             )
         })
+        .when_some(
+            row_initials.filter(|_| row_repo_icon.is_none()),
+            |row, initials| {
+                row.child(
+                    super::repository_initials_box(theme, ui_scale, initials, selected || marked)
+                        .debug_selector(part_selector("repository_badge")),
+                )
+            },
+        )
         .child(div().flex_1().min_w(px(0.0)).child(label))
         // Only rows with a repository or workspace badge still need
         // this: they have no icon slot to turn into a check.

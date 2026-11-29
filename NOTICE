@@ -21,14 +21,15 @@ performance across the following inherited crates and files:
 - crates/gitcomet-state/src/store/repo_monitor{.rs,/monitor.rs,/native_watcher.rs,/plan.rs,/tests/mod.rs,/tests/selective/setup_recovery.rs,/tests/selective/windows_metadata.rs}
 - crates/gitcomet-syntax/src/prepared/drop_queue.rs
 - crates/gitcomet-ui-gpui/{Cargo.toml,benches/performance/extensions.rs}
-- crates/gitcomet-ui-gpui/src/{avatar_cache.rs,http.rs,lib.rs,theme.rs}
-- crates/gitcomet-ui-gpui/src/view/{extension_host.rs,gitcomet_view.rs,gitcomet_view_render.rs,linux_desktop_integration.rs,mod.rs,platform_open.rs,repository_views.rs,state_apply.rs,toast_host.rs}
-- crates/gitcomet-ui-gpui/src/view/panels/popover/{extension_dialog.rs,tests/cherry_pick.rs}
+- crates/gitcomet-ui-gpui/src/{avatar_cache.rs,http.rs,lib.rs,repo_icon_cache.rs,theme.rs}
+- crates/gitcomet-ui-gpui/src/view/{extension_host.rs,gitcomet_view.rs,gitcomet_view_render.rs,home.rs,linux_desktop_integration.rs,mod.rs,platform_open.rs,repository_views.rs,state_apply.rs,toast_host.rs}
+- crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
+- crates/gitcomet-ui-gpui/src/view/panels/popover/{extension_dialog.rs,repo_picker.rs,tests/cherry_pick.rs}
 - crates/gitcomet-ui-gpui/src/view/panes/{diff/core_impl/live_syntax.rs,diff/diff_cache/syntax_documents.rs,history/annotations.rs,history/columns.rs,history/history_panel.rs,history/tests/columns.rs,main.rs,main/interactive_rebase.rs,main/tests.rs}
 - crates/gitcomet-ui-gpui/src/view/rows/{benchmarks/extension_fixtures.rs,history/mod.rs,history_canvas.rs,history_canvas/annotation_paint.rs,history_graph_paint.rs,history_graph_paint/tests.rs,mod.rs}
 - crates/gitcomet-ui-gpui/src/view/settings_window/mod.rs
 - crates/gitcomet-ui-kit/assets/themes/{gitcomet.json,hobotnica.json}
-- crates/gitcomet-ui-kit/src/{appearance.rs,components/mod.rs,lib.rs,linux_gui_env.rs,text_input.rs,text_input/configuration.rs,text_input/state.rs,text_input/tests/focus_events.rs,theme.rs,theme/contrast.rs,theme/tests.rs,window_chrome/controls.rs,window_chrome/mod.rs,window_chrome/tests.rs}
+- crates/gitcomet-ui-kit/src/{appearance.rs,components/{mod.rs,picker_prompt.rs,repository_badge.rs},lib.rs,linux_gui_env.rs,text_input.rs,text_input/configuration.rs,text_input/state.rs,text_input/tests/focus_events.rs,theme.rs,theme/contrast.rs,theme/tests.rs,window_chrome/controls.rs,window_chrome/mod.rs,window_chrome/tests.rs}
 - crates/gitcomet-ui-terminal/src/viewport.rs
 
 These modifications are licensed under the same AGPL-3.0-only terms.

@@ -402,8 +402,11 @@ fn sortable_row(
         entry,
         item: {
             let repository_name = path_display::repo_path_name(workdir);
+            let repo_icon = crate::repo_icon_cache::peek_image(workdir)
+                .map(components::RepositoryIconImage::new);
             let item = repo_picker_item(workdir)
                 .repository_initials(repository_name.as_ref())
+                .repository_icon(repo_icon)
                 .section(section);
             if removable { item.removable() } else { item }
         },
@@ -429,6 +432,7 @@ fn rows_signature(this: &PopoverHost, query: &str) -> u64 {
 
     super::rows_cache::signature(|hasher| {
         this.repo_picker_sort.hash(hasher);
+        crate::repo_icon_cache::generation().hash(hasher);
         scope(this).hash(hasher);
         // Search changes the model only when there are workspace rows to omit.
         // Later query edits reuse the repository rows without building them again.
@@ -751,6 +755,15 @@ pub(super) fn panel(this: &mut PopoverHost, cx: &mut gpui::Context<PopoverHost>)
         });
 
         let query = search.read(cx).text().trim().to_string();
+        let warm_paths: Vec<std::path::PathBuf> = this
+            .state
+            .repos
+            .iter()
+            .map(|repo| repo.spec.workdir.clone())
+            .chain(this.cached_pinned_repos.iter().cloned())
+            .chain(this.cached_recent_repos.iter().cloned())
+            .collect();
+        crate::repo_icon_cache::warm(warm_paths.iter().map(std::path::PathBuf::as_path), cx);
         let built = cached(this, &query);
         // One list behind all three row callbacks: each closure lives as long as
         // the elements it is attached to, so cloning the vector per callback

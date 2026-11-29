@@ -952,6 +952,7 @@ impl Render for RepoTabsBarView {
             let label = repo_tab_labels[ix].clone();
             let incoming_label = incoming_labels[ix].clone();
             let initials: SharedString = components::repository_initials(label.as_ref()).into();
+            let repo_icon = crate::repo_icon_cache::image(&repo.spec.workdir, cx);
             let label_bg = controls::InteractionStyle::new(theme).resolved_background(
                 strip_bg,
                 controls::InteractionState::default().selected(
@@ -1091,14 +1092,23 @@ impl Render for RepoTabsBarView {
                             )
                         })
                         .when(show_initials, |d| {
-                            d.child(
+                            let badge = if let Some(icon) = repo_icon.clone() {
+                                components::repository_icon_box(
+                                    crate::view::chrome::chrome_scale(),
+                                    icon,
+                                )
+                            } else {
                                 components::repository_initials_box(
                                     theme,
                                     crate::view::chrome::chrome_scale(),
                                     initials.clone(),
                                     is_active,
                                 )
-                                .debug_selector(move || format!("repo_tab_initials_{}", repo_id.0)),
+                            };
+                            d.child(
+                                badge.debug_selector(move || {
+                                    format!("repo_tab_initials_{}", repo_id.0)
+                                }),
                             )
                         }),
                 )

@@ -26,6 +26,7 @@ pub mod perf_ram_guard;
 mod preference_writer;
 #[cfg(test)]
 mod render_guards;
+pub(crate) mod repo_icon_cache;
 mod session_ui;
 mod startup_probe;
 /// The kit's themes plus live reload of the user's theme folder.

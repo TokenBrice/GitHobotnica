@@ -1,13 +1,65 @@
 use crate::theme::{AppTheme, with_alpha};
 use crate::ui_scale::UiScale;
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, Pixels, SharedString, TextRun, Window, div, point, px};
+use gpui::{
+    Div, FontWeight, ObjectFit, Pixels, RenderImage, SharedString, TextRun, Window, div, point, px,
+};
 use palette::IntoColor;
+use std::fmt;
+use std::sync::Arc;
 
 pub const REPOSITORY_BADGE_SIZE_PX: f32 = 18.0;
 const REPOSITORY_BADGE_FONT_SIZE_PX: f32 = 8.5;
 const REPOSITORY_BADGE_RADIUS_PX: f32 = 4.0;
 const REPOSITORY_BEHIND_PADDING_X_PX: f32 = 3.0;
+
+/// Equality-comparable wrapper around a pre-rasterized repository icon texture
+/// so cached picker rows (`PickerPromptItem`) can store icons by pointer identity.
+#[derive(Clone)]
+pub struct RepositoryIconImage(pub Arc<RenderImage>);
+
+impl RepositoryIconImage {
+    pub fn new(image: Arc<RenderImage>) -> Self {
+        Self(image)
+    }
+
+    pub fn image(&self) -> Arc<RenderImage> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl PartialEq for RepositoryIconImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RepositoryIconImage {}
+
+impl fmt::Debug for RepositoryIconImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RepositoryIconImage")
+            .field(&Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+/// Shared repository icon mark drawn in the same square slot as
+/// [`repository_initials_box`] when a repository provides an icon asset.
+pub fn repository_icon_box(scale: impl Into<UiScale>, image: Arc<RenderImage>) -> Div {
+    let scale = scale.into();
+    let size = scale.px(REPOSITORY_BADGE_SIZE_PX);
+    div()
+        .flex_none()
+        .w(size)
+        .h(size)
+        .rounded(scale.px(REPOSITORY_BADGE_RADIUS_PX))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(gpui::img(image).size_full().object_fit(ObjectFit::Contain))
+}
 
 /// Prefer word/camel-case boundaries (`GitComet`, `git-comet` -> `GC`), then
 /// fill from the remaining letters so a single-word name still gets two

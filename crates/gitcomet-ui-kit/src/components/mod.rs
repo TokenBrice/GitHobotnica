@@ -82,8 +82,8 @@ pub use quick_search_bar::{
     SearchToggles, quick_search_row_height, quick_search_tier_for_width,
 };
 pub use repository_badge::{
-    REPOSITORY_BADGE_SIZE_PX, repository_behind_box, repository_behind_box_width,
-    repository_initials, repository_initials_box,
+    REPOSITORY_BADGE_SIZE_PX, RepositoryIconImage, repository_behind_box,
+    repository_behind_box_width, repository_icon_box, repository_initials, repository_initials_box,
 };
 pub use resize_grip::{ResizeGripAxis, resize_grip, resize_grip_hover_tint};
 pub use segmented_control::{Segment, SegmentedControl};
