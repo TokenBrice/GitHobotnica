@@ -10,10 +10,10 @@ pub use browser_requests::{
 pub(crate) use gitcomet_ui_kit as kit;
 pub(crate) use gitcomet_ui_kit::{
     appearance, bundled_fonts, clipboard, font_preferences, linux_gui_env, press_gesture,
-    text_runs, text_selection, text_selection_owner, theme, ui_probe, ui_runtime, ui_scale,
-    window_focus,
+    text_runs, text_selection, text_selection_owner, ui_probe, ui_runtime, ui_scale, window_focus,
 };
 mod assets;
+pub(crate) mod avatar_cache;
 mod environment;
 mod external_editor;
 pub mod http;
@@ -28,6 +28,8 @@ mod preference_writer;
 mod render_guards;
 mod session_ui;
 mod startup_probe;
+/// The kit's themes plus live reload of the user's theme folder.
+mod theme;
 mod view;
 #[cfg(test)]
 mod window_focus_tests;

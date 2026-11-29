@@ -143,6 +143,41 @@ impl DialogHandle {
 /// Builds a dialog's content once the host is ready to show it.
 pub type DialogContent = Box<dyn FnOnce(&mut Window, &mut App) -> AnyView>;
 
+/// How [`WindowHost::open_dialog_with_options`] frames a dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogOptions {
+    title: SharedString,
+    custom_footer: bool,
+}
+
+impl DialogOptions {
+    /// A dialog titled `title` with the host's own footer, as
+    /// [`WindowHost::open_dialog`] shows it.
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            custom_footer: false,
+        }
+    }
+
+    /// The content draws its own footer, `[Cancel] … [Primary]` as the
+    /// host's confirmation dialogs do, so the host leaves out its Close bar
+    /// rather than stacking a second one under it. Escape and a click away
+    /// still close the dialog.
+    pub fn with_custom_footer(mut self, custom_footer: bool) -> Self {
+        self.custom_footer = custom_footer;
+        self
+    }
+
+    pub fn title(&self) -> &SharedString {
+        &self.title
+    }
+
+    pub fn custom_footer(&self) -> bool {
+        self.custom_footer
+    }
+}
+
 /// Called after the window's state changes.
 pub type StateObserver = Rc<dyn Fn(&WindowHost, &mut App)>;
 
@@ -432,6 +467,17 @@ pub trait WindowHostImpl {
         content: DialogContent,
         cx: &mut App,
     ) -> Result<DialogHandle, HostError>;
+
+    /// [`Self::open_dialog`], framed by `options`. A host that cannot leave
+    /// out its footer shows the dialog as [`Self::open_dialog`] does.
+    fn open_dialog_with_options(
+        &self,
+        options: DialogOptions,
+        content: DialogContent,
+        cx: &mut App,
+    ) -> Result<DialogHandle, HostError> {
+        self.open_dialog(options.title, content, cx)
+    }
 
     fn open_popover(
         &self,
@@ -1022,6 +1068,19 @@ impl WindowHost {
         cx: &mut App,
     ) -> Result<DialogHandle, HostError> {
         self.0.open_dialog(title.into(), Box::new(content), cx)
+    }
+
+    /// Opens a dialog as [`Self::open_dialog`] does, framed by `options`:
+    /// with [`DialogOptions::with_custom_footer`], the content's own footer
+    /// is the only one.
+    pub fn open_dialog_with_options(
+        &self,
+        options: DialogOptions,
+        content: impl FnOnce(&mut Window, &mut App) -> AnyView + 'static,
+        cx: &mut App,
+    ) -> Result<DialogHandle, HostError> {
+        self.0
+            .open_dialog_with_options(options, Box::new(content), cx)
     }
 
     pub fn open_popover(

@@ -301,6 +301,34 @@ impl TextInput {
         self.interaction.submit_on_enter = submit_on_enter;
     }
 
+    /// Emit [`TextInputSecondarySubmit`] for Ctrl+Enter (Cmd+Enter on macOS),
+    /// with or without Shift, while this input has focus. Off by default.
+    ///
+    /// Taken before key bindings are matched: the window may bind the same
+    /// chord for its own inputs (the commit message's), and an action stops at
+    /// the first handler, so a key listener here would never see it. The
+    /// keystroke still goes on to those bindings, which ignore other inputs.
+    pub fn set_submit_on_secondary_enter(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !enabled {
+            self.interaction.secondary_submit = None;
+            return;
+        }
+        if self.interaction.secondary_submit.is_some() {
+            return;
+        }
+        let input = cx.weak_entity();
+        let focus = self.focus_handle.clone();
+        let subscription = cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(shift) = secondary_enter_shift(&event.keystroke) else {
+                return;
+            };
+            if focus.is_focused(window) {
+                let _ = input.update(cx, |_, cx| cx.emit(TextInputSecondarySubmit { shift }));
+            }
+        });
+        self.interaction.secondary_submit = Some(subscription);
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -468,4 +496,15 @@ impl Focusable for TextInput {
 
 fn is_tab_stop(read_only: bool, chromeless: bool, tab: TextInputTab) -> bool {
     !(read_only && chromeless) || tab == TextInputTab::Insert
+}
+
+/// `Some(shift)` for Ctrl+Enter (Cmd+Enter on macOS) with nothing else held
+/// but, optionally, Shift.
+fn secondary_enter_shift(keystroke: &gpui::Keystroke) -> Option<bool> {
+    let modifiers = keystroke.modifiers;
+    let chord = gpui::Modifiers {
+        shift: modifiers.shift,
+        ..gpui::Modifiers::secondary_key()
+    };
+    (keystroke.key == "enter" && modifiers == chord).then_some(modifiers.shift)
 }

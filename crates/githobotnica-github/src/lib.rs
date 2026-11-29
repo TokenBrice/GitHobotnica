@@ -20,7 +20,8 @@ mod util;
 
 use gitcomet_extension_api::{
     CommandContext, CommandDescriptor, Extension, ExtensionId, RefMenuItemDescriptor, Registrar,
-    RepositoryViewDescriptor, SettingsPageDescriptor, StatusItemDescriptor,
+    RepositoryViewDescriptor, SettingsPageDescriptor, ShellEvent, StatusItemDescriptor,
+    WindowExtension, WindowHost,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{App, Window};
@@ -39,6 +40,15 @@ impl Extension for GitHubExtension {
         extension_id()
     }
 
+    fn window_opened(
+        &self,
+        _: WindowHost,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Box<dyn WindowExtension>> {
+        Some(Box::new(GitHubWindow))
+    }
+
     fn register(&self, registrar: &mut Registrar) {
         registrar
             .repository_view(
@@ -55,8 +65,9 @@ impl Extension for GitHubExtension {
             )
             .status_item(
                 "branch-pull",
-                StatusItemDescriptor::new(|window, _, cx| {
-                    cx.new(|cx| status::BranchStatus::new(window, cx)).into()
+                StatusItemDescriptor::new(|host, window, cx| {
+                    cx.new(|cx| status::BranchStatus::new(host, window, cx))
+                        .into()
                 }),
             )
             .settings_page(
@@ -121,6 +132,30 @@ impl Extension for GitHubExtension {
     }
 }
 
+struct GitHubWindow;
+
+impl WindowExtension for GitHubWindow {
+    fn on_event(&mut self, event: &ShellEvent, host: &WindowHost, cx: &mut App) {
+        match event {
+            ShellEvent::WindowClosed => {
+                commit_details::CommitDetails::new().close_window(host.id());
+                router::close_window(host.id(), cx);
+                status::close_window(host.id(), cx);
+            }
+            ShellEvent::RepositoryClosed(repository) => {
+                commit_details::CommitDetails::new()
+                    .close_repository(host.id(), repository.workdir());
+                router::close_repository(repository, cx);
+            }
+            ShellEvent::ActiveRepositoryChanged(active) => {
+                router::suspend_reads(host.id(), active.as_ref(), cx)
+            }
+            ShellEvent::MainViewChanged => router::suspend_reads(host.id(), None, cx),
+            _ => {}
+        }
+    }
+}
+
 fn open_on_github(context: CommandContext, _: &mut Window, cx: &mut App) {
     let Some(repository) = &context.repository else {
         return;
@@ -134,7 +169,7 @@ fn open_on_github(context: CommandContext, _: &mut Window, cx: &mut App) {
         }
         None => {
             let _ = context.window.report_error(
-                "This repository has no remote on github.com.",
+                "This repository has no GitHub remote.",
                 Vec::new(),
                 cx,
             );

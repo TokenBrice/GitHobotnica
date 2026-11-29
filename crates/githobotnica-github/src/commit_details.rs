@@ -2,14 +2,16 @@
 
 use crate::api::{Client, RepoRef};
 use crate::git::is_oid;
+use crate::github::IoPool;
 use crate::remotes::github_remotes;
 use gitcomet_core::domain::{Commit, Remote};
 use gitcomet_extension_api::{
     HistoryAnnotator, HistoryRowAnnotation, HostNotifier, RepositoryViewContext, Slot, SlotSignal,
 };
-use gitcomet_ui_kit::gpui::{App, SharedString, WindowId};
+use gitcomet_ui_kit::gpui::{App, BackgroundExecutor, SharedString, WindowId};
 use lru::LruCache;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -73,13 +75,18 @@ struct Repos {
     candidates: Arc<Vec<RepoRef>>,
 }
 
+struct HistoryWindow {
+    notifier: HostNotifier,
+    workdirs: HashSet<PathBuf>,
+}
+
 struct State {
     commits: LruCache<CommitKey, DetailState>,
     avatars: LruCache<String, AvatarState>,
     pending: LruCache<CommitKey, ()>,
     lookups: LruCache<String, CommitKey>,
     repos: LruCache<PathBuf, Repos>,
-    notifiers: LruCache<WindowId, HostNotifier>,
+    notifiers: HashMap<WindowId, HistoryWindow>,
     working: bool,
 }
 
@@ -94,7 +101,7 @@ impl Default for State {
             pending: cache(10_000),
             lookups: cache(5_000),
             repos: cache(256),
-            notifiers: cache(128),
+            notifiers: HashMap::new(),
             working: false,
         }
     }
@@ -124,8 +131,44 @@ impl State {
         None
     }
 
-    fn has_work(&self, client: Option<&Client>) -> bool {
-        !self.pending.is_empty() || (client.is_some() && !self.lookups.is_empty())
+    fn in_use(&self, workdir: &Path) -> bool {
+        self.notifiers
+            .values()
+            .any(|window| window.workdirs.contains(workdir))
+    }
+
+    fn evict(&mut self, workdir: &Path) {
+        if self.in_use(workdir) {
+            return;
+        }
+        self.repos.pop(workdir);
+        let commits: Vec<_> = self
+            .commits
+            .iter()
+            .filter(|((path, _), _)| path == workdir)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in commits {
+            self.commits.pop(&key);
+        }
+        let pending: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|((path, _), _)| path == workdir)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in pending {
+            self.pending.pop(&key);
+        }
+        let lookups: Vec<_> = self
+            .lookups
+            .iter()
+            .filter(|(_, (path, _))| path == workdir)
+            .map(|(email, _)| email.clone())
+            .collect();
+        for email in lookups {
+            self.lookups.pop(&email);
+        }
     }
 
     fn forget_missing_avatars(&mut self) {
@@ -150,12 +193,17 @@ pub struct CommitDetails {
 
 static DETAILS: OnceLock<CommitDetails> = OnceLock::new();
 
-/// Wakes rows whose authors waited for sign-in.
-pub fn account_ready() {
+pub fn account_changed(client: Option<Client>) {
     if let Some(details) = DETAILS.get() {
         let has_authors = {
-            let state = details.lock();
-            !state.lookups.is_empty() || !state.avatars.is_empty()
+            let mut state = details.lock();
+            *details
+                .client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+            let has_authors = !state.lookups.is_empty() || !state.avatars.is_empty();
+            state.avatars.clear();
+            has_authors
         };
         if has_authors {
             details.redraw();
@@ -172,6 +220,23 @@ impl CommitDetails {
                 signal: SlotSignal::default(),
             })
             .clone()
+    }
+
+    pub(crate) fn close_window(&self, window: WindowId) {
+        let mut state = self.lock();
+        if let Some(window) = state.notifiers.remove(&window) {
+            for workdir in window.workdirs {
+                state.evict(&workdir);
+            }
+        }
+    }
+
+    pub(crate) fn close_repository(&self, window: WindowId, workdir: &Path) {
+        let mut state = self.lock();
+        if let Some(window) = state.notifiers.get_mut(&window) {
+            window.workdirs.remove(workdir);
+        }
+        state.evict(workdir);
     }
 
     pub fn annotator(&self) -> HistoryAnnotator {
@@ -209,7 +274,13 @@ impl CommitDetails {
         let mut state = self.lock();
         state
             .notifiers
-            .get_or_insert(context.window.id(), || context.window.notifier());
+            .entry(context.window.id())
+            .or_insert_with(|| HistoryWindow {
+                notifier: context.window.notifier(),
+                workdirs: HashSet::new(),
+            })
+            .workdirs
+            .insert(workdir.to_path_buf());
         if let Some(app) = app
             && let Some(remotes) = app
                 .repos
@@ -243,17 +314,6 @@ impl CommitDetails {
                 );
             }
         }
-        let client = crate::github::client(cx);
-        {
-            let mut latest = self
-                .client
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if client.as_ref().map(Client::session) != latest.as_ref().map(Client::session) {
-                *latest = client.clone();
-                state.avatars.clear();
-            }
-        }
         let mut row = HistoryRowAnnotation::default();
         match state.commits.get(&key).cloned() {
             Some(DetailState::Ready { email, body }) => {
@@ -269,11 +329,14 @@ impl CommitDetails {
                 state.pending.put(key, ());
             }
         }
-        if !state.working && state.has_work(client.as_ref()) {
+        let has_work = !state.pending.is_empty()
+            || (!state.lookups.is_empty() && self.latest_client().is_some());
+        if !state.working && has_work {
             state.working = true;
             let details = self.clone();
+            let executor = cx.background_executor().clone();
             cx.background_executor()
-                .spawn(async move { details.work() })
+                .spawn(async move { details.work(&executor).await })
                 .detach();
         }
         row
@@ -284,47 +347,76 @@ impl CommitDetails {
         let notifiers: Vec<_> = self
             .lock()
             .notifiers
-            .iter()
-            .map(|(_, notifier)| notifier.clone())
+            .values()
+            .map(|window| window.notifier.clone())
             .collect();
         for notifier in notifiers {
             notifier.notify(Slot::History);
         }
     }
 
-    fn work(&self) {
-        let mut changed = false;
+    async fn work(&self, executor: &BackgroundExecutor) {
         loop {
-            let mut pending: HashMap<PathBuf, Vec<String>> = HashMap::new();
-            {
+            let (has_git, has_api, paused) = {
                 let mut state = self.lock();
-                let now = Instant::now();
-                while let Some((key, ())) = state.pending.pop_lru() {
-                    if state
-                        .commits
-                        .peek(&key)
-                        .is_none_or(|detail| detail.retry_due(now))
-                    {
-                        pending.entry(key.0).or_default().push(key.1);
-                    }
+                let has_git = !state.pending.is_empty();
+                let client = self.latest_client();
+                let has_api = !state.lookups.is_empty() && client.is_some();
+                if !has_git && !has_api {
+                    state.working = false;
+                    return;
                 }
+                (
+                    has_git,
+                    has_api,
+                    client.is_some_and(|client| client.background_paused()),
+                )
+            };
+            let mut changed = false;
+            if has_git {
+                let details = self.clone();
+                changed |= IoPool::Git
+                    .run(executor, move || details.read_pending())
+                    .await;
             }
-            for (workdir, ids) in pending {
-                for chunk in ids.chunks(COMMIT_BATCH) {
-                    self.read(&workdir, chunk);
-                    changed = true;
-                }
+            if has_api && !paused {
+                let details = self.clone();
+                changed |= IoPool::Api.run(executor, move || details.look_up()).await;
             }
-            changed |= self.look_up();
+            if changed {
+                self.redraw();
+            }
+            if paused && !has_git {
+                executor.timer(Duration::from_secs(10)).await;
+            }
+        }
+    }
+
+    fn read_pending(&self) -> bool {
+        let mut pending: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        {
             let mut state = self.lock();
-            if !state.has_work(self.latest_client().as_ref()) {
-                state.working = false;
-                break;
+            let now = Instant::now();
+            while let Some((key, ())) = state.pending.pop_lru() {
+                if state
+                    .commits
+                    .peek(&key)
+                    .is_none_or(|detail| detail.retry_due(now))
+                {
+                    pending.entry(key.0).or_default().push(key.1);
+                }
             }
         }
-        if changed {
-            self.redraw();
+        let changed = !pending.is_empty();
+        for (workdir, ids) in pending {
+            for chunk in ids.chunks(COMMIT_BATCH) {
+                if !self.lock().in_use(&workdir) {
+                    break;
+                }
+                self.read(&workdir, chunk);
+            }
         }
+        changed
     }
 
     fn read(&self, workdir: &Path, ids: &[String]) {
@@ -340,6 +432,9 @@ impl CommitDetails {
         };
         let now = Instant::now();
         let mut state = self.lock();
+        if !state.in_use(workdir) {
+            return;
+        }
         for id in ids {
             let key = (workdir.to_path_buf(), id.clone());
             let detail = match details.remove(id) {
@@ -362,7 +457,10 @@ impl CommitDetails {
         let mut by_workdir: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
         let client = {
             let mut state = self.lock();
-            let Some(client) = self.latest_client() else {
+            let Some(client) = self
+                .latest_client()
+                .filter(|client| !client.background_paused())
+            else {
                 return false;
             };
             let now = Instant::now();
@@ -390,12 +488,23 @@ impl CommitDetails {
             };
             let mut avatars = HashMap::new();
             let mut errors = HashSet::new();
-            for repo in repos.iter() {
+            for repo in repos.iter().filter(|repo| client.supports(repo)) {
                 if left.is_empty() {
                     break;
                 }
                 let mut missing = Vec::new();
                 for chunk in left.chunks(AVATAR_BATCH) {
+                    if self.latest_client().as_ref().map(Client::session) != Some(client.session())
+                        || !self.lock().in_use(&workdir)
+                    {
+                        missing.extend_from_slice(chunk);
+                        continue;
+                    }
+                    if client.background_paused() {
+                        errors.extend(chunk.iter().map(|(email, _)| email.clone()));
+                        missing.extend_from_slice(chunk);
+                        continue;
+                    }
                     match lookup_avatars(&client, repo, chunk) {
                         Ok(mut found) => {
                             for (email, id) in chunk {
@@ -415,6 +524,9 @@ impl CommitDetails {
                 left = missing;
             }
             let mut state = self.lock();
+            if !state.in_use(&workdir) {
+                continue;
+            }
             if self.latest_client().as_ref().map(Client::session) != Some(client.session())
                 || state
                     .repos
@@ -429,7 +541,13 @@ impl CommitDetails {
             }
             let now = Instant::now();
             for (email, _) in left {
-                if errors.contains(&email) {
+                if client.background_paused() {
+                    if let Some((_, id)) =
+                        requested.iter().find(|(requested, _)| *requested == email)
+                    {
+                        state.lookups.put(email, (workdir.clone(), id.clone()));
+                    }
+                } else if errors.contains(&email) {
                     let retry = AvatarState::transient(state.avatars.peek(&email), now);
                     state.avatars.put(email, retry);
                 } else {
@@ -521,22 +639,37 @@ fn lookup_avatars(
     let query = format!(
         "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
     );
-    let data = client.query(&query, json!({ "owner": repo.owner, "name": repo.name }))?;
-    let repository = data
-        .get("repository")
-        .and_then(Value::as_object)
+    #[derive(Deserialize)]
+    struct Data {
+        repository: Option<HashMap<String, Option<CommitAuthor>>>,
+    }
+    #[derive(Deserialize)]
+    struct CommitAuthor {
+        author: Option<Author>,
+    }
+    #[derive(Deserialize)]
+    struct Author {
+        user: Option<Avatar>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Avatar {
+        avatar_url: Option<String>,
+    }
+    let data: Data = client.query(
+        repo,
+        &query,
+        json!({ "owner": repo.owner, "name": repo.name }),
+    )?;
+    let mut repository = data
+        .repository
         .ok_or_else(|| crate::api::ApiError("GitHub did not return the repository".into()))?;
     Ok(commits
         .iter()
         .enumerate()
         .filter_map(|(index, (email, _))| {
-            let commit = repository.get(&format!("c{index}"))?.as_object()?;
-            let avatar = commit
-                .get("author")
-                .and_then(|author| author.get("user"))
-                .and_then(|user| user.get("avatarUrl"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let commit = repository.remove(&format!("c{index}"))??;
+            let avatar = commit.author.and_then(|author| author.user?.avatar_url);
             Some((email.clone(), avatar))
         })
         .collect())
@@ -600,6 +733,47 @@ mod tests {
         let repo = RepoRef::new("owner", "repo");
         let commits = [("email".into(), "not an oid".into())];
         assert!(lookup_avatars(&client, &repo, &commits).unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_the_last_window_for_a_workdir_evicts_queued_and_cached_history() {
+        let details = CommitDetails {
+            state: Arc::default(),
+            client: Arc::default(),
+            signal: SlotSignal::default(),
+        };
+        let workdir = PathBuf::from("worktree");
+        let key = (workdir.clone(), "commit".to_string());
+        let first = WindowId::from(1);
+        let second = WindowId::from(2);
+        {
+            let mut state = details.lock();
+            for window in [first, second] {
+                state.notifiers.insert(
+                    window,
+                    HistoryWindow {
+                        notifier: HostNotifier::new(|| {}),
+                        workdirs: HashSet::from([workdir.clone()]),
+                    },
+                );
+            }
+            state.pending.put(key.clone(), ());
+            state.lookups.put("email".into(), key.clone());
+            state.commits.put(
+                key,
+                DetailState::Unavailable {
+                    retry_after: Instant::now(),
+                },
+            );
+        }
+        details.close_repository(first, &workdir);
+        assert_eq!(details.lock().commits.len(), 1);
+        details.close_window(second);
+        let state = details.lock();
+        assert!(state.commits.is_empty());
+        assert!(state.pending.is_empty());
+        assert!(state.lookups.is_empty());
+        assert!(!state.notifiers.contains_key(&second));
     }
 
     #[test]

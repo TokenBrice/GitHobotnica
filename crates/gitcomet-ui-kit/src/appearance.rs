@@ -185,6 +185,24 @@ impl Appearance {
     }
 }
 
+/// The UI's five text sizes, in design pixels at the default 14 px UI font.
+/// Pass one through [`Appearance::ui_text`] so it follows the user's font
+/// size, then through the window's [`UiScale`](crate::ui_scale::UiScale).
+pub struct TypeScale;
+
+impl TypeScale {
+    /// Timestamps, counters, and fine print.
+    pub const CAPTION: f32 = 12.0;
+    /// Secondary lines and dense lists.
+    pub const BODY_SM: f32 = 13.0;
+    /// Running text and controls.
+    pub const BODY: f32 = 14.0;
+    /// Section and dialog titles.
+    pub const TITLE: f32 = 16.0;
+    /// Page headings.
+    pub const DISPLAY: f32 = 20.0;
+}
+
 pub fn current(cx: &App) -> Appearance {
     cx.try_global::<Appearance>().copied().unwrap_or_default()
 }
@@ -302,6 +320,21 @@ mod tests {
             assert_eq!(current(cx).density, UiDensity::Spacious);
             assert_eq!(current(cx).ui_font_size_px, 20);
         });
+    }
+
+    #[test]
+    fn the_type_scale_ascends_from_body_at_the_default_ui_size() {
+        let steps = [
+            TypeScale::CAPTION,
+            TypeScale::BODY_SM,
+            TypeScale::BODY,
+            TypeScale::TITLE,
+            TypeScale::DISPLAY,
+        ];
+        assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
+        let appearance = Appearance::default();
+        assert_eq!(appearance.ui_text(TypeScale::BODY), TypeScale::BODY);
+        assert_eq!(FontRole::Ui.default_size() as f32, TypeScale::BODY);
     }
 
     #[test]

@@ -12,6 +12,18 @@ pub struct TextInputChanged {
 
 impl gpui::EventEmitter<TextInputChanged> for TextInput {}
 
+/// Ctrl+Enter (Cmd+Enter on macOS) in a focused input that opted in with
+/// [`TextInput::set_submit_on_secondary_enter`]: submit the form the input
+/// belongs to from anywhere in it, as comment boxes and dialogs do. Sent per
+/// keystroke, key repeat included, so ignore it while a submission is running.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextInputSecondarySubmit {
+    /// Ctrl+Shift+Enter (Cmd+Shift+Enter on macOS).
+    pub shift: bool,
+}
+
+impl gpui::EventEmitter<TextInputSecondarySubmit> for TextInput {}
+
 // Text or display-mode changes always clear shaped-row caches, so cache keys
 // only need the line index.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -874,6 +886,9 @@ pub(super) struct InteractionState {
     pub(super) tab_pressed: bool,
     pub(super) shift_tab_pressed: bool,
     pub(super) submit_on_enter: bool,
+    /// Set while the input claims Ctrl/Cmd+Enter; see
+    /// [`TextInput::set_submit_on_secondary_enter`].
+    pub(super) secondary_submit: Option<gpui::Subscription>,
 }
 
 impl InteractionState {
@@ -914,6 +929,7 @@ impl InteractionState {
             tab_pressed: false,
             shift_tab_pressed: false,
             submit_on_enter: false,
+            secondary_submit: None,
         }
     }
 }

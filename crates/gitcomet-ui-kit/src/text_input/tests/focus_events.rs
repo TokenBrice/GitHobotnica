@@ -311,3 +311,121 @@ fn single_line_enter_flags_enter_pressed(cx: &mut gpui::TestAppContext) {
         });
     });
 }
+
+gpui::actions!(secondary_submit_test, [SwallowSecondaryEnter]);
+
+/// Hosts the input under a view that, like the main window, binds the chord
+/// for itself and swallows it.
+struct SecondarySubmitHost {
+    input: Entity<TextInput>,
+    submits: Vec<bool>,
+    swallowed: usize,
+    _subscription: gpui::Subscription,
+}
+
+impl gpui::Render for SecondarySubmitHost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_action(cx.listener(|this, _: &SwallowSecondaryEnter, _, _| {
+                this.swallowed += 1;
+            }))
+            .child(self.input.clone())
+    }
+}
+
+fn secondary_submit_host(
+    cx: &mut gpui::TestAppContext,
+    opt_in: bool,
+) -> (Entity<SecondarySubmitHost>, &mut gpui::VisualTestContext) {
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "secondary-enter",
+            SwallowSecondaryEnter,
+            Some("TextInput"),
+        )]);
+    });
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        window.activate();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                TextInputOptions {
+                    multiline: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            input.set_submit_on_secondary_enter(opt_in, cx);
+            input
+        });
+        let focus = input.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        let subscription = cx.subscribe(&input, |this: &mut SecondarySubmitHost, _, event, _| {
+            let TextInputSecondarySubmit { shift } = *event;
+            this.submits.push(shift);
+        });
+        SecondarySubmitHost {
+            input,
+            submits: Vec::new(),
+            swallowed: 0,
+            _subscription: subscription,
+        }
+    });
+    cx.run_until_parked();
+    (host, cx)
+}
+
+#[gpui::test]
+fn secondary_enter_submits_an_opted_in_input_even_when_the_window_binds_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (host, cx) = secondary_submit_host(cx, true);
+
+    cx.simulate_keystrokes("secondary-enter");
+    cx.simulate_keystrokes("secondary-shift-enter");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    cx.update(|_, app| {
+        let host = host.read(app);
+        assert_eq!(host.submits, vec![false, true]);
+        // The window's own binding still runs; it ignores inputs it doesn't own.
+        assert_eq!(host.swallowed, 1);
+        let input = host.input.read(app);
+        assert_eq!(input.text(), input.line_ending, "plain enter still edits");
+    });
+
+    // Turning it off releases the chord.
+    cx.update(|_, app| {
+        let input = host.read(app).input.clone();
+        input.update(app, |input, cx| {
+            input.set_submit_on_secondary_enter(false, cx)
+        });
+    });
+    cx.simulate_keystrokes("secondary-enter");
+    cx.run_until_parked();
+    cx.update(|_, app| assert_eq!(host.read(app).submits, vec![false, true]));
+}
+
+#[gpui::test]
+fn secondary_enter_is_left_alone_without_opting_in_or_without_focus(cx: &mut gpui::TestAppContext) {
+    let (host, cx) = secondary_submit_host(cx, false);
+    cx.simulate_keystrokes("secondary-enter");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(host.read(app).submits.is_empty());
+        assert_eq!(host.read(app).swallowed, 1);
+    });
+
+    cx.update(|window, app| {
+        let input = host.read(app).input.clone();
+        input.update(app, |input, cx| {
+            input.set_submit_on_secondary_enter(true, cx)
+        });
+        window.blur(app);
+    });
+    cx.simulate_keystrokes("secondary-enter");
+    cx.run_until_parked();
+    cx.update(|_, app| assert!(host.read(app).submits.is_empty()));
+}

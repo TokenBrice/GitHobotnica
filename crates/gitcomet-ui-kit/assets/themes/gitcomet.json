@@ -96,13 +96,13 @@
           "added": {
             "foreground": "#1d6728ff",
             "background": "#e4f3e7ff",
-            "word_background": "#d9efdcff",
+            "word_background": "#d4eed9ff",
             "focused_background": "#cdebd3ff"
           },
           "removed": {
             "foreground": "#a52a35ff",
             "background": "#fce8eaff",
-            "word_background": "#fae4e6ff",
+            "word_background": "#f9e1e4ff",
             "focused_background": "#f7d2d6ff"
           },
           "modified": {

@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod contrast;
+pub use contrast::{WCAG_AA_TEXT, contrast_ratio, readable_on, relative_luminance};
 mod window;
 pub use window::{ThemeGeneration, follow_window_theme, forget_window_theme, set_window_theme};
 
@@ -1684,6 +1686,13 @@ static RUNTIME_THEME_CACHE: OnceLock<Mutex<FxHashMap<PathBuf, RuntimeThemeCache>
     OnceLock::new();
 
 const MAX_CACHED_RUNTIME_THEME_DIRS: usize = 16;
+
+/// A fingerprint of a theme folder that changes when a theme file in it is
+/// added, edited or removed, for a host that polls the folder to reload
+/// themes live. Costs a stat per file, not a parse.
+pub fn themes_dir_signature(dir: &Path) -> u64 {
+    runtime_themes_dir_signature(dir)
+}
 
 /// Identity of the theme directory's contents: every `.json` file's name, size
 /// and modification time. Stat-only, so validating the cache costs a directory

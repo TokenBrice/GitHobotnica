@@ -1,7 +1,7 @@
 //! The Pull requests view: the repository's pull requests, and the one picked.
 
 use crate::api::{CheckOutcome, Page, PullFilter, PullSummary, login};
-use crate::github::{Account, GitHub, github, spawn_work};
+use crate::github::{Account, CancellableTask, GitHub, github, spawn_work_cancellable};
 use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::Open;
@@ -25,6 +25,8 @@ pub struct PullsView {
     loading_more: bool,
     load_more_error: Option<SharedString>,
     request: u64,
+    read_task: Option<CancellableTask>,
+    resume_read: bool,
     session: Option<u64>,
     selected: Option<u64>,
     detail: Option<Entity<PullDetailView>>,
@@ -64,6 +66,8 @@ impl PullsView {
             filter: PullFilter::Open,
             list: Load::Idle,
             request: 0,
+            read_task: None,
+            resume_read: false,
             session: None,
             loading_more: false,
             load_more_error: None,
@@ -94,13 +98,24 @@ impl PullsView {
     }
 
     fn remotes_changed(&mut self, remotes: Vec<GitHubRemote>, cx: &mut Context<Self>) {
-        let current = self.remote().map(|remote| remote.remote.clone());
+        let current = self.remote().cloned();
         self.remotes = remotes;
         self.remote = current
-            .clone()
-            .and_then(|name| self.remotes.iter().position(|remote| remote.remote == name))
+            .as_ref()
+            .and_then(|previous| {
+                self.remotes
+                    .iter()
+                    .position(|remote| remote.remote == previous.remote)
+            })
             .unwrap_or(0);
-        if self.remote().map(|remote| &remote.remote) != current.as_ref() {
+        if self.remote().map(|remote| (&remote.remote, &remote.repo))
+            != current
+                .as_ref()
+                .map(|remote| (&remote.remote, &remote.repo))
+        {
+            self.detail = None;
+            self.selected = None;
+            self.list_hidden = false;
             self.load(cx);
         }
         cx.notify();
@@ -110,6 +125,8 @@ impl PullsView {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         let account = self.github.read(cx);
         self.session = auth_session(account);
+        self.read_task = None;
+        self.resume_read = false;
         self.request += 1;
         self.loading_more = false;
         self.load_more_error = None;
@@ -123,10 +140,15 @@ impl PullsView {
         let filter = self.filter;
         self.list = Load::Loading;
         cx.notify();
-        spawn_work(
+        self.read_task = Some(spawn_work_cancellable(
             cx,
-            move || client.search_pulls(&remote.repo, filter, None),
+            move |cancel| {
+                client
+                    .with_cancel(cancel)
+                    .list_pulls(&remote.repo, filter, None, None)
+            },
             move |this, result, cx| {
+                this.read_task = None;
                 if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
@@ -136,7 +158,17 @@ impl PullsView {
                 };
                 cx.notify();
             },
-        );
+        ));
+    }
+
+    pub(crate) fn suspend_reads(&mut self, cx: &mut Context<Self>) {
+        if self.read_task.take().is_some() {
+            self.resume_read = matches!(self.list, Load::Loading);
+            self.loading_more = false;
+        }
+        if let Some(detail) = &self.detail {
+            detail.update(cx, |detail, _| detail.suspend_read());
+        }
     }
 
     /// Appends the next page of the list.
@@ -155,26 +187,27 @@ impl PullsView {
         let request = self.request;
         let filter = self.filter;
         cx.notify();
-        spawn_work(
+        self.read_task = Some(spawn_work_cancellable(
             cx,
-            move || client.search_pulls(&remote.repo, filter, Some(&next)),
+            move |cancel| {
+                client
+                    .with_cancel(cancel)
+                    .list_pulls(&remote.repo, filter, None, Some(&next))
+            },
             move |this, result, cx| {
+                this.read_task = None;
                 if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
                 this.loading_more = false;
                 match (result, &mut this.list) {
-                    (Ok(more), Load::Ready(page)) => {
-                        page.items.extend(more.items);
-                        page.next = more.next;
-                        page.total = more.total;
-                    }
+                    (Ok(more), Load::Ready(page)) => page.append(more),
                     (Err(error), _) => this.load_more_error = Some(error.to_string().into()),
                     _ => {}
                 }
                 cx.notify();
             },
-        );
+        ));
     }
     fn set_filter(&mut self, filter: PullFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
@@ -479,7 +512,11 @@ impl PullsView {
 }
 
 impl Render for PullsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.resume_read {
+            self.resume_read = false;
+            cx.defer_in(window, |this, _, cx| this.load(cx));
+        }
         let theme = self.context.window.theme(cx);
         let detail = match &self.detail {
             Some(detail) => div().size_full().child(detail.clone()).into_any_element(),

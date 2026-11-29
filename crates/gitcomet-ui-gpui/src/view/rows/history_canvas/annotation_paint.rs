@@ -33,19 +33,6 @@ pub(super) fn avatar_keeps_full_disc(annotation: &HistoryRowAnnotation, cx: &App
     annotation.avatar.is_some() && history_avatars_on_every_row(cx)
 }
 
-/// The author's picture once it has loaded; `None` while it loads and when it
-/// cannot, so the initials show instead.
-fn history_avatar_image(
-    uri: &SharedString,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Arc<RenderImage>> {
-    let resource = gpui::Resource::Uri(gpui::SharedUri::from(uri.clone()));
-    window
-        .use_asset::<gpui::ImgResourceLoader>(&resource, cx)?
-        .ok()
-}
-
 /// The loaded picture a graph node shows, with the node. Merge and stash nodes
 /// keep their icons, and a dot shows none until it has grown past half way.
 pub(super) fn graph_avatar(
@@ -53,7 +40,6 @@ pub(super) fn graph_avatar(
     node: Option<Bounds<Pixels>>,
     icon_node: bool,
     initials_reveal: f32,
-    window: &mut Window,
     cx: &mut App,
 ) -> Option<(Arc<RenderImage>, Bounds<Pixels>)> {
     if icon_node || initials_reveal <= 0.5 {
@@ -61,7 +47,7 @@ pub(super) fn graph_avatar(
     }
     let node = node?;
     Some((
-        history_avatar_image(annotation.avatar.as_ref()?, window, cx)?,
+        crate::avatar_cache::image(annotation.avatar.as_ref()?, cx)?,
         node,
     ))
 }
@@ -158,7 +144,7 @@ pub(super) fn paint_author_avatar_overlay(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if let Some(image) = avatar.and_then(|uri| history_avatar_image(uri, window, cx)) {
+    if let Some(image) = avatar.and_then(|uri| crate::avatar_cache::image(uri, cx)) {
         let rim = with_alpha(theme.colors.stroke.subtle, 0.5);
         paint_history_avatar(disc, image, px(0.0), backdrop, Some(rim), window);
         return;

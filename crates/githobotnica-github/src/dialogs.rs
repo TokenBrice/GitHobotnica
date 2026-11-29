@@ -2,7 +2,7 @@
 
 use crate::api::{Merge, MergeMethod, NewPull, PullDetail, RepoRef, ReviewEvent};
 use crate::files::FilesView;
-use crate::github::{GitHub, github, spawn_work};
+use crate::github::{GitHub, github, spawn_git_then_api, spawn_git_work, spawn_work};
 use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::{self, Open};
@@ -594,7 +594,7 @@ impl CreatePullDialog {
             .clone()
             .unwrap_or_else(|| format!("{}/{}", self.head_remote.remote, self.head.branch));
         let branch = self.head.branch.clone();
-        spawn_work(
+        spawn_git_work(
             cx,
             move || crate::git::commits_between(&workdir, &base, &tip),
             move |this, commits, cx| {
@@ -658,6 +658,12 @@ impl CreatePullDialog {
             base,
             draft: self.draft,
         };
+        if !client.supports(&target.repo) || self.head_remote.repo.host != target.repo.host {
+            self.error =
+                Some("The pull request base and head must use the signed-in GitHub host.".into());
+            cx.notify();
+            return;
+        }
         let push = self
             .head
             .local
@@ -678,12 +684,15 @@ impl CreatePullDialog {
         });
         self.error = None;
         cx.notify();
-        spawn_work(
+        spawn_git_then_api(
             cx,
             move || {
                 if let Some((remote, local, branch)) = push {
                     crate::git::push_branch(&workdir, &remote, &local, &branch)?;
                 }
+                Ok(())
+            },
+            move |()| {
                 client
                     .create_pull(&target.repo, &pull)
                     .map_err(|error| error.to_string())

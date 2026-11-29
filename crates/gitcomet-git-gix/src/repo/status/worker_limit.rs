@@ -14,11 +14,21 @@ pub(super) fn for_index(
         }
         production_limit(repo, index, cancellation)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (repo, index, cancellation);
+        Ok(Some(linux_budget() - 1))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (repo, index, cancellation);
         Ok(None)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_budget() -> usize {
+    (std::thread::available_parallelism().map_or(2, usize::from) / 2).clamp(2, 4)
 }
 
 #[cfg(any(windows, test))]

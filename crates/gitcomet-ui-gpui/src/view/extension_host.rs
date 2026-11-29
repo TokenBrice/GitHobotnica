@@ -461,6 +461,7 @@ impl HostWindow {
         title: SharedString,
         content: DialogContent,
         anchor: Option<Point<Pixels>>,
+        custom_footer: bool,
         cx: &mut App,
     ) -> Result<DialogHandle, HostError> {
         let view = self.view.upgrade().ok_or(HostError::WindowClosed)?;
@@ -471,7 +472,14 @@ impl HostWindow {
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
                 view.update(cx, |root, cx| {
-                    root.open_extension_dialog(dialog_id, title, content, window, cx);
+                    root.open_extension_dialog_with_footer(
+                        dialog_id,
+                        title,
+                        content,
+                        custom_footer,
+                        window,
+                        cx,
+                    );
                     if let Some(anchor) = anchor {
                         root.popover_host.update(cx, |host, cx| {
                             host.reanchor_hosted(dialog_id, anchor, window, cx)
@@ -1209,7 +1217,17 @@ impl WindowHostImpl for HostWindow {
         content: DialogContent,
         cx: &mut App,
     ) -> Result<DialogHandle, HostError> {
-        self.present_dialog(title, content, None, cx)
+        self.present_dialog(title, content, None, false, cx)
+    }
+
+    fn open_dialog_with_options(
+        &self,
+        options: gitcomet_extension_api::DialogOptions,
+        content: DialogContent,
+        cx: &mut App,
+    ) -> Result<DialogHandle, HostError> {
+        let custom_footer = options.custom_footer();
+        self.present_dialog(options.title().clone(), content, None, custom_footer, cx)
     }
 
     fn open_popover(
@@ -1219,7 +1237,7 @@ impl WindowHostImpl for HostWindow {
         content: DialogContent,
         cx: &mut App,
     ) -> Result<DialogHandle, HostError> {
-        self.present_dialog(title, content, Some(anchor), cx)
+        self.present_dialog(title, content, Some(anchor), false, cx)
     }
 
     fn open_file_context_menu(
@@ -2027,9 +2045,30 @@ impl GitCometView {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        self.open_extension_dialog_with_footer(dialog_id, title, content, false, window, cx);
+    }
+
+    /// Shows an extension's dialog; with `custom_footer`, without the host's
+    /// Close bar.
+    pub(in crate::view) fn open_extension_dialog_with_footer(
+        &mut self,
+        dialog_id: u64,
+        title: SharedString,
+        content: DialogContent,
+        custom_footer: bool,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         let content = content(window, cx);
         self.popover_host.update(cx, |host, cx| {
-            host.open_extension_dialog(dialog_id, title, content, window, cx);
+            host.open_extension_dialog_with_footer(
+                dialog_id,
+                title,
+                content,
+                custom_footer,
+                window,
+                cx,
+            );
         });
     }
 

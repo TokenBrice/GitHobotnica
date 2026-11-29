@@ -961,7 +961,7 @@ impl GitCometView {
                     Some(view) => div()
                         .size_full()
                         .track_focus(&self.repository_view_focus)
-                        .child(view)
+                        .child(mount_repository_view(view))
                         .into_any_element(),
                     None => stable_cached_fill_view(self.main_pane.clone()),
                 }
@@ -1119,4 +1119,87 @@ impl GitCometView {
         }
         Some(column.into_any_element())
     }
+}
+
+fn mount_repository_view(view: AnyView) -> AnyElement {
+    if stable_cached_views_enabled() {
+        view.cached(StyleRefinement::default().size_full())
+            .into_any_element()
+    } else {
+        view.into_any_element()
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn repository_views_cached_mount_reuses_then_updates_child(cx: &mut gpui::TestAppContext) {
+    struct Hosted {
+        focus: FocusHandle,
+        renders: usize,
+    }
+
+    impl Render for Hosted {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().size_full().track_focus(&self.focus)
+        }
+    }
+
+    struct Host {
+        child: Entity<Hosted>,
+        width: Pixels,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .w(self.width)
+                .h(px(100.0))
+                .child(mount_repository_view(self.child.clone().into()))
+        }
+    }
+
+    let _cache = enable_stable_cached_views_for_test();
+    let (host, cx) = cx.add_window_view(|_, cx| Host {
+        child: cx.new(|cx| Hosted {
+            focus: cx.focus_handle(),
+            renders: 0,
+        }),
+        width: px(100.0),
+    });
+    let child = cx.update(|_, app| host.read(app).child.clone());
+    let renders = |cx: &mut gpui::VisualTestContext| cx.update(|_, app| child.read(app).renders);
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        })
+    };
+    draw(cx);
+    let initial = renders(cx);
+    cx.update(|_, app| host.update(app, |_, cx| cx.notify()));
+    draw(cx);
+    assert_eq!(renders(cx), initial);
+
+    cx.update(|_, app| {
+        host.update(app, |host, cx| {
+            host.width = px(180.0);
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let resized = renders(cx);
+    assert!(resized > initial);
+
+    cx.update(|window, app| {
+        let focus = child.read(app).focus.clone();
+        focus.focus(window, app);
+    });
+    draw(cx);
+    let focused = renders(cx);
+    assert!(focused > resized);
+    cx.update(|window, app| assert!(child.read(app).focus.is_focused(window)));
+
+    cx.update(|_, app| child.update(app, |_, cx| cx.notify()));
+    draw(cx);
+    assert!(renders(cx) > focused);
 }

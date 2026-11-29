@@ -4,7 +4,7 @@
 use crate::issues::IssuesView;
 use crate::pulls::PullsView;
 use gitcomet_extension_api::{ContributionId, RepositoryHandle, ViewTarget, WindowHost};
-use gitcomet_ui_kit::gpui::{App, Global, WeakEntity};
+use gitcomet_ui_kit::gpui::{App, Global, WeakEntity, WindowId};
 use std::collections::HashMap;
 
 pub fn pulls_id() -> ContributionId {
@@ -104,4 +104,59 @@ pub fn register_issues(
     router.issues.retain(|(_, view)| view.upgrade().is_some());
     router.issues.push((repository.clone(), view));
     router.pending_issues.remove(repository)
+}
+
+pub(crate) fn close_repository(repository: &RepositoryHandle, cx: &mut App) {
+    prune(cx, |handle| handle == repository);
+}
+
+pub(crate) fn close_window(window: WindowId, cx: &mut App) {
+    prune(cx, |handle| handle.window() == window);
+}
+
+fn prune(cx: &mut App, closed: impl Fn(&RepositoryHandle) -> bool) {
+    suspend_matching_reads(&closed, cx);
+    if !cx.has_global::<Router>() {
+        return;
+    }
+    let router = cx.global_mut::<Router>();
+    router
+        .pulls
+        .retain(|(handle, view)| !closed(handle) && view.upgrade().is_some());
+    router
+        .issues
+        .retain(|(handle, view)| !closed(handle) && view.upgrade().is_some());
+    router.pending_pulls.retain(|handle, _| !closed(handle));
+    router.pending_issues.retain(|handle, _| !closed(handle));
+}
+
+pub(crate) fn suspend_reads(window: WindowId, active: Option<&RepositoryHandle>, cx: &mut App) {
+    suspend_matching_reads(
+        |handle| handle.window() == window && Some(handle) != active,
+        cx,
+    );
+}
+
+fn suspend_matching_reads(hidden: impl Fn(&RepositoryHandle) -> bool, cx: &mut App) {
+    let Some(router) = cx.try_global::<Router>() else {
+        return;
+    };
+    let pulls: Vec<_> = router
+        .pulls
+        .iter()
+        .filter(|(handle, _)| hidden(handle))
+        .filter_map(|(_, view)| view.upgrade())
+        .collect();
+    let issues: Vec<_> = router
+        .issues
+        .iter()
+        .filter(|(handle, _)| hidden(handle))
+        .filter_map(|(_, view)| view.upgrade())
+        .collect();
+    for view in pulls {
+        view.update(cx, |view, cx| view.suspend_reads(cx));
+    }
+    for view in issues {
+        view.update(cx, |view, cx| view.suspend_reads(cx));
+    }
 }

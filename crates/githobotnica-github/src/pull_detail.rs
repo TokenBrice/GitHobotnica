@@ -4,7 +4,9 @@
 use crate::api::{CheckOutcome, Client, PullDetail, PullPage, login};
 use crate::files::FilesView;
 use crate::git::PullRevision;
-use crate::github::{GitHub, github, spawn_work};
+use crate::github::{
+    CancellableTask, GitHub, github, spawn_git_work, spawn_work, spawn_work_cancellable,
+};
 use crate::pulls::PullsView;
 use crate::remotes::GitHubRemote;
 use crate::ui::{self, Load};
@@ -42,6 +44,8 @@ pub struct PullDetailView {
     number: u64,
     page: Load<PullPage>,
     request: u64,
+    read_task: Option<CancellableTask>,
+    resume_read: bool,
     session: Option<u64>,
     _github: Subscription,
     tab: Tab,
@@ -74,6 +78,8 @@ impl PullDetailView {
             number,
             page: Load::Idle,
             request: 0,
+            read_task: None,
+            resume_read: false,
             tab: Tab::Conversation,
             description: None,
             timeline: Vec::new(),
@@ -118,6 +124,9 @@ impl PullDetailView {
 
     /// Reloads the pull request, and the list beside it when `with_list`.
     pub fn reload(&mut self, with_list: bool, cx: &mut Context<Self>) {
+        if let Some(client) = self.client(cx) {
+            client.invalidate_pull(&self.remote.repo, self.number);
+        }
         self.load(cx);
         if with_list {
             let _ = self.owner.update(cx, |list, cx| list.load(cx));
@@ -125,6 +134,8 @@ impl PullDetailView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.read_task = None;
+        self.resume_read = false;
         let Some(client) = self.client(cx) else {
             return;
         };
@@ -133,23 +144,35 @@ impl PullDetailView {
         let repo = self.remote.repo.clone();
         let number = self.number;
         if self.page.ready().is_none() {
-            self.page = Load::Loading;
+            if let Some(page) = client.cached_pull(&repo, number) {
+                self.loaded(page, cx);
+            } else {
+                self.page = Load::Loading;
+            }
         }
         cx.notify();
-        spawn_work(
+        self.read_task = Some(spawn_work_cancellable(
             cx,
-            move || client.pull(&repo, number),
+            move |cancel| client.with_cancel(cancel).pull(&repo, number),
             move |this, result, cx| {
+                this.read_task = None;
                 if this.request != request || this.client(cx).is_none() {
                     return;
                 }
                 match result {
                     Ok(page) => this.loaded(page, cx),
-                    Err(error) => this.page = Load::Failed(error.to_string().into()),
+                    Err(error) if this.page.ready().is_none() => {
+                        this.page = Load::Failed(error.to_string().into())
+                    }
+                    Err(error) => this.error = Some(error.to_string().into()),
                 }
                 cx.notify();
             },
-        );
+        ));
+    }
+
+    pub(crate) fn suspend_read(&mut self) {
+        self.resume_read |= self.read_task.take().is_some();
     }
 
     fn loaded(&mut self, page: PullPage, cx: &mut Context<Self>) {
@@ -200,6 +223,9 @@ impl PullDetailView {
     }
 
     fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.suspend_read();
+        }
         self.tab = tab;
         let _ = self
             .owner
@@ -248,7 +274,7 @@ impl PullDetailView {
                 }
                 this.busy = None;
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         ui::set_input(&this.composer, "", cx);
                         this.reload(true, cx);
                     }
@@ -280,11 +306,11 @@ impl PullDetailView {
         self.busy = Some("Fetching the pull request…".into());
         self.error = None;
         cx.notify();
-        spawn_work(
+        spawn_git_work(
             cx,
             move || {
                 let branch = if pull.is_cross_repository {
-                    let commits = crate::git::fetch_pull(
+                    let commits = crate::github::fetch_pull(
                         &workdir,
                         &remote,
                         number,
@@ -674,7 +700,11 @@ impl PullDetailView {
 }
 
 impl Render for PullDetailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.resume_read {
+            self.resume_read = false;
+            cx.defer_in(window, |this, _, cx| this.load(cx));
+        }
         let theme = self.context.window.theme(cx);
         let root = div()
             .id("gh-pull-detail")

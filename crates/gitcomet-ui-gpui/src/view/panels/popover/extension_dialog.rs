@@ -1,5 +1,6 @@
 //! A dialog whose body an extension supplies. The host owns the frame, the
-//! Close button, Escape, click-away, and focus restoration.
+//! Close button (unless the extension draws its own footer), Escape,
+//! click-away, and focus restoration.
 
 use super::*;
 
@@ -8,6 +9,9 @@ pub(in crate::view) struct ExtensionDialog {
     pub(super) id: u64,
     pub(super) title: SharedString,
     pub(super) content: Option<gpui::AnyView>,
+    /// The content ends in its own `[Cancel] … [Primary]` row, so the host
+    /// leaves out its Close bar.
+    pub(super) custom_footer: bool,
     pub(super) menu: Option<ContextMenuModel>,
     /// Told when the dialog goes, with it.
     pub(super) on_closed: Option<OnClosed>,
@@ -60,15 +64,27 @@ pub(super) fn panel(
     let Some(content) = dialog.content.clone() else {
         return div();
     };
+    let body = div()
+        .id("extension_dialog_content")
+        .debug_selector(|| "extension_dialog_content".to_string())
+        .px_2()
+        .py_1()
+        .child(content);
+    if dialog.custom_footer {
+        // ConfirmDialog's frame without its footer: one row of buttons, the
+        // extension's.
+        let ui_scale = popover_ui_scale(cx);
+        return div()
+            .flex()
+            .flex_col()
+            .min_w(DIALOG_440_WIDTH.preferred_px(ui_scale))
+            .max_w(DIALOG_440_WIDTH.max_px(ui_scale))
+            .child(popover_title(theme, title))
+            .child(popover_rule(theme))
+            .child(body);
+    }
     ConfirmDialog::new(title, DIALOG_440_WIDTH)
-        .section(
-            div()
-                .id("extension_dialog_content")
-                .debug_selector(|| "extension_dialog_content".to_string())
-                .px_2()
-                .py_1()
-                .child(content),
-        )
+        .section(body)
         .render(
             theme,
             div(),
@@ -98,6 +114,8 @@ impl PopoverHost {
         }
     }
 
+    /// [`Self::open_extension_dialog_with_footer`] with the host's footer.
+    #[cfg(test)]
     pub(in crate::view) fn open_extension_dialog(
         &mut self,
         dialog_id: u64,
@@ -106,10 +124,25 @@ impl PopoverHost {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        self.open_extension_dialog_with_footer(dialog_id, title, content, false, window, cx);
+    }
+
+    /// [`Self::open_extension_dialog`]; with `custom_footer`, the content's
+    /// own footer replaces the host's Close bar.
+    pub(in crate::view) fn open_extension_dialog_with_footer(
+        &mut self,
+        dialog_id: u64,
+        title: SharedString,
+        content: gpui::AnyView,
+        custom_footer: bool,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         self.extension_dialog = Some(ExtensionDialog {
             id: dialog_id,
             title,
             content: Some(content),
+            custom_footer,
             menu: None,
             on_closed: None,
         });
@@ -179,6 +212,7 @@ impl PopoverHost {
             id,
             title: "".into(),
             content: None,
+            custom_footer: false,
             menu: Some(ContextMenuModel::new(entries).with_entry_tooltips(tooltips)),
             on_closed: None,
         });
@@ -207,6 +241,48 @@ impl PopoverHost {
     ) {
         if matches!(self.popover, Some(PopoverKind::Hosted { id, .. }) if id == dialog_id) {
             self.close_popover_and_restore_focus(window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dialog that draws its own `[Cancel] … [Primary]` row gets no second
+    /// one from the host.
+    #[gpui::test]
+    fn a_custom_footer_dialog_leaves_out_the_host_close_bar(cx: &mut gpui::TestAppContext) {
+        let (store, events) =
+            AppStore::new_test(std::sync::Arc::new(crate::view::test_support::TestBackend));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| GitCometView::new(store, events, None, window, cx));
+        for (dialog_id, custom_footer) in [(1, false), (2, true)] {
+            cx.update(|window, app| {
+                let content: gpui::AnyView = app.new(|_| gpui::Empty).into();
+                view.update(app, |this, cx| {
+                    this.popover_host.update(cx, |host, cx| {
+                        host.open_extension_dialog_with_footer(
+                            dialog_id,
+                            "Form".into(),
+                            content,
+                            custom_footer,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                let _ = window.draw(app);
+            });
+            assert!(cx.debug_bounds("extension_dialog_content").is_some());
+            assert_eq!(
+                cx.debug_bounds("extension_dialog_close").is_some(),
+                !custom_footer,
+                "custom_footer: {custom_footer}"
+            );
         }
     }
 }

@@ -61,6 +61,10 @@ pub enum HostRequest {
     Dialog {
         title: SharedString,
     },
+    /// A dialog that draws its own footer.
+    CustomFooterDialog {
+        title: SharedString,
+    },
     Popover {
         title: SharedString,
     },
@@ -595,6 +599,21 @@ impl WindowHostImpl for FakeWindowHost {
         Ok(DialogHandle::new(|_| {}))
     }
 
+    fn open_dialog_with_options(
+        &self,
+        options: crate::DialogOptions,
+        content: DialogContent,
+        cx: &mut App,
+    ) -> Result<DialogHandle, HostError> {
+        if !options.custom_footer() {
+            return self.open_dialog(options.title().clone(), content, cx);
+        }
+        self.record(HostRequest::CustomFooterDialog {
+            title: options.title().clone(),
+        });
+        Ok(DialogHandle::new(|_| {}))
+    }
+
     fn open_popover(
         &self,
         title: SharedString,
@@ -702,6 +721,54 @@ impl WindowHostImpl for FakeWindowHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_options_keep_the_host_footer_unless_asked() {
+        let options = crate::DialogOptions::new("Merge");
+        assert_eq!(options.title().as_ref(), "Merge");
+        assert!(!options.custom_footer());
+        assert!(options.clone().with_custom_footer(true).custom_footer());
+        assert!(
+            !options
+                .with_custom_footer(true)
+                .with_custom_footer(false)
+                .custom_footer()
+        );
+    }
+
+    #[gpui::test]
+    fn dialogs_open_with_the_footer_their_options_ask_for(cx: &mut gpui::TestAppContext) {
+        use gitcomet_ui_kit::gpui::{AnyView, Window};
+
+        let fake = FakeWindowHost::new(WindowId::from(3));
+        let host = fake.host();
+        cx.update(|cx| {
+            let no_view = |_: &mut Window, _: &mut App| -> AnyView { unreachable!() };
+            host.open_dialog("Plain", no_view, cx).unwrap();
+            host.open_dialog_with_options(crate::DialogOptions::new("Same"), no_view, cx)
+                .unwrap();
+            host.open_dialog_with_options(
+                crate::DialogOptions::new("Own footer").with_custom_footer(true),
+                no_view,
+                cx,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            fake.requests(),
+            [
+                HostRequest::Dialog {
+                    title: "Plain".into()
+                },
+                HostRequest::Dialog {
+                    title: "Same".into()
+                },
+                HostRequest::CustomFooterDialog {
+                    title: "Own footer".into()
+                },
+            ]
+        );
+    }
 
     #[gpui::test]
     fn repositories_stay_current_until_closed(cx: &mut gpui::TestAppContext) {

@@ -3,7 +3,7 @@ use super::{ICommitEditorMode, IRebaseDragState, IRebaseViewState, MainPaneView}
 use crate::kit::click::PointerClickExt as _;
 use crate::kit::interaction::{self as controls, ControlInteractionExt as _};
 use gitcomet_core::services::{InteractiveRebaseAction, InteractiveRebaseEntry};
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::FxHashMap;
 
 const ACTION_BTN_W: f32 = 76.0;
 
@@ -343,21 +343,76 @@ fn insertion_data_ix_for_display(
     }
 }
 
-/// Content signature of the rebase list: changes whenever a row's height
-/// could change (reorder, action change, or the folded-into map). Drives the
-/// `ListState` remeasure/reset in `interactive_rebase_view`.
-fn irebase_list_sig(st: &IRebaseViewState) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = FxHasher::default();
-    for e in &st.entries {
-        e.commit_id.hash(&mut h);
-        (e.action as u8).hash(&mut h);
+const PLAN_DIRTY: u64 = 1;
+const PLAN_MODIFIED: u64 = 2;
+
+impl IRebaseViewState {
+    fn plan_changed(&mut self) {
+        // The low bits track remeasurement and the cached Reset All state.
+        self.list_sig.0 = self.list_sig.0.wrapping_add(4) | PLAN_DIRTY;
     }
-    // Folded groups add a header line (taller row); key on survivor + count.
-    let mut folded: Vec<(&String, usize)> = st.folded.iter().map(|(k, v)| (k, v.len())).collect();
-    folded.sort_unstable();
-    folded.hash(&mut h);
-    h.finish()
+
+    fn sync_list_measurements(&mut self) {
+        let count = self.entries.len();
+        let dirty = self.list_sig.0 & PLAN_DIRTY != 0;
+        if let Some(list) = &self.scroll {
+            if self.list_sig.1 != count {
+                list.reset(count);
+            } else if dirty {
+                list.remeasure();
+            }
+        } else {
+            self.scroll = Some(gpui::ListState::new(
+                count,
+                gpui::ListAlignment::Top,
+                px(400.0),
+            ));
+        }
+
+        if dirty {
+            self.list_sig.0 &= !(PLAN_DIRTY | PLAN_MODIFIED);
+            if self.entries != self.original_entries {
+                self.list_sig.0 |= PLAN_MODIFIED;
+            }
+        }
+        self.list_sig.1 = count;
+    }
+}
+
+fn drag_display_position(
+    visible_start: usize,
+    count: usize,
+    viewport_bottom: Pixels,
+    pointer: Pixels,
+    mut row_bounds: impl FnMut(usize) -> Option<Bounds<Pixels>>,
+) -> usize {
+    for display_pos in visible_start..count {
+        let Some(bounds) = row_bounds(display_pos) else {
+            return display_pos;
+        };
+        if bounds.top() >= viewport_bottom || pointer < bounds.center().y {
+            return display_pos;
+        }
+    }
+    count
+}
+
+enum PlanLoading<'a> {
+    NotLoaded,
+    Loading,
+    Ready,
+    Error(&'a str),
+}
+
+impl<'a, T> From<&'a Loadable<T>> for PlanLoading<'a> {
+    fn from(state: &'a Loadable<T>) -> Self {
+        match state {
+            Loadable::NotLoaded => Self::NotLoaded,
+            Loadable::Loading => Self::Loading,
+            Loadable::Ready(_) => Self::Ready,
+            Loadable::Error(error) => Self::Error(error),
+        }
+    }
 }
 
 /// Floating preview shown under the cursor while dragging a rebase entry, so
@@ -459,7 +514,9 @@ impl MainPaneView {
 
     pub(in crate::view) fn active_irebase_mut(&mut self) -> Option<&mut IRebaseViewState> {
         let repo_id = self.active_repo_id()?;
-        self.interactive_rebase_states.get_mut(&repo_id)
+        let state = self.interactive_rebase_states.get_mut(&repo_id)?;
+        state.plan_changed();
+        Some(state)
     }
 
     /// Applies an auto-squash `mode` to the active setup as a one-shot action,
@@ -652,16 +709,13 @@ impl MainPaneView {
         // Insertion position in display order (0..=entry_count): the first
         // laid-out row whose vertical midpoint is below the pointer; past the
         // last row means "append at the bottom".
-        let pointer_y = e.event.position.y;
-        let mut display_pos = entry_count;
-        for dp in 0..entry_count {
-            if let Some(b) = list.bounds_for_item(dp)
-                && pointer_y < b.origin.y + b.size.height / 2.0
-            {
-                display_pos = dp;
-                break;
-            }
-        }
+        let display_pos = drag_display_position(
+            list.logical_scroll_top().item_ix,
+            entry_count,
+            list.viewport_bounds().bottom(),
+            e.event.position.y,
+            |ix| list.bounds_for_item(ix),
+        );
 
         let to_ix = insertion_data_ix_for_display(st, from_ix, display_pos);
         let already = st
@@ -838,6 +892,7 @@ impl MainPaneView {
                         let swap_ix = data_ix_for_display(st, entry_display_pos - 1);
                         let edit_signatures = reword_edit_signatures(&st.entries);
                         st.entries.swap(ix, swap_ix);
+                        st.plan_changed();
                         clear_stale_reword_edits(&edit_signatures, &mut st.entries);
                         validate_squash_entries(&mut st.entries);
                         let ver = st.reorder_anim.map(|(_, _, v)| v + 1).unwrap_or(0);
@@ -869,6 +924,7 @@ impl MainPaneView {
                         let swap_ix = data_ix_for_display(st, entry_display_pos + 1);
                         let edit_signatures = reword_edit_signatures(&st.entries);
                         st.entries.swap(ix, swap_ix);
+                        st.plan_changed();
                         clear_stale_reword_edits(&edit_signatures, &mut st.entries);
                         validate_squash_entries(&mut st.entries);
                         let ver = st.reorder_anim.map(|(_, _, v)| v + 1).unwrap_or(0);
@@ -1106,36 +1162,12 @@ impl MainPaneView {
         let theme = AppTheme::current(cx);
         let ui_scale_percent = ui_scale::current(cx).percent;
         let scaled_px = ui_scale::scaler(ui_scale_percent);
-        self.sync_interactive_commit_editor_states();
-
-        // Sync the variable-height virtualized list state before borrowing the
-        // repo below (this needs `&mut self`; the match on `repo` holds `self`
-        // immutably for its whole body).
-        if let Some(repo_id) = self.active_repo_id()
-            && self.interactive_rebase_states.contains_key(&repo_id)
-        {
-            let sig = irebase_list_sig(&self.interactive_rebase_states[&repo_id]);
-            let count = self.interactive_rebase_states[&repo_id].entries.len();
-            let st = self
-                .interactive_rebase_states
-                .get_mut(&repo_id)
-                .expect("checked contains_key");
-            if let Some(ls) = &st.scroll {
-                if st.list_sig != (sig, count) {
-                    if st.list_sig.1 == count {
-                        ls.remeasure();
-                    } else {
-                        ls.reset(count);
-                    }
-                    st.list_sig = (sig, count);
-                }
-            } else {
-                st.scroll = Some(gpui::ListState::new(
-                    count,
-                    gpui::ListAlignment::Top,
-                    px(400.0),
-                ));
-                st.list_sig = (sig, count);
+        if let Some(repo_id) = self.active_repo_id() {
+            if !self.interactive_rebase_states.contains_key(&repo_id) {
+                self.sync_interactive_commit_editor_states();
+            }
+            if let Some(state) = self.interactive_rebase_states.get_mut(&repo_id) {
+                state.sync_list_measurements();
             }
         }
 
@@ -1172,42 +1204,36 @@ impl MainPaneView {
                     Some(base),
                     SharedString::from("Interactive Rebase"),
                     SharedString::from(format!("onto {base_display}")),
-                    setup.entries.clone(),
+                    PlanLoading::from(&setup.entries),
                 )
             } else if let Some(setup) = repo.interactive_cherry_pick_setup.as_ref() {
                 let count = setup.entries.len();
-                let entries = match &setup.full_messages {
-                    Loadable::NotLoaded => Loadable::NotLoaded,
-                    Loadable::Loading => Loadable::Loading,
-                    Loadable::Ready(()) => Loadable::Ready(setup.entries.clone()),
-                    Loadable::Error(error) => Loadable::Error(error.clone()),
-                };
                 (
                     ICommitEditorMode::CherryPick,
                     None,
                     SharedString::from("Cherry-pick"),
                     SharedString::from(format!("{count} commits")),
-                    entries,
+                    PlanLoading::from(&setup.full_messages),
                 )
             } else {
                 return div().child("No interactive commit setup");
             };
         let entry_content: gpui::AnyElement = match &loading_state {
-            Loadable::NotLoaded => div()
+            PlanLoading::NotLoaded => div()
                 .px_2()
                 .py_2()
                 .text_size(theme.ui_text(14.0))
                 .text_color(theme.colors.foreground.secondary)
                 .child("Preparing…")
                 .into_any_element(),
-            Loadable::Loading => div()
+            PlanLoading::Loading => div()
                 .px_2()
                 .py_2()
                 .text_size(theme.ui_text(14.0))
                 .text_color(theme.colors.foreground.secondary)
                 .child("Loading commits…")
                 .into_any_element(),
-            Loadable::Error(e) => div()
+            PlanLoading::Error(e) => div()
                 .px_2()
                 .py_2()
                 .text_size(theme.ui_text(14.0))
@@ -1219,7 +1245,7 @@ impl MainPaneView {
             // Nothing to rebase (base is already at HEAD): the editing UI is
             // useless here, so show a plain message instead of an empty list.
             // The footer hides its rebase options in the same empty case.
-            Loadable::Ready(_)
+            PlanLoading::Ready
                 if self
                     .interactive_rebase_states
                     .get(&repo_id)
@@ -1240,7 +1266,7 @@ impl MainPaneView {
                     })
                     .into_any_element()
             }
-            Loadable::Ready(_) if self.interactive_rebase_states.contains_key(&repo_id) => {
+            PlanLoading::Ready if self.interactive_rebase_states.contains_key(&repo_id) => {
                 // ListState was created/synced at the top of this fn.
                 let scroll = self.interactive_rebase_states[&repo_id]
                     .scroll
@@ -1298,7 +1324,7 @@ impl MainPaneView {
                     .into_any_element()
             }
             // Ready, but apply_state has not populated the editing state yet.
-            Loadable::Ready(_) => div()
+            PlanLoading::Ready => div()
                 .px_2()
                 .py_2()
                 .text_size(theme.ui_text(14.0))
@@ -1310,7 +1336,7 @@ impl MainPaneView {
         let (is_modified, entries_empty) = self
             .interactive_rebase_states
             .get(&repo_id)
-            .map(|st| (st.entries != st.original_entries, st.entries.is_empty()))
+            .map(|st| (st.list_sig.0 & PLAN_MODIFIED != 0, st.entries.is_empty()))
             .unwrap_or((false, true));
 
         div()
@@ -1431,6 +1457,7 @@ impl MainPaneView {
                                             st.entries = st.original_entries.clone();
                                             st.folded.clear();
                                             st.autosquash_mode = None;
+                                            st.plan_changed();
                                             cx.notify();
                                         },
                                     )),
@@ -1466,7 +1493,7 @@ impl MainPaneView {
                                     .style(components::ButtonStyle::Filled)
                                     .disabled(
                                         entries_empty
-                                            || !matches!(loading_state, Loadable::Ready(_))
+                                            || !matches!(loading_state, PlanLoading::Ready)
                                             || history_rewrite_busy,
                                     )
                                     .on_click_with_bounds(
@@ -1534,3 +1561,30 @@ impl MainPaneView {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn interactive_rebase_drag_hits_only_laid_out_visible_rows() {
+    let mut visited = Vec::new();
+    let mut row = |ix| {
+        visited.push(ix);
+        let top = match ix {
+            5000 => -12.0,
+            5001 => 8.0,
+            5002 => 48.0,
+            _ => panic!("unexpected row {ix}"),
+        };
+        Some(Bounds::new(
+            gpui::point(px(0.0), px(top)),
+            gpui::size(px(12.0), px(20.0)),
+        ))
+    };
+    assert_eq!(
+        drag_display_position(5000, 10_000, px(40.0), px(16.0), &mut row),
+        5001
+    );
+    assert_eq!(
+        drag_display_position(5000, 10_000, px(40.0), px(100.0), &mut row),
+        5002
+    );
+    assert_eq!(visited, [5000, 5001, 5000, 5001, 5002]);
+}

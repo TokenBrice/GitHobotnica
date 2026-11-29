@@ -5,7 +5,7 @@
 
 use crate::api::{Client, DraftComment, ReviewThread, login};
 use crate::git::{PullCommits, PullRevision};
-use crate::github::{github, spawn_work};
+use crate::github::{github, spawn_git_work, spawn_work};
 use crate::pull_detail::PullDetailView;
 use crate::remotes::GitHubRemote;
 use crate::ui;
@@ -196,9 +196,9 @@ impl FilesView {
         let remote = self.remote.clone();
         let number = self.number;
         let revision = self.revision.clone();
-        spawn_work(
+        spawn_git_work(
             cx,
-            move || crate::git::fetch_pull(&workdir, &remote, number, &revision, client.token()),
+            move || crate::github::fetch_pull(&workdir, &remote, number, &revision, client.token()),
             move |this, result, cx| {
                 if this.request != request || this.client(cx).is_none() {
                     return;
@@ -562,7 +562,7 @@ impl FilesView {
             move |this, result, cx| {
                 this.thread_done(
                     &thread_id,
-                    result.map_err(|error| error.to_string()),
+                    result.map(drop).map_err(|error| error.to_string()),
                     true,
                     cx,
                 )
@@ -577,13 +577,15 @@ impl FilesView {
         };
         let thread_id = thread.id.clone();
         let id = thread_id.clone();
+        let repo = self.remote.repo.clone();
+        let number = self.number;
         spawn_work(
             cx,
-            move || client.set_thread_resolved(&id, resolved),
+            move || client.set_thread_resolved(&repo, number, &id, resolved),
             move |this, result, cx| {
                 this.thread_done(
                     &thread_id,
-                    result.map_err(|error| error.to_string()),
+                    result.map(drop).map_err(|error| error.to_string()),
                     false,
                     cx,
                 )

@@ -2,6 +2,8 @@ use super::*;
 use gitcomet_extension_api::{
     HistoryAnnotator, HistoryRowAnnotation, HostedMenuItem, MarkTarget, RepositoryViewContext,
 };
+use lru::LruCache;
+use std::{cell::RefCell, num::NonZeroUsize};
 
 /// A row's merged annotation, and for each edge's marks (leading,
 /// trailing) the annotator that drew them, when that annotator offers a
@@ -12,10 +14,12 @@ pub(in crate::view) struct RowAnnotation {
     pub(in crate::view) mark_menus: [Option<usize>; 2],
 }
 
+type AnnotationKey = (RepoId, u64, CommitId, usize);
+type ProviderAnnotations = LruCache<AnnotationKey, (u64, HistoryRowAnnotation)>;
+
 pub(in crate::view) struct HistoryAnnotations {
     providers: Vec<HistoryAnnotator>,
-    revisions: Vec<u64>,
-    cache: std::cell::RefCell<FxHashMap<(RepoId, u64, CommitId), RowAnnotation>>,
+    cache: RefCell<ProviderAnnotations>,
     headers: FxHashMap<(RepoId, u64), Vec<gpui::AnyView>>,
 }
 impl HistoryAnnotations {
@@ -27,8 +31,7 @@ impl HistoryAnnotations {
                 .iter()
                 .map(|(_, provider)| provider.clone())
                 .collect(),
-            revisions: Vec::new(),
-            cache: Default::default(),
+            cache: RefCell::new(LruCache::new(NonZeroUsize::new(4_096).unwrap())),
             headers: Default::default(),
         }
     }
@@ -100,49 +103,51 @@ impl HistoryView {
         let Some(providers) = &self.history_annotations else {
             return RowAnnotation::default();
         };
-        let key = (repo.id, repo.lifetime(), commit.id.clone());
-        let cached = providers.cache.borrow().get(&key).cloned();
-        cached.unwrap_or_else(|| {
-            let mut row = RowAnnotation::default();
-            if let Some(context) = self.annotator_context(repo, cx) {
-                for (ix, provider) in providers.providers.iter().enumerate() {
-                    crate::view::perf::extension_dispatch();
-                    let next = (provider.annotate)(&context, commit, cx);
-                    let menu = provider.mark_menu.is_some().then_some(ix);
-                    if !next.leading.is_empty() {
-                        row.mark_menus[0] = menu;
-                    }
-                    if !next.trailing.is_empty() {
-                        row.mark_menus[1] = menu;
-                    }
-                    let result = &mut row.annotation;
-                    result.opacity *= if next.opacity.is_finite() {
-                        next.opacity.clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    if !next.leading.is_empty() {
-                        result.leading = next.leading;
-                    }
-                    if !next.trailing.is_empty() {
-                        result.trailing = next.trailing;
-                    }
-                    result.range = next.range.or(result.range);
-                    if next.avatar.is_some() {
-                        result.avatar = next.avatar;
-                    }
-                    if next.detail.is_some() {
-                        result.detail = next.detail;
-                    }
-                }
+        let mut row = RowAnnotation::default();
+        let mut context = None;
+        for (ix, provider) in providers.providers.iter().enumerate() {
+            let key = (repo.id, repo.lifetime(), commit.id.clone(), ix);
+            let revision = provider.signal.revision();
+            let cached = cached_annotation(&mut providers.cache.borrow_mut(), &key, revision);
+            let next = if let Some(cached) = cached {
+                cached
+            } else {
+                let Some(context) = context.get_or_insert_with(|| self.annotator_context(repo, cx))
+                else {
+                    break;
+                };
+                crate::view::perf::extension_dispatch();
+                let next = (provider.annotate)(context, commit, cx);
+                providers
+                    .cache
+                    .borrow_mut()
+                    .put(key, (revision, next.clone()));
+                next
+            };
+            let menu = provider.mark_menu.is_some().then_some(ix);
+            let result = &mut row.annotation;
+            result.opacity *= if next.opacity.is_finite() {
+                next.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if !next.leading.is_empty() {
+                row.mark_menus[0] = menu;
+                result.leading = next.leading;
             }
-            let mut cache = providers.cache.borrow_mut();
-            if cache.len() >= 2048 {
-                cache.clear();
+            if !next.trailing.is_empty() {
+                row.mark_menus[1] = menu;
+                result.trailing = next.trailing;
             }
-            cache.insert(key, row.clone());
-            row
-        })
+            result.range = next.range.or(result.range);
+            if next.avatar.is_some() {
+                result.avatar = next.avatar;
+            }
+            if next.detail.is_some() {
+                result.detail = next.detail;
+            }
+        }
+        row
     }
 
     pub(in crate::view) fn sync_history_annotations(
@@ -154,20 +159,6 @@ impl HistoryView {
         let Some(annotations) = &mut self.history_annotations else {
             return Vec::new();
         };
-        if annotations.revisions.len() != annotations.providers.len()
-            || annotations
-                .providers
-                .iter()
-                .zip(&annotations.revisions)
-                .any(|(p, r)| p.signal.revision() != *r)
-        {
-            annotations.revisions = annotations
-                .providers
-                .iter()
-                .map(|p| p.signal.revision())
-                .collect();
-            annotations.cache.borrow_mut().clear();
-        }
         annotations.headers.retain(|(id, lifetime), _| {
             self.state
                 .repos
@@ -205,4 +196,40 @@ impl HistoryView {
         }
         annotations.headers.get(&key).cloned().unwrap_or_default()
     }
+}
+
+fn cached_annotation(
+    cache: &mut ProviderAnnotations,
+    key: &AnnotationKey,
+    revision: u64,
+) -> Option<HistoryRowAnnotation> {
+    let (cached_revision, annotation) = cache.get(key)?;
+    (*cached_revision == revision).then(|| annotation.clone())
+}
+
+#[test]
+fn annotations_revision_misses_keep_other_repositories_and_providers_cached() {
+    let mut cache = LruCache::new(NonZeroUsize::new(3).unwrap());
+    let key =
+        |repo, lifetime, provider| (RepoId(repo), lifetime, CommitId("commit".into()), provider);
+    let a = key(1, 1, 0);
+    let b = key(2, 1, 0);
+    let c = key(1, 1, 1);
+    for key in [&a, &b, &c] {
+        cache.put(key.clone(), (0, HistoryRowAnnotation::default()));
+    }
+
+    assert!(cached_annotation(&mut cache, &a, 1).is_none());
+    cache.put(a.clone(), (1, HistoryRowAnnotation::default()));
+    assert!(cached_annotation(&mut cache, &b, 0).is_some());
+    assert!(cached_annotation(&mut cache, &c, 0).is_some());
+    let reopened = key(1, 2, 0);
+    assert!(cached_annotation(&mut cache, &reopened, 1).is_none());
+    assert_eq!(
+        cache
+            .push(reopened, (1, HistoryRowAnnotation::default()))
+            .unwrap()
+            .0,
+        a
+    );
 }

@@ -1492,6 +1492,10 @@ impl DiffRenderer {
         }
 
         let budget = self.full_document_syntax_budget();
+        let started = std::time::Instant::now();
+        let remaining_budget = || rows::DiffSyntaxBudget {
+            foreground_parse: budget.foreground_parse.saturating_sub(started.elapsed()),
+        };
 
         let old_text = self.file_diff_old_text.clone();
         let old_line_starts = Arc::clone(&self.file_diff_old_line_starts);
@@ -1503,7 +1507,7 @@ impl DiffRenderer {
                         FULL_DOCUMENT_SYNTAX_MODE,
                         old_text,
                         old_line_starts,
-                        budget,
+                        remaining_budget(),
                         split_left_reparse_seed,
                         split_left_edit_hint.clone(),
                     )
@@ -1519,7 +1523,7 @@ impl DiffRenderer {
                         FULL_DOCUMENT_SYNTAX_MODE,
                         new_text,
                         new_line_starts,
-                        budget,
+                        remaining_budget(),
                         split_right_reparse_seed,
                         split_right_edit_hint.clone(),
                     )

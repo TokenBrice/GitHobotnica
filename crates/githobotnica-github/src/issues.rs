@@ -2,7 +2,7 @@
 //! conversation.
 
 use crate::api::{Client, IssueDetail, IssueFilter, IssueSummary, Page, login};
-use crate::github::{Account, GitHub, github, spawn_work};
+use crate::github::{Account, CancellableTask, GitHub, github, spawn_work, spawn_work_cancellable};
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::Open;
 use crate::ui::{self, Load};
@@ -26,6 +26,8 @@ pub struct IssuesView {
     loading_more: bool,
     load_more_error: Option<SharedString>,
     request: u64,
+    read_task: Option<CancellableTask>,
+    resume_read: bool,
     session: Option<u64>,
     selected: Option<u64>,
     detail: Option<Entity<IssueDetailView>>,
@@ -51,13 +53,24 @@ impl IssuesView {
                 move |_, remotes, cx| {
                     let remotes = remotes.clone();
                     let _ = view.update(cx, |this, cx| {
-                        let current = this.remote().map(|remote| remote.remote.clone());
+                        let current = this.remote().cloned();
                         this.remotes = remotes;
                         this.remote = current
-                            .and_then(|name| {
-                                this.remotes.iter().position(|remote| remote.remote == name)
+                            .as_ref()
+                            .and_then(|previous| {
+                                this.remotes
+                                    .iter()
+                                    .position(|remote| remote.remote == previous.remote)
                             })
                             .unwrap_or(0);
+                        if this.remote().map(|remote| (&remote.remote, &remote.repo))
+                            != current
+                                .as_ref()
+                                .map(|remote| (&remote.remote, &remote.repo))
+                        {
+                            this.detail = None;
+                            this.selected = None;
+                        }
                         this.load(cx);
                     });
                 },
@@ -72,6 +85,8 @@ impl IssuesView {
             filter: IssueFilter::Open,
             list: Load::Idle,
             request: 0,
+            read_task: None,
+            resume_read: false,
             session: None,
             loading_more: false,
             load_more_error: None,
@@ -103,6 +118,8 @@ impl IssuesView {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         let account = self.github.read(cx);
         self.session = auth_session(account);
+        self.read_task = None;
+        self.resume_read = false;
         self.request += 1;
         self.loading_more = false;
         self.load_more_error = None;
@@ -116,10 +133,15 @@ impl IssuesView {
         let filter = self.filter;
         self.list = Load::Loading;
         cx.notify();
-        spawn_work(
+        self.read_task = Some(spawn_work_cancellable(
             cx,
-            move || client.search_issues(&remote.repo, filter, None),
+            move |cancel| {
+                client
+                    .with_cancel(cancel)
+                    .list_issues(&remote.repo, filter, None, None)
+            },
             move |this, result, cx| {
+                this.read_task = None;
                 if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
@@ -129,7 +151,17 @@ impl IssuesView {
                 };
                 cx.notify();
             },
-        );
+        ));
+    }
+
+    pub(crate) fn suspend_reads(&mut self, cx: &mut Context<Self>) {
+        if self.read_task.take().is_some() {
+            self.resume_read = matches!(self.list, Load::Loading);
+            self.loading_more = false;
+        }
+        if let Some(detail) = &self.detail {
+            detail.update(cx, |detail, _| detail.suspend_read());
+        }
     }
 
     /// Appends the next page of the list.
@@ -148,26 +180,27 @@ impl IssuesView {
         let request = self.request;
         let filter = self.filter;
         cx.notify();
-        spawn_work(
+        self.read_task = Some(spawn_work_cancellable(
             cx,
-            move || client.search_issues(&remote.repo, filter, Some(&next)),
+            move |cancel| {
+                client
+                    .with_cancel(cancel)
+                    .list_issues(&remote.repo, filter, None, Some(&next))
+            },
             move |this, result, cx| {
+                this.read_task = None;
                 if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
                 this.loading_more = false;
                 match (result, &mut this.list) {
-                    (Ok(more), Load::Ready(page)) => {
-                        page.items.extend(more.items);
-                        page.next = more.next;
-                        page.total = more.total;
-                    }
+                    (Ok(more), Load::Ready(page)) => page.append(more),
                     (Err(error), _) => this.load_more_error = Some(error.to_string().into()),
                     _ => {}
                 }
                 cx.notify();
             },
-        );
+        ));
     }
     fn set_remote(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.remote != index && index < self.remotes.len() {
@@ -435,7 +468,11 @@ impl IssuesView {
 }
 
 impl Render for IssuesView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.resume_read {
+            self.resume_read = false;
+            cx.defer_in(window, |this, _, cx| this.load(cx));
+        }
         let theme = self.context.window.theme(cx);
         let detail = match &self.detail {
             Some(detail) => div().size_full().child(detail.clone()).into_any_element(),
@@ -470,6 +507,8 @@ pub struct IssueDetailView {
     number: u64,
     issue: Load<IssueDetail>,
     request: u64,
+    read_task: Option<CancellableTask>,
+    resume_read: bool,
     session: Option<u64>,
     _github: Subscription,
     body: Option<MarkdownView>,
@@ -500,6 +539,8 @@ impl IssueDetailView {
             number,
             issue: Load::Idle,
             request: 0,
+            read_task: None,
+            resume_read: false,
             body: None,
             comments: Vec::new(),
             composer: ui::text_input("Leave a comment", true, cx),
@@ -535,6 +576,8 @@ impl IssueDetailView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.read_task = None;
+        self.resume_read = false;
         let Some(client) = self.client(cx) else {
             return;
         };
@@ -543,38 +586,52 @@ impl IssueDetailView {
         let repo = self.remote.repo.clone();
         let number = self.number;
         if self.issue.ready().is_none() {
-            self.issue = Load::Loading;
+            if let Some(issue) = client.cached_issue(&repo, number) {
+                self.loaded(issue, cx);
+            } else {
+                self.issue = Load::Loading;
+            }
         }
         cx.notify();
-        spawn_work(
+        self.read_task = Some(spawn_work_cancellable(
             cx,
-            move || client.issue(&repo, number),
+            move |cancel| client.with_cancel(cancel).issue(&repo, number),
             move |this, result, cx| {
+                this.read_task = None;
                 if this.request != request || this.client(cx).is_none() {
                     return;
                 }
                 match result {
-                    Ok(issue) => {
-                        let window = this.context.window.clone();
-                        this.body = ui::markdown(&window, &issue.body, cx);
-                        this.comments = issue
-                            .comments
-                            .iter()
-                            .map(|comment| {
-                                (
-                                    login(&comment.author).to_string(),
-                                    ago(&comment.created_at),
-                                    ui::markdown(&window, &comment.body, cx),
-                                )
-                            })
-                            .collect();
-                        this.issue = Load::Ready(issue);
+                    Ok(issue) => this.loaded(issue, cx),
+                    Err(error) if this.issue.ready().is_none() => {
+                        this.issue = Load::Failed(error.to_string().into())
                     }
-                    Err(error) => this.issue = Load::Failed(error.to_string().into()),
+                    Err(error) => this.error = Some(error.to_string().into()),
                 }
                 cx.notify();
             },
-        );
+        ));
+    }
+
+    fn loaded(&mut self, issue: IssueDetail, cx: &mut Context<Self>) {
+        let window = self.context.window.clone();
+        self.body = ui::markdown(&window, &issue.body, cx);
+        self.comments = issue
+            .comments
+            .iter()
+            .map(|comment| {
+                (
+                    login(&comment.author).to_string(),
+                    ago(&comment.created_at),
+                    ui::markdown(&window, &comment.body, cx),
+                )
+            })
+            .collect();
+        self.issue = Load::Ready(issue);
+    }
+
+    fn suspend_read(&mut self) {
+        self.resume_read |= self.read_task.take().is_some();
     }
 
     fn done(&mut self, result: crate::api::Result<()>, clear: bool, cx: &mut Context<Self>) {
@@ -614,7 +671,7 @@ impl IssueDetailView {
             move || client.comment(&repo, number, &body),
             move |this, result, cx| {
                 if auth_session(this.github.read(cx)) == Some(session) {
-                    this.done(result, true, cx);
+                    this.done(result.map(drop), true, cx);
                 }
             },
         );
@@ -638,7 +695,7 @@ impl IssueDetailView {
             move || client.set_issue_open(&repo, number, open),
             move |this, result, cx| {
                 if auth_session(this.github.read(cx)) == Some(session) {
-                    this.done(result, false, cx);
+                    this.done(result.map(drop), false, cx);
                 }
             },
         );
@@ -646,7 +703,11 @@ impl IssueDetailView {
 }
 
 impl Render for IssueDetailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.resume_read {
+            self.resume_read = false;
+            cx.defer_in(window, |this, _, cx| this.load(cx));
+        }
         let theme = self.context.window.theme(cx);
         let root = div().size_full().flex().flex_col();
         if self.session != auth_session(self.github.read(cx)) {
@@ -736,7 +797,12 @@ impl Render for IssueDetailView {
                     .child(Button::new("gh-issue-refresh", "Refresh").on_click(
                         theme,
                         cx,
-                        |this, _, _, cx| this.load(cx),
+                        |this, _, _, cx| {
+                            if let Some(client) = this.client(cx) {
+                                client.invalidate_issue(&this.remote.repo, this.number);
+                            }
+                            this.load(cx);
+                        },
                     )),
             )
             .children(self.busy.clone().map(|busy| ui::muted(theme, busy)))

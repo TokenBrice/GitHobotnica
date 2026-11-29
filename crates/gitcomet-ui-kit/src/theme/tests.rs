@@ -2,11 +2,12 @@ use super::{
     AMBER_DARK_THEME_KEY, AppTheme, DEFAULT_DARK_THEME_KEY, DEFAULT_LIGHT_THEME_KEY,
     EMBEDDED_THEME_FILES, GRAPH_LANE_PALETTE_SIZE, GraphLanePalette, HexColor, Rgba,
     THEME_SCHEMA_VERSION, ThemeColor, UNFILLED_COLOR_TOKENS, available_themes, bundled_theme_keys,
-    composite_over, content_header_bg, derived_syntax_color, fill_missing_color_tokens,
-    has_theme_key, hsla_from_hue_fraction, layer_over, load_theme_specs_from_json,
-    merged_theme_options, resolved_runtime_themes_dir, runtime_theme_issues_with_dir,
-    runtime_theme_lookups_for_test, runtime_themes_with_dir, test_theme_bundle_value,
-    test_theme_json_with_syntax, theme_label, theme_preview_colors, with_alpha,
+    composite_over, content_header_bg, contrast_ratio, derived_syntax_color,
+    fill_missing_color_tokens, has_theme_key, hsla_from_hue_fraction, layer_over,
+    load_theme_specs_from_json, merged_theme_options, relative_luminance,
+    resolved_runtime_themes_dir, runtime_theme_issues_with_dir, runtime_theme_lookups_for_test,
+    runtime_themes_with_dir, test_theme_bundle_value, test_theme_json_with_syntax, theme_label,
+    theme_preview_colors, with_alpha,
 };
 use palette::IntoColor;
 use std::{fs, path::PathBuf};
@@ -209,26 +210,6 @@ fn strip_json_line_comments(json_with_comments: &str) -> String {
     }
 
     out
-}
-
-fn relative_luminance(color: Rgba) -> f32 {
-    fn linear_channel(channel: f32) -> f32 {
-        if channel <= 0.04045 {
-            channel / 12.92
-        } else {
-            ((channel + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    0.2126 * linear_channel(color.red)
-        + 0.7152 * linear_channel(color.green)
-        + 0.0722 * linear_channel(color.blue)
-}
-
-fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
-    let a = relative_luminance(a);
-    let b = relative_luminance(b);
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn assert_min_contrast(
@@ -1070,6 +1051,44 @@ fn built_in_amber_dark_theme_loads_from_embedded_json() {
         theme_label(AMBER_DARK_THEME_KEY),
         Some("Amber Dark".to_string())
     );
+}
+
+/// The amber-and-cyan pair drawn from the GitHobotnica mark.
+#[test]
+fn built_in_hobotnica_themes_load_and_meet_aa() {
+    let dark = AppTheme::from_key("hobotnica_dark").expect("Hobotnica Dark should load");
+    let light = AppTheme::from_key("hobotnica_light").expect("Hobotnica Light should load");
+
+    assert!(dark.is_dark);
+    assert!(!light.is_dark);
+    assert_eq!(dark.colors.surface.canvas, gpui::rgba(0x0c0d10ff));
+    assert_eq!(dark.colors.surface.panel, gpui::rgba(0x12141aff));
+    assert_eq!(dark.colors.surface.chrome, gpui::rgba(0x181b23ff));
+    assert_eq!(dark.colors.stroke.default, gpui::rgba(0x313744ff));
+    assert_eq!(dark.colors.accent.solid, gpui::rgba(0xf59e0bff));
+    assert_eq!(dark.colors.accent.foreground, gpui::rgba(0xfbbf24ff));
+    assert_eq!(dark.colors.status.info.foreground, gpui::rgba(0x38bdf8ff));
+    assert_eq!(theme_label("hobotnica_dark"), Some("Hobotnica Dark".into()));
+    assert_eq!(
+        theme_label("hobotnica_light"),
+        Some("Hobotnica Light".into())
+    );
+
+    for (key, theme) in [("hobotnica_dark", dark), ("hobotnica_light", light)] {
+        let failures = readability_checks(theme)
+            .into_iter()
+            .filter(|check| check.ratio() < check.minimum)
+            .map(|check| format!("{key} {}: {:.2}", check.name, check.ratio()))
+            .collect::<Vec<_>>();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert_min_contrast(
+            key,
+            "accent.on_solid",
+            theme.colors.accent.on_solid,
+            theme.colors.accent.solid,
+            4.5,
+        );
+    }
 }
 
 #[test]

@@ -138,6 +138,8 @@ pub struct AppState {
     pub repository_open_failures:
         std::collections::BTreeMap<PathBuf, (gitcomet_core::filesystem::OperationId, String)>,
     pub repos: Vec<RepoState>,
+    /// Changes when the projected repository membership or order changes.
+    pub repository_membership_revision: u64,
     pub active_repo: Option<RepoId>,
     /// Unacknowledged open failures, shared by snapshots until they change.
     /// Window routing releases its reservations before acknowledging these.

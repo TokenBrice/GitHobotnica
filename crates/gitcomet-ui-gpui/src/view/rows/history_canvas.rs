@@ -12,6 +12,7 @@ use palette::IntoColor;
 use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 const HISTORY_TAG_CHIP_HEIGHT_PX: f32 = 18.0;
 const HISTORY_TAG_CHIP_PADDING_X_PX: f32 = 6.0;
@@ -1698,6 +1699,169 @@ fn paint_history_ref_connector(
     }
 }
 
+struct HistoryHoverRow {
+    id: usize,
+    repo_id: RepoId,
+    commit_id: CommitId,
+    bounds: Bounds<Pixels>,
+    hitbox: gpui::HitboxId,
+    comparison: Option<(Bounds<Pixels>, SharedString)>,
+    signature: Option<(Bounds<Pixels>, gitcomet_core::domain::CommitSignature)>,
+    date: Option<Bounds<Pixels>>,
+    author: Option<Bounds<Pixels>>,
+    refs: Bounds<Pixels>,
+    message: Bounds<Pixels>,
+    commit_time: std::time::SystemTime,
+    summary: SharedString,
+    author_text: SharedString,
+    when: SharedString,
+    ref_items: Arc<[HistoryRefListItem]>,
+}
+
+impl HistoryHoverRow {
+    fn area(&self, pointer: &gpui::Point<Pixels>) -> Option<HistoryRowHoverArea> {
+        if self
+            .comparison
+            .as_ref()
+            .is_some_and(|(bounds, _)| bounds.contains(pointer))
+        {
+            Some(HistoryRowHoverArea::ComparisonMark)
+        } else if self
+            .signature
+            .as_ref()
+            .is_some_and(|(bounds, _)| bounds.contains(pointer))
+        {
+            Some(HistoryRowHoverArea::Signature)
+        } else if self.date.is_some_and(|bounds| bounds.contains(pointer)) {
+            Some(HistoryRowHoverArea::Date)
+        } else if self.author.is_some_and(|bounds| bounds.contains(pointer)) {
+            Some(HistoryRowHoverArea::Author)
+        } else {
+            None
+        }
+    }
+
+    fn tooltip(&self, area: HistoryRowHoverArea, history: &HistoryView) -> Option<SharedString> {
+        match area {
+            HistoryRowHoverArea::Signature => self
+                .signature
+                .as_ref()
+                .map(|(_, signature)| crate::view::commit_signature::signature_tooltip(signature)),
+            HistoryRowHoverArea::ComparisonMark => self
+                .comparison
+                .as_ref()
+                .map(|(_, label)| comparison_mark_tooltip(label)),
+            HistoryRowHoverArea::Date => Some(history.full_commit_time_text(self.commit_time)),
+            HistoryRowHoverArea::Author => Some(if self.author_text.trim().is_empty() {
+                "Unknown author".into()
+            } else {
+                self.author_text.clone()
+            }),
+        }
+    }
+}
+
+type HoverRows = Rc<RefCell<Vec<HistoryHoverRow>>>;
+
+#[derive(Default)]
+struct PaintingHistoryRows(
+    RefCell<rustc_hash::FxHashMap<(gpui::WindowId, gpui::EntityId), HoverRows>>,
+);
+impl gpui::Global for PaintingHistoryRows {}
+
+fn register_history_hover_row(
+    row: HistoryHoverRow,
+    view: &Entity<HistoryView>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !cx.has_global::<PaintingHistoryRows>() {
+        cx.set_global(PaintingHistoryRows::default());
+    }
+    let key = (window.window_handle().window_id(), view.entity_id());
+    let rows = {
+        let mut painting = cx.global::<PaintingHistoryRows>().0.borrow_mut();
+        if let Some(rows) = painting.get(&key) {
+            rows.borrow_mut().push(row);
+            return;
+        }
+        let rows = Rc::new(RefCell::new(vec![row]));
+        painting.insert(key, Rc::clone(&rows));
+        rows
+    };
+
+    // GPUI can replay this listener with a cached viewport. It owns that
+    // paint's bounds until the viewport paints again and installs a new one.
+    cx.defer(move |cx| {
+        cx.global::<PaintingHistoryRows>()
+            .0
+            .borrow_mut()
+            .remove(&key);
+    });
+    window.on_mouse_event({
+        let view = view.clone();
+        move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let rows = rows.borrow();
+            let pointer = event.position;
+            let ix = rows.partition_point(|row| row.bounds.bottom() <= pointer.y);
+            let row = rows
+                .get(ix)
+                .filter(|row| row.bounds.contains(&pointer) && row.hitbox.is_hovered(window));
+            let next_hover = row.and_then(|row| row.area(&pointer).map(|area| (row.id, area)));
+            if view.read(cx).row_hover(cx) != next_hover {
+                view.update(cx, |history, cx| {
+                    let tooltip = row
+                        .zip(next_hover)
+                        .and_then(|(row, (_, area))| row.tooltip(area, history));
+                    history.update_history_row_hover(next_hover, tooltip, cx);
+                });
+            }
+
+            let Some(row) = row else { return };
+            if !row.ref_items.is_empty() && row.refs.contains(&pointer) {
+                view.update(cx, |history, cx| {
+                    history.show_history_refs_hover(
+                        row.repo_id,
+                        row.commit_id.clone(),
+                        row.refs,
+                        Arc::clone(&row.ref_items),
+                        pointer,
+                        cx,
+                    );
+                });
+            } else if row.message.contains(&pointer) {
+                let next = CommitMessageHoverState {
+                    repo_id: row.repo_id,
+                    commit_id: row.commit_id.clone(),
+                    summary: row.summary.clone(),
+                    author: row.author_text.clone(),
+                    when: row.when.clone(),
+                    source_bounds: row.message,
+                    source_pointer_x: pointer.x,
+                };
+                let view = view.clone();
+                // The root can still be handling the same pointer event.
+                cx.defer(move |cx| {
+                    view.update(cx, |history, cx| {
+                        history.show_commit_message_hover(next, pointer, cx)
+                    });
+                });
+            }
+        }
+    });
+    window.on_mouse_event({
+        let view = view.clone();
+        move |_: &gpui::MouseDownEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |history, _| history.reset_history_row_hover());
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn history_commit_row_canvas(
     theme: AppTheme,
@@ -2317,7 +2481,6 @@ pub(super) fn history_commit_row_canvas(
                 graph_node,
                 is_stash_node || graph_row.is_merge,
                 initials_reveal,
-                window,
                 cx,
             );
             let no_initials = HistoryAuthorVm::default();
@@ -2329,7 +2492,7 @@ pub(super) fn history_commit_row_canvas(
                     }),
                     |window| {
                         window.paint_layer(graph_bounds, |window| {
-                            super::history_graph_paint::paint_history_graph(
+                            super::history_graph_paint::paint_history_graph_with_page(
                                 theme,
                                 graph_row,
                                 graph_row_ix,
@@ -2346,6 +2509,7 @@ pub(super) fn history_commit_row_canvas(
                                 node_bounds,
                                 window,
                                 cx,
+                                Some(&graph_rows),
                             );
                         });
                     },
@@ -2632,162 +2796,29 @@ pub(super) fn history_commit_row_canvas(
                 );
             }
 
-            // Share one move listener and row-level hit test across the canvas
-            // hover areas, avoiding an extra boxed capture set per affordance
-            // on every frame.
-            window.on_mouse_event({
-                let view = view.clone();
-                let commit_id = commit_id.clone();
-                let summary = summary.shared().clone();
-                let hover_author = author.shared().clone();
-                let hover_when = when.shared().clone();
-                let ref_items = Arc::clone(&ref_items);
-                let hitbox = hitbox.clone();
-                let signature_hover = signature_hover.clone();
-                let comparison_mark_hover = comparison_mark_hover.clone();
-                move |event: &gpui::MouseMoveEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble {
-                        return;
-                    }
-                    // The row's hitbox — not its bounds — decides whether this
-                    // row owns the pointer: window-level listeners run whatever
-                    // is painted on top, so anything overlaying the history (the
-                    // collapsed sidebar's popover, a panel, a menu) must win.
-                    let pointer_on_row = hitbox.is_hovered(window);
-
-                    // Canvas cells cannot carry `.tooltip()`, so the signature
-                    // badge, date cell and author node drive the shared host.
-                    //
-                    // Retracting is deliberately NOT gated on the hitbox: the row
-                    // that owns the tooltip is by definition the one the pointer
-                    // just left, so gating it would strand the host's text and
-                    // make every later pointer event in the window respawn the
-                    // host's delay timer.
-                    let hovered_area = if !pointer_on_row {
-                        None
-                    } else if comparison_mark_hover
-                        .as_ref()
-                        .is_some_and(|(bounds, _)| bounds.contains(&event.position))
-                    {
-                        Some(HistoryRowHoverArea::ComparisonMark)
-                    } else if signature_hover
-                        .as_ref()
-                        .is_some_and(|(bounds, _)| bounds.contains(&event.position))
-                    {
-                        Some(HistoryRowHoverArea::Signature)
-                    } else if date_hover_bounds
-                        .is_some_and(|bounds| bounds.contains(&event.position))
-                    {
-                        Some(HistoryRowHoverArea::Date)
-                    } else if author_hover_bounds
-                        .is_some_and(|bounds| bounds.contains(&event.position))
-                    {
-                        Some(HistoryRowHoverArea::Author)
-                    } else {
-                        None
-                    };
-                    let next_hover = hovered_area.map(|area| (row_id, area));
-                    let current_hover = view.read(cx).row_hover(cx);
-                    // Gate hard: this listener runs for every visible row on
-                    // every pixel of movement. Only this row's own hover is ever
-                    // retracted, so rows never fight over the host.
-                    if current_hover != next_hover
-                        && (next_hover.is_some()
-                            || matches!(current_hover, Some((ix, _)) if ix == row_id))
-                    {
-                        let signature = match hovered_area {
-                            Some(HistoryRowHoverArea::Signature) => signature_hover
-                                .as_ref()
-                                .map(|(_, signature)| signature.clone()),
-                            _ => None,
-                        };
-                        view.update(cx, |this, cx| {
-                            // Built here, once per hover transition, rather than
-                            // once per row per frame.
-                            let tooltip = match hovered_area {
-                                Some(HistoryRowHoverArea::Signature) => signature
-                                    .as_ref()
-                                    .map(crate::view::commit_signature::signature_tooltip),
-                                Some(HistoryRowHoverArea::ComparisonMark) => comparison_mark_hover
-                                    .as_ref()
-                                    .map(|(_, label)| comparison_mark_tooltip(label)),
-                                Some(HistoryRowHoverArea::Date) => {
-                                    Some(this.full_commit_time_text(commit_time))
-                                }
-                                Some(HistoryRowHoverArea::Author) => {
-                                    Some(if hover_author.trim().is_empty() {
-                                        "Unknown author".into()
-                                    } else {
-                                        hover_author.clone()
-                                    })
-                                }
-                                None => None,
-                            };
-                            this.update_history_row_hover(next_hover, tooltip, cx);
-                        });
-                    }
-
-                    if !pointer_on_row {
-                        return;
-                    }
-
-                    if !ref_items.is_empty() && refs_hover_bounds.contains(&event.position) {
-                        view.update(cx, |this, cx| {
-                            this.show_history_refs_hover(
-                                repo_id,
-                                commit_id.clone(),
-                                refs_hover_bounds,
-                                Arc::clone(&ref_items),
-                                event.position,
-                                cx,
-                            );
-                        });
-                        return;
-                    }
-
-                    // The card is scoped to the message cell rather than the
-                    // whole row: it is about the message, and pointing at the
-                    // graph, the refs, the author or the date should not summon
-                    // it. Closing is driven centrally from the window root, so
-                    // rows the pointer merely passes over do no work.
-                    if !message_hover_bounds.contains(&event.position) {
-                        return;
-                    }
-                    // Deliberately no "is the card already open on this commit"
-                    // shortcut here. Answering it means reading the root view
-                    // and the hover host, and `Entity::read` aborts the process
-                    // when its target is mid-update -- which the `cx.defer`
-                    // below exists precisely because it can be. `show` is
-                    // already a no-op for a card that is open on this commit.
-                    let next = CommitMessageHoverState {
-                        repo_id,
-                        commit_id: commit_id.clone(),
-                        summary: summary.clone(),
-                        author: hover_author.clone(),
-                        when: hover_when.clone(),
-                        source_bounds: message_hover_bounds,
-                        source_pointer_x: event.position.x,
-                    };
-                    let view = view.clone();
-                    let pointer = event.position;
-                    // Deferred so the update does not nest inside whatever
-                    // update is already in flight on the root view.
-                    cx.defer(move |cx| {
-                        view.update(cx, |this, cx| {
-                            this.show_commit_message_hover(next, pointer, cx)
-                        });
-                    });
-                }
-            });
-
-            window.on_mouse_event({
-                let view = view.clone();
-                move |_: &gpui::MouseDownEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        view.update(cx, |this, _| this.reset_history_row_hover());
-                    }
-                }
-            });
+            register_history_hover_row(
+                HistoryHoverRow {
+                    id: row_id,
+                    repo_id,
+                    commit_id: commit_id.clone(),
+                    bounds: hitbox.bounds,
+                    hitbox: hitbox.id,
+                    comparison: comparison_mark_hover,
+                    signature: signature_hover,
+                    date: date_hover_bounds,
+                    author: author_hover_bounds,
+                    refs: refs_hover_bounds,
+                    message: message_hover_bounds,
+                    commit_time,
+                    summary: summary.shared().clone(),
+                    author_text: author.shared().clone(),
+                    when: when.shared().clone(),
+                    ref_items: Arc::clone(&ref_items),
+                },
+                &view,
+                window,
+                cx,
+            );
             let target = crate::kit::click::canvas_target(
                 "history-menu",
                 (view.entity_id(), repo_id.0, commit_id.as_ref()),

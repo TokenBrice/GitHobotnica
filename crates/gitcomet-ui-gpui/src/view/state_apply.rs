@@ -237,12 +237,91 @@ impl GitCometView {
             None,
             &FxHashMap::default(),
             &initial,
+            true,
             &mut follow_up_msgs,
             cx,
         );
+        self.sync_store_progress(&initial, Some(active_store_hooks(&initial)), true, true, cx);
         for msg in follow_up_msgs {
             self.store.dispatch(msg);
         }
+    }
+
+    fn sync_store_progress(
+        &self,
+        next: &AppState,
+        next_hook_progress: Option<Vec<(RepoId, GitHookOperation)>>,
+        submodules_changed: bool,
+        maintenance_changed: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let feedback_changed = next_hook_progress.is_some();
+        let next_submodule_add_progress = submodules_changed.then(|| {
+            next.repos
+                .iter()
+                .filter_map(|repo| repo.submodule_add_in_flight.clone())
+                .collect::<Vec<_>>()
+        });
+        let next_operation_progress = feedback_changed.then(|| {
+            next.repos
+                .iter()
+                .flat_map(|repo| {
+                    repo.feedback
+                        .hook_activity
+                        .iter()
+                        .filter(|operation| {
+                            operation.progress_lane
+                                && (!operation.is_reportable() || operation.command.is_some())
+                                && operation.status.is_active()
+                        })
+                        .map(move |operation| {
+                            let name = repo.spec.workdir.file_name().map_or_else(
+                                || repo.spec.workdir.display().to_string(),
+                                |name| name.to_string_lossy().into_owned(),
+                            );
+                            super::operation_progress::OperationProgress::from_operation(
+                                repo.id, &name, operation,
+                            )
+                        })
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let next_maintenance_recommendations = maintenance_changed.then(|| {
+            next.repos
+                .iter()
+                .filter(|repo| repo.maintenance.recommended)
+                .map(
+                    |repo| super::operation_progress::MaintenanceRecommendation {
+                        repo_id: repo.id,
+                        repo_name: repo.spec.workdir.file_name().map_or_else(
+                            || repo.spec.workdir.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        ),
+                    },
+                )
+                .collect::<Vec<_>>()
+        });
+
+        let hook_activity_workflow_repo = self
+            .hook_activity_workflow_repo_id(cx)
+            .or_else(|| self.pending_hook_activity_open.map(|(repo_id, _)| repo_id));
+        self.toast_host.update(cx, |host, cx| {
+            host.sync_clone_progress(next.clone.as_ref(), cx);
+            if let Some(progress) = next_submodule_add_progress {
+                host.sync_submodule_add_progress(&progress, cx);
+            }
+            if let Some(progress) = next_hook_progress {
+                host.sync_hook_progress(progress, cx);
+            }
+            if let Some(progress) = next_operation_progress {
+                host.sync_operation_progress(progress, cx);
+            }
+            if let Some(recommendations) = next_maintenance_recommendations {
+                host.sync_maintenance_recommendations(recommendations, cx);
+            }
+            host.set_hook_activity_dialog_repo(hook_activity_workflow_repo, cx);
+        });
     }
 
     fn consume_store_feedback(
@@ -250,6 +329,7 @@ impl GitCometView {
         previous_notifications_seq: Option<u64>,
         previous_repos: &FxHashMap<RepoId, &RepoState>,
         next: &AppState,
+        feedback_changed: bool,
         follow_up_msgs: &mut Vec<Msg>,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -282,10 +362,15 @@ impl GitCometView {
             self.push_toast(kind, notification.message, cx);
         }
 
-        for next_repo in &next.repos {
+        for next_repo in next.repos.iter().filter(|_| feedback_changed) {
             let feedback = &next_repo.feedback;
             // The numbering restarts with each lifetime of the repository.
             let previous_repo = previous_repos.get(&next_repo.id).copied();
+            if previous_repo.is_some_and(|repo| {
+                repo.lifetime() == next_repo.lifetime() && Arc::ptr_eq(&repo.feedback, feedback)
+            }) {
+                continue;
+            }
             let (old_diagnostics_seq, old_command_log_seq) = previous_repo
                 .filter(|r| r.lifetime() == next_repo.lifetime())
                 .map_or((0, 0), |r| {
@@ -419,17 +504,49 @@ impl GitCometView {
         cx: &mut gpui::Context<Self>,
     ) -> bool {
         let previous = Arc::clone(&self.state);
-        let previous_repos: FxHashMap<_, _> =
-            previous.repos.iter().map(|repo| (repo.id, repo)).collect();
-        let open_ids: FxHashSet<_> = next.repos.iter().map(|repo| repo.id).collect();
-        note_opened_repos_for_activation(
-            &previous_repos,
-            &next,
-            &open_ids,
-            &mut self.last_repo_activation_dispatch_at,
-            Instant::now(),
+        let membership_changed = repository_membership_changed(&previous, &next);
+        let (
+            mut feedback_changed,
+            mut submodules_changed,
+            mut maintenance_changed,
+            mut open_changed,
+        ) = (
+            membership_changed,
+            membership_changed,
+            membership_changed,
+            membership_changed,
         );
-        let workspace_membership_changed = workspace_membership_changed(&previous, &next);
+        if !membership_changed {
+            for (old, repo) in previous.repos.iter().zip(&next.repos) {
+                feedback_changed |= !Arc::ptr_eq(&old.feedback, &repo.feedback);
+                submodules_changed |= old.submodule_add_in_flight != repo.submodule_add_in_flight;
+                maintenance_changed |= old.maintenance.recommended != repo.maintenance.recommended;
+                open_changed |= matches!(old.open, Loadable::Ready(_))
+                    != matches!(repo.open, Loadable::Ready(_));
+            }
+        }
+        let workspace_membership_changed = membership_changed
+            || previous.active_repo != next.active_repo
+            || !Arc::ptr_eq(&previous.repo_open_failures, &next.repo_open_failures);
+        let previous_repos: FxHashMap<_, _> = if feedback_changed || open_changed {
+            previous.repos.iter().map(|repo| (repo.id, repo)).collect()
+        } else {
+            FxHashMap::default()
+        };
+        let open_ids: FxHashSet<_> = if open_changed || workspace_membership_changed {
+            next.repos.iter().map(|repo| repo.id).collect()
+        } else {
+            FxHashSet::default()
+        };
+        if open_changed {
+            note_opened_repos_for_activation(
+                &previous_repos,
+                &next,
+                &open_ids,
+                &mut self.last_repo_activation_dispatch_at,
+                Instant::now(),
+            );
+        }
         let repo_open_failed =
             next.repo_open_failure_revision > self.state.repo_open_failure_revision;
         let git_runtime_changed = self.state.git_runtime != next.git_runtime;
@@ -453,126 +570,75 @@ impl GitCometView {
             Some(previous.notifications_seq),
             &previous_repos,
             &next,
+            feedback_changed,
             &mut follow_up_msgs,
             cx,
         );
 
-        let next_submodule_add_progress = next
-            .repos
-            .iter()
-            .filter_map(|repo| repo.submodule_add_in_flight.clone())
-            .collect::<Vec<_>>();
-        let next_hook_progress = next
-            .repos
-            .iter()
-            .flat_map(|repo| {
-                repo.feedback
-                    .hook_activity
-                    .iter()
-                    .filter(|operation| operation.is_reportable() && operation.status.is_active())
-                    .cloned()
-                    .map(move |operation| (repo.id, operation))
-            })
-            .collect::<Vec<_>>();
+        let next_hook_progress = feedback_changed.then(|| active_store_hooks(&next));
+        if membership_changed {
+            self.minimized_hook_activity_repos
+                .retain(|repo_id| open_ids.contains(repo_id));
+        }
+        if let Some(next_hook_progress) = &next_hook_progress {
+            let active_hook_chains = next_hook_progress
+                .iter()
+                .map(|(repo_id, operation)| (*repo_id, operation.id))
+                .collect::<FxHashSet<_>>();
+            self.minimized_hook_activity_chains
+                .retain(|chain| active_hook_chains.contains(chain));
 
-        let next_operation_progress = next
-            .repos
-            .iter()
-            .flat_map(|repo| {
-                repo.feedback
-                    .hook_activity
-                    .iter()
-                    .filter(|operation| {
-                        operation.progress_lane
-                            && (!operation.is_reportable() || operation.command.is_some())
-                            && operation.status.is_active()
-                    })
-                    .map(move |operation| {
-                        let name = repo.spec.workdir.file_name().map_or_else(
-                            || repo.spec.workdir.display().to_string(),
-                            |name| name.to_string_lossy().into_owned(),
-                        );
-                        super::operation_progress::OperationProgress::from_operation(
-                            repo.id, &name, operation,
-                        )
-                    })
-            })
-            .collect::<Vec<_>>();
-
-        let next_maintenance_recommendations = next
-            .repos
-            .iter()
-            .filter(|repo| repo.maintenance.recommended)
-            .map(
-                |repo| super::operation_progress::MaintenanceRecommendation {
-                    repo_id: repo.id,
-                    repo_name: repo.spec.workdir.file_name().map_or_else(
-                        || repo.spec.workdir.display().to_string(),
-                        |name| name.to_string_lossy().into_owned(),
-                    ),
-                },
-            )
-            .collect::<Vec<_>>();
-
-        let active_hook_chains = next_hook_progress
-            .iter()
-            .map(|(repo_id, operation)| (*repo_id, operation.id))
-            .collect::<FxHashSet<_>>();
-        self.minimized_hook_activity_chains
-            .retain(|chain| active_hook_chains.contains(chain));
-        self.minimized_hook_activity_repos
-            .retain(|repo_id| open_ids.contains(repo_id));
-        self.sync_minimized_hook_activity_indicator(cx);
-
-        let newly_started_hook_chains = next_hook_progress
-            .iter()
-            .filter(|(repo_id, operation)| {
-                !previous_repos
-                    .get(repo_id)
-                    .and_then(|repo| {
-                        repo.feedback
-                            .hook_activity
-                            .iter()
-                            .find(|previous| previous.id == operation.id)
-                    })
-                    .is_some_and(|previous| previous.is_reportable() && previous.status.is_active())
-            })
-            .map(|(repo_id, operation)| (*repo_id, operation.id, operation.time))
-            .collect::<Vec<_>>();
-
-        if !newly_started_hook_chains.is_empty() && !self.hook_activity_workflow_is_open(cx) {
-            let another_overlay_is_open = self.is_overlay_open(cx) || self.command_palette_open;
-            if another_overlay_is_open {
-                self.minimized_hook_activity_chains.extend(
-                    newly_started_hook_chains
-                        .iter()
-                        .map(|(repo_id, operation_id, _)| (*repo_id, *operation_id)),
-                );
-            } else if let Some((repo_id, operation_id, _)) = newly_started_hook_chains
-                .into_iter()
-                .filter(|(repo_id, operation_id, _)| {
-                    !self.minimized_hook_activity_repos.contains(repo_id)
-                        && !self
-                            .minimized_hook_activity_chains
-                            .contains(&(*repo_id, *operation_id))
+            let newly_started_hook_chains = next_hook_progress
+                .iter()
+                .filter(|(repo_id, operation)| {
+                    !previous_repos
+                        .get(repo_id)
+                        .and_then(|repo| {
+                            repo.feedback
+                                .hook_activity
+                                .iter()
+                                .find(|previous| previous.id == operation.id)
+                        })
+                        .is_some_and(|previous| {
+                            previous.is_reportable() && previous.status.is_active()
+                        })
                 })
-                .max_by_key(|(_, _, time)| *time)
-            {
-                self.pending_hook_activity_open = Some((repo_id, operation_id));
+                .map(|(repo_id, operation)| (*repo_id, operation.id, operation.time))
+                .collect::<Vec<_>>();
+
+            if !newly_started_hook_chains.is_empty() && !self.hook_activity_workflow_is_open(cx) {
+                let another_overlay_is_open = self.is_overlay_open(cx) || self.command_palette_open;
+                if another_overlay_is_open {
+                    self.minimized_hook_activity_chains.extend(
+                        newly_started_hook_chains
+                            .iter()
+                            .map(|(repo_id, operation_id, _)| (*repo_id, *operation_id)),
+                    );
+                } else if let Some((repo_id, operation_id, _)) = newly_started_hook_chains
+                    .into_iter()
+                    .filter(|(repo_id, operation_id, _)| {
+                        !self.minimized_hook_activity_repos.contains(repo_id)
+                            && !self
+                                .minimized_hook_activity_chains
+                                .contains(&(*repo_id, *operation_id))
+                    })
+                    .max_by_key(|(_, _, time)| *time)
+                {
+                    self.pending_hook_activity_open = Some((repo_id, operation_id));
+                }
             }
         }
+        if feedback_changed {
+            self.sync_minimized_hook_activity_indicator(cx);
+        }
 
-        let hook_activity_workflow_repo = self
-            .hook_activity_workflow_repo_id(cx)
-            .or_else(|| self.pending_hook_activity_open.map(|(repo_id, _)| repo_id));
-        self.toast_host.update(cx, |host, cx| {
-            host.sync_clone_progress(next.clone.as_ref(), cx);
-            host.sync_submodule_add_progress(&next_submodule_add_progress, cx);
-            host.sync_hook_progress(next_hook_progress, cx);
-            host.sync_operation_progress(next_operation_progress, cx);
-            host.sync_maintenance_recommendations(next_maintenance_recommendations, cx);
-            host.set_hook_activity_dialog_repo(hook_activity_workflow_repo, cx);
-        });
+        self.sync_store_progress(
+            &next,
+            next_hook_progress,
+            submodules_changed,
+            maintenance_changed,
+            cx,
+        );
 
         #[cfg(target_os = "macos")]
         if self.view_mode == GitCometViewMode::Normal {
@@ -586,8 +652,10 @@ impl GitCometView {
             {
                 cx.defer(crate::app::refresh_macos_app_menus);
             }
-            for path in newly_opened_repo_paths(&previous_repos, next.as_ref()) {
-                cx.add_recent_document(&path);
+            if open_changed {
+                for path in newly_opened_repo_paths(&previous_repos, next.as_ref()) {
+                    cx.add_recent_document(&path);
+                }
             }
             // Every publication lands here; re-read the session file (a read
             // and JSON parse on the UI thread) only after it was written.
@@ -599,7 +667,8 @@ impl GitCometView {
             }
         }
 
-        let repos_closed = previous_repos.keys().any(|id| !open_ids.contains(id));
+        let repos_closed =
+            membership_changed && previous_repos.keys().any(|id| !open_ids.contains(id));
         // Asking for the repository's canvas, as opening a file or commit
         // does, takes the main slot back from the document viewer or an overlay.
         let uncover = (self.documents_active || self.canvas_overlay_shown())
@@ -774,21 +843,37 @@ impl GitCometView {
     }
 }
 
-fn workspace_membership_changed(previous: &AppState, next: &AppState) -> bool {
-    fn member(repo: &RepoState) -> (RepoId, &std::path::Path, bool) {
+fn active_store_hooks(state: &AppState) -> Vec<(RepoId, GitHookOperation)> {
+    state
+        .repos
+        .iter()
+        .flat_map(|repo| {
+            repo.feedback
+                .hook_activity
+                .iter()
+                .filter(|operation| operation.is_reportable() && operation.status.is_active())
+                .cloned()
+                .map(move |operation| (repo.id, operation))
+        })
+        .collect()
+}
+
+fn repository_membership_changed(previous: &AppState, next: &AppState) -> bool {
+    fn member(repo: &RepoState) -> (RepoId, u64, &std::path::Path, bool) {
         (
             repo.id,
+            repo.lifetime(),
             &repo.spec.workdir,
             repo.is_provisional_external_drop_open(),
         )
     }
-    previous.active_repo != next.active_repo
-        || !Arc::ptr_eq(&previous.repo_open_failures, &next.repo_open_failures)
-        || !previous
-            .repos
-            .iter()
-            .map(member)
-            .eq(next.repos.iter().map(member))
+    previous.repository_membership_revision != next.repository_membership_revision
+        || ((cfg!(test) || next.repository_membership_revision == 0)
+            && !previous
+                .repos
+                .iter()
+                .map(member)
+                .eq(next.repos.iter().map(member)))
 }
 
 #[cfg(target_os = "macos")]

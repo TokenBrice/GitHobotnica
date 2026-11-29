@@ -16,6 +16,7 @@ GitComet Dark.
 | Dark | Light | Source |
 | --- | --- | --- |
 | GitComet Dark, Amber Dark | GitComet Light, Sunset Veil | GitComet |
+| Hobotnica Dark | Hobotnica Light | GitHobotnica |
 | Grove Dark, Ocean Dark, Ember Dark, Iris Dark, Rose Dark | Grove Light, Ocean Light, Ember Light, Iris Light, Rose Light | GitComet, palettes adapted from [t3code](https://github.com/pingdotgg/t3code) |
 | Tokyo Night, Tokyo Night Storm | Tokyo Night Light | [Tokyo Night](https://github.com/tokyo-night/tokyo-night-vscode-theme) |
 | GitHub Dark | GitHub Light | [GitHub VS Code Theme](https://github.com/primer/github-vscode-theme) |

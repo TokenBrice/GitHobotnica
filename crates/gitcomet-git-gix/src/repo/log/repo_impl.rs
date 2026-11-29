@@ -1,5 +1,75 @@
 use super::*;
 use crate::util::push_literal_paths;
+use std::io::{self, BufRead, BufReader, Read as _};
+
+/// One cached window contains the anchor commit and a bounded lookahead.
+const FILE_FOLLOW_WINDOW: usize = 128;
+
+fn read_file_follow_window(
+    stdout: impl io::Read,
+    anchor: Option<&CommitId>,
+    count: usize,
+) -> Result<(Vec<Commit>, usize)> {
+    let mut stdout = BufReader::new(stdout);
+    let mut record = Vec::new();
+    let mut offset = 0;
+    if let Some(anchor) = anchor {
+        loop {
+            record.clear();
+            if stdout.read_until(b'\x1e', &mut record)? == 0 {
+                return Ok((Vec::new(), 0));
+            }
+            if record.trim_ascii().is_empty() {
+                continue;
+            }
+            offset += 1;
+            if record
+                .trim_ascii_start()
+                .split(|byte| *byte == b'\x1f')
+                .next()
+                == Some(anchor.as_ref().as_bytes())
+            {
+                break;
+            }
+        }
+    }
+    let commits = if count == usize::MAX {
+        parse_git_log_pretty_records_from_reader(record.as_slice().chain(stdout))?.commits
+    } else {
+        let mut window = record;
+        for _ in usize::from(anchor.is_some())..count {
+            if stdout.read_until(b'\x1e', &mut window)? == 0 {
+                break;
+            }
+        }
+        // Cursors from older snapshots lack a position. Drain the rest in
+        // that fallback so git can exit normally without retaining the tail.
+        io::copy(&mut stdout, &mut io::sink())?;
+        parse_git_log_pretty_records_from_reader(window.as_slice())?.commits
+    };
+    Ok((commits, offset))
+}
+
+fn follow_cursor_position(cursor: &LogCursor, head: Option<gix::ObjectId>) -> Option<usize> {
+    let head = head?;
+    if object_id_from_commit_id(cursor.resume_from.as_ref()?, head.kind())? != head {
+        return None;
+    }
+    cursor
+        .resume_token
+        .as_deref()?
+        .strip_prefix("file-follow:")?
+        .parse()
+        .ok()
+}
+
+fn stamp_file_follow_cursor(page: &mut LogPage, head: Option<gix::ObjectId>, offset: usize) {
+    let count = page.commits.len();
+    if let (Some(cursor), Some(head)) = (&mut page.next_cursor, head) {
+        cursor.resume_from = Some(CommitId(oid_to_arc_str(head.as_ref())));
+        cursor.resume_token = Some(format!("file-follow:{}", offset.saturating_add(count)).into());
+    }
+}
 
 impl GixRepo {
     pub(super) fn log_page_cache_key(
@@ -487,29 +557,37 @@ impl GixRepo {
         Ok(renames)
     }
 
-    /// `path`'s history followed from `from`, or from `HEAD`.
-    pub(super) fn log_follow_commits(
+    /// Walk from the pinned head and retain only the requested window. A
+    /// cursor position bounds git's traversal without using `--skip`, which
+    /// can lose the rename transition on versions of git that support follow.
+    fn log_follow_window(
         &self,
-        path: &Path,
-        from: Option<gix::ObjectId>,
-        max_count: Option<usize>,
-    ) -> Result<Vec<Commit>> {
+        key: &super::LogFileFollowCacheKey,
+        anchor: Option<CommitId>,
+        offset: Option<usize>,
+        count: usize,
+    ) -> Result<(Vec<Commit>, usize)> {
         let mut cmd = self.git_workdir_cmd();
         cmd.arg("log")
             .arg("--follow")
-            // `log.showSignature=true` would print the signature check ahead
-            // of each record, inside its hash field.
             .arg("--no-show-signature")
             .arg("--date=unix")
             .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ct%x1f%s%x1e");
-        if let Some(max_count) = max_count {
+        if let Some(max_count) = offset
+            .and_then(|offset| {
+                offset
+                    .saturating_sub(usize::from(anchor.is_some()))
+                    .checked_add(count)
+            })
+            .and_then(|count| i32::try_from(count).ok())
+        {
             cmd.arg(format!("-n{max_count}"));
         }
-        cmd.args(from.map(|id| id.to_string()));
-        push_literal_paths(&mut cmd, [path]);
+        cmd.args(key.head_oid.map(|id| id.to_string()));
+        push_literal_paths(&mut cmd, [&key.path]);
 
-        run_git_parsed_stdout(cmd, "git log --follow", false, |stdout| {
-            parse_git_log_pretty_records_from_reader(stdout).map(|page| page.commits)
+        run_git_parsed_stdout(cmd, "git log --follow", false, move |stdout| {
+            read_file_follow_window(stdout, anchor.as_ref(), count)
         })
     }
 
@@ -1016,37 +1094,44 @@ impl GixRepo {
         if limit == 0 {
             return Ok(Arc::new(empty_log_page()));
         }
-        let path = &self.head_name_of(path);
-
-        // Only the first page is bounded. `git log --follow` does not combine
-        // reliably with `--skip` across renames. Cursor pages cache the full
-        // follow result so repeated "load more" requests do not rescan history.
-        if cursor.is_none() {
-            // One past the limit tells the page whether more follow; a limit
-            // that cannot grow reads as "every commit" and drops the bound.
-            let commits = self.log_follow_commits(path, None, limit.checked_add(1))?;
-            return paginate_commits(commits.into_iter().map(Ok), limit, cursor).map(Arc::new);
+        let key = self.log_file_follow_cache_key(&self.head_name_of(path))?;
+        let Some(cursor) = cursor else {
+            let (commits, _) =
+                self.log_follow_window(&key, None, Some(0), limit.saturating_add(1))?;
+            let mut page = paginate_commits(commits.into_iter().map(Ok), limit, None)?;
+            stamp_file_follow_cursor(&mut page, key.head_oid, 0);
+            return Ok(Arc::new(page));
+        };
+        let offset = follow_cursor_position(cursor, key.head_oid);
+        if let Some(offset) = offset
+            && let Some(commits) = self.cached_log_file_follow_commits(&key)
+            && let Some(start) = commits
+                .iter()
+                .position(|commit| commit.id == cursor.last_seen)
+            && (commits.len() < FILE_FOLLOW_WINDOW || commits.len() - start - 1 > limit)
+        {
+            let mut page =
+                paginate_commits(commits[start + 1..].iter().cloned().map(Ok), limit, None)?;
+            stamp_file_follow_cursor(&mut page, key.head_oid, offset);
+            return Ok(Arc::new(page));
         }
 
-        let cache_key = self.log_file_follow_cache_key(path)?;
-        let commits = if let Some(commits) = self.cached_log_file_follow_commits(&cache_key) {
-            commits
+        let count = limit.saturating_add(2).max(FILE_FOLLOW_WINDOW);
+        let anchor = Some(cursor.last_seen.clone());
+        let (mut commits, mut seen) =
+            self.log_follow_window(&key, anchor.clone(), offset, count)?;
+        if offset.is_some() && (commits.is_empty() || seen != offset.unwrap_or_default()) {
+            (commits, seen) = self.log_follow_window(&key, anchor, None, count)?;
+        }
+        let mut page = if count == FILE_FOLLOW_WINDOW && !commits.is_empty() {
+            let page = paginate_commits(commits.iter().skip(1).cloned().map(Ok), limit, None)?;
+            self.store_log_file_follow_commits(key.clone(), Arc::new(commits));
+            page
         } else {
-            let commits = Arc::new(self.log_follow_commits(path, cache_key.head_oid, None)?);
-            self.store_log_file_follow_commits(cache_key, Arc::clone(&commits));
-            commits
+            paginate_commits(commits.into_iter().skip(1).map(Ok), limit, None)?
         };
-        // Clone only the tail from the cursor on: the follow history can be
-        // tens of thousands of commits, and the cursor gate would discard every
-        // clone before `last_seen` anyway.
-        let start = cursor
-            .and_then(|cursor| {
-                commits
-                    .iter()
-                    .position(|commit| commit.id == cursor.last_seen)
-            })
-            .unwrap_or(0);
-        paginate_commits(commits[start..].iter().cloned().map(Ok), limit, cursor).map(Arc::new)
+        stamp_file_follow_cursor(&mut page, key.head_oid, seen);
+        Ok(Arc::new(page))
     }
 
     pub(in super::super) fn commit_details_impl(&self, id: &CommitId) -> Result<CommitDetails> {
@@ -1387,4 +1472,67 @@ fn append_focus_target_tips(
         }
     }
     Ok(())
+}
+
+#[test]
+fn log_file_page_stream_reads_a_bounded_window_after_the_anchor() {
+    use std::fmt::Write as _;
+    let mut log = String::new();
+    for ix in 1..=500 {
+        write!(log, "{ix:040x}\x1f\x1fauthor\x1f0\x1fcommit\x1e\n").unwrap();
+    }
+    let anchor = CommitId(format!("{:040x}", 48).into());
+    let (commits, offset) =
+        read_file_follow_window(log.as_bytes(), Some(&anchor), FILE_FOLLOW_WINDOW).unwrap();
+    assert_eq!(offset, 48);
+    assert_eq!(commits.len(), FILE_FOLLOW_WINDOW);
+    assert_eq!(commits.first().unwrap().id, anchor);
+    assert_eq!(commits.last().unwrap().id.as_ref(), format!("{:040x}", 175));
+}
+
+#[test]
+fn log_file_page_caches_a_bounded_page_two_window_across_a_rename() {
+    use crate::test_support::{git_success, init_test_repo, open_repo};
+    use std::fmt::Write as _;
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = temp.path();
+    init_test_repo(workdir);
+    let mut input = String::new();
+    for ix in 0..(FILE_FOLLOW_WINDOW + 12) {
+        write!(
+            input,
+            "commit refs/heads/file-fixture\ncommitter Author <author@example.com> {} +0000\ndata 0\n",
+            ix + 1
+        ).unwrap();
+        if ix == FILE_FOLLOW_WINDOW + 10 {
+            input.push_str("R original.txt renamed.txt\n");
+        } else {
+            let name = if ix > FILE_FOLLOW_WINDOW + 10 {
+                "renamed.txt"
+            } else {
+                "original.txt"
+            };
+            write!(input, "M 100644 inline {name}\ndata 4\n{ix:03}\n").unwrap();
+        }
+        input.push('\n');
+    }
+    super::tests::git_with_stdin(workdir, &["fast-import", "--quiet"], input.as_bytes());
+    git_success(workdir, &["switch", "--quiet", "file-fixture"]);
+    let repo = open_repo(workdir);
+    let path = Path::new("renamed.txt");
+    let first = repo.log_file_page_impl(path, 1, None).unwrap();
+    let second = repo
+        .log_file_page_impl(path, 1, first.next_cursor.as_ref())
+        .unwrap();
+    let cache = repo.history_cache.file_follow.lock().unwrap();
+    assert_eq!(cache[0].commits.len(), FILE_FOLLOW_WINDOW);
+    drop(cache);
+    let third = repo
+        .log_file_page_impl(path, 1, second.next_cursor.as_ref())
+        .unwrap();
+    let whole = repo.log_file_page_impl(path, 3, None).unwrap();
+    assert_eq!(whole.commits[0].id, first.commits[0].id);
+    assert_eq!(whole.commits[1].id, second.commits[0].id);
+    assert_eq!(whole.commits[2].id, third.commits[0].id);
+    assert!(third.next_cursor.is_some());
 }

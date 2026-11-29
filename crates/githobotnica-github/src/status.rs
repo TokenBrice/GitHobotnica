@@ -1,24 +1,26 @@
-//! A status bar item for the current branch's pull request: its number,
-//! state and checks, opening it on click.
+//! Shared pull request and check status for branches shown in the status bar.
 
-use crate::api::{CheckOutcome, PullSummary};
-use crate::github::{GitHub, github, spawn_work};
+use crate::api::{BranchPull, BranchPulls, CheckOutcome, Client, RepoRef};
+use crate::github::{CancellableTask, GitHub, github, spawn_work_cancellable};
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::{self, Open};
 use crate::ui;
 use gitcomet_extension_api::{RepositoryHandle, StateSubscription, WindowHost};
 use gitcomet_state::model::{AppState, RepoId};
 use gitcomet_ui_kit::gpui::prelude::*;
-use gitcomet_ui_kit::gpui::{Context, Entity, SharedString, Subscription, Task, Window, div};
-use std::time::Duration;
+use gitcomet_ui_kit::gpui::{
+    App, Context, Entity, Global, SharedString, Subscription, Task, Window, WindowId, div,
+};
+use lru::LruCache;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
-/// What the item looks up: the active repository's branch, where it is
-/// pushed, and the repository's GitHub remotes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BranchKey {
     repo_id: RepoId,
     branch: String,
-    upstream_remote: Option<String>,
+    head_repo: Option<RepoRef>,
     remotes: Vec<GitHubRemote>,
 }
 
@@ -26,41 +28,238 @@ fn branch_key(state: &AppState) -> Option<BranchKey> {
     let repo_id = state.active_repo?;
     let repo = state.repos.iter().find(|repo| repo.id == repo_id)?;
     let branch = repo.head_branch.ready()?.clone();
-    if branch.is_empty() || branch == "HEAD" {
+    let remotes = github_remotes(state, repo_id);
+    if branch.is_empty()
+        || matches!(branch.as_str(), "HEAD" | "main" | "master" | "dev")
+        || remotes.is_empty()
+        || remotes
+            .iter()
+            .any(|remote| remote.default_branch.as_deref() == Some(&branch))
+    {
         return None;
     }
-    let upstream_remote = repo
+    let upstream = repo
         .branches
         .ready()
         .and_then(|branches| branches.iter().find(|candidate| candidate.name == branch))
-        .and_then(|branch| branch.upstream.as_ref())
-        .map(|upstream| upstream.remote.clone());
-    let remotes = github_remotes(state, repo_id);
-    (!remotes.is_empty()).then_some(BranchKey {
+        .and_then(|branch| branch.upstream.as_ref());
+    let tracked = upstream.and_then(|upstream| {
+        remotes
+            .iter()
+            .find(|remote| remote.remote == upstream.remote)
+    });
+    let branch = upstream
+        .filter(|_| tracked.is_some())
+        .map_or(branch, |upstream| upstream.branch.clone());
+    if matches!(branch.as_str(), "main" | "master" | "dev")
+        || remotes
+            .iter()
+            .any(|remote| remote.default_branch.as_deref() == Some(&branch))
+    {
+        return None;
+    }
+    let head_repo = tracked
+        .or_else(|| remotes.iter().find(|remote| remote.remote == "origin"))
+        .map(|remote| remote.repo.clone());
+    Some(BranchKey {
         repo_id,
         branch,
-        upstream_remote,
+        head_repo,
         remotes,
     })
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct RemoteBranch {
+    repo: RepoRef,
+    owner: String,
+    branch: String,
+}
+
+#[derive(Clone, Default)]
+struct BranchResult {
+    etag: Option<String>,
+    pull: Option<BranchPull>,
+    checks: Option<CheckOutcome>,
+}
+
+impl BranchResult {
+    fn apply_pulls(&mut self, pulls: BranchPulls) {
+        if let BranchPulls::Updated { pull, etag } = pulls {
+            if self.pull.as_ref().map(BranchPull::head_sha)
+                != pull.as_ref().map(BranchPull::head_sha)
+            {
+                self.checks = None;
+            }
+            self.pull = pull;
+            self.etag = etag;
+        }
+    }
+
+    fn poll(mut self, client: &Client, key: &RemoteBranch) -> crate::api::Result<Self> {
+        self.apply_pulls(client.pulls_for_branch(
+            &key.repo,
+            &key.owner,
+            &key.branch,
+            self.etag.as_deref(),
+        )?);
+        // Updating checks does not change the pull list's ETag.
+        if let Some(pull) = &self.pull
+            && !client.background_paused()
+            && let Ok(rollup) = client.pull_check_rollup(&key.repo, pull.number, pull.head_sha())
+        {
+            self.checks = rollup.map(|rollup| CheckOutcome::of_rollup(&rollup.state));
+        }
+        Ok(self)
+    }
+}
+
+struct Entry {
+    result: BranchResult,
+    due: Instant,
+    task: Option<CancellableTask>,
+}
+
+struct BranchCache {
+    session: u64,
+    entries: LruCache<RemoteBranch, Entry>,
+    active: HashMap<WindowId, Vec<RemoteBranch>>,
+}
+
+struct SharedBranches(Entity<BranchCache>);
+
+impl Global for SharedBranches {}
+
+fn shared_branches(cx: &mut App) -> Entity<BranchCache> {
+    if let Some(shared) = cx.try_global::<SharedBranches>() {
+        return shared.0.clone();
+    }
+    let cache = cx.new(|_| BranchCache {
+        session: 0,
+        entries: LruCache::new(NonZeroUsize::new(128).unwrap()),
+        active: HashMap::new(),
+    });
+    cx.set_global(SharedBranches(cache.clone()));
+    cache
+}
+
+pub(crate) fn close_window(window: WindowId, cx: &mut App) {
+    if let Some(cache) = cx
+        .try_global::<SharedBranches>()
+        .map(|cache| cache.0.clone())
+    {
+        cache.update(cx, |cache, _| cache.watch(window, Vec::new()));
+    }
+}
+
+impl BranchCache {
+    fn watch(&mut self, window: WindowId, keys: Vec<RemoteBranch>) {
+        if self
+            .active
+            .get(&window)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            == keys
+        {
+            return;
+        }
+        if keys.is_empty() {
+            self.active.remove(&window);
+        } else {
+            self.active.insert(window, keys);
+        }
+        for (key, entry) in self.entries.iter_mut() {
+            if entry.task.is_some() && !self.active.values().any(|branches| branches.contains(key))
+            {
+                entry.task = None;
+            }
+        }
+    }
+
+    fn get(
+        &mut self,
+        client: &Client,
+        key: RemoteBranch,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> BranchResult {
+        if self.session != client.session() {
+            self.session = client.session();
+            self.entries.clear();
+        }
+        let entry = self.entries.get_or_insert_mut(key.clone(), || Entry {
+            result: BranchResult::default(),
+            due: Instant::now(),
+            task: None,
+        });
+        if active
+            && !client.background_paused()
+            && entry.task.is_none()
+            && entry.due <= Instant::now()
+        {
+            let client = client.clone();
+            let request = key.clone();
+            let previous = entry.result.clone();
+            entry.task = Some(spawn_work_cancellable(
+                cx,
+                move |cancel| previous.poll(&client.with_cancel(cancel), &request),
+                move |cache, result, cx| {
+                    let Some(entry) = cache.entries.peek_mut(&key) else {
+                        return;
+                    };
+                    let interval = match result {
+                        Ok(result) => {
+                            let interval = match result.checks {
+                                Some(CheckOutcome::Pending) => 20,
+                                _ => 100,
+                            };
+                            entry.result = result;
+                            interval
+                        }
+                        Err(_) => 20,
+                    };
+                    entry.due = Instant::now() + Duration::from_secs(interval);
+                    entry.task = None;
+                    cx.notify();
+                },
+            ));
+        }
+        entry.result.clone()
+    }
+}
+
+type Found = (RepositoryHandle, String, BranchPull, Option<CheckOutcome>);
+
 pub struct BranchStatus {
     window: WindowHost,
     github: Entity<GitHub>,
+    cache: Entity<BranchCache>,
     key: Option<BranchKey>,
-    found: Option<(RepositoryHandle, String, PullSummary)>,
-    request: u64,
+    found: Option<Found>,
+    active: bool,
     _github: Subscription,
+    _cache: Subscription,
+    _activation: Subscription,
     _state: Option<StateSubscription>,
     _poll: Task<()>,
 }
 
 impl BranchStatus {
-    pub fn new(window: WindowHost, cx: &mut Context<Self>) -> Self {
+    pub fn new(host: WindowHost, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let github = github(cx);
-        let observe = cx.observe(&github, |this, _, cx| this.refresh(cx));
+        let cache = shared_branches(cx);
+        let observe = cx.observe(&github, |this, _, cx| {
+            this.found = None;
+            this.refresh(cx);
+            cx.notify();
+        });
+        let cache_observer = cx.observe(&cache, |this, _, cx| this.refresh(cx));
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.active = window.is_window_active();
+            this.refresh(cx);
+        });
         let view = cx.weak_entity();
-        let state = window
+        let state = host
             .observe_selected(
                 branch_key,
                 move |_, key, cx| {
@@ -74,25 +273,32 @@ impl BranchStatus {
                 cx,
             )
             .ok();
-        // Checks change without anything local changing: look again now and then.
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(90))
-                    .await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if this
+                    .update(cx, |this, cx| {
+                        if this.active {
+                            this.refresh(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
         });
-        let key = window.state(cx).ok().and_then(|state| branch_key(&state));
+        let key = host.state(cx).ok().and_then(|state| branch_key(&state));
         let mut this = Self {
-            window,
+            window: host,
             github,
+            cache,
             key,
             found: None,
-            request: 0,
+            active: window.is_window_active(),
             _github: observe,
+            _cache: cache_observer,
+            _activation: activation,
             _state: state,
             _poll: poll,
         };
@@ -103,67 +309,93 @@ impl BranchStatus {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let client = self.github.read(cx).client();
         let repository = self.window.active_repository(cx).ok().flatten();
-        let (Some(client), Some(key), Some(repository)) = (client, self.key.clone(), repository)
+        let window = self.window.id();
+        let (Some(client), Some(key), Some(repository)) = (client, self.key.as_ref(), repository)
         else {
-            self.found = None;
-            cx.notify();
+            self.cache
+                .update(cx, |cache, _| cache.watch(window, Vec::new()));
+            if self.found.take().is_some() {
+                cx.notify();
+            }
             return;
         };
         if repository.repo_id() != key.repo_id {
+            self.cache
+                .update(cx, |cache, _| cache.watch(window, Vec::new()));
             return;
         }
-        self.request += 1;
-        let request = self.request;
-        // The owner the branch is pushed to, to tell its pull request from a
-        // fork's with the same branch name.
-        let owner = key
-            .upstream_remote
-            .as_ref()
-            .and_then(|name| key.remotes.iter().find(|remote| &remote.remote == name))
-            .map(|remote| remote.repo.owner.clone());
-        spawn_work(
-            cx,
-            move || {
-                let mut searched = Vec::new();
-                for remote in &key.remotes {
-                    if searched.contains(&remote.repo) {
-                        continue;
-                    }
-                    searched.push(remote.repo.clone());
-                    let Ok(pulls) = client.pulls_for_branch(&remote.repo, &key.branch) else {
-                        continue;
-                    };
-                    let found = pulls.into_iter().find(|pull| {
-                        owner.as_ref().is_none_or(|owner| {
-                            pull.head_repository_owner
-                                .as_ref()
-                                .is_some_and(|head| &head.login == owner)
-                        })
-                    });
-                    if let Some(pull) = found {
-                        return Some((remote.remote.clone(), pull));
-                    }
-                }
-                None
-            },
-            move |this, found, cx| {
-                if this.request == request {
-                    this.found = found.map(|(remote, pull)| (repository, remote, pull));
-                    cx.notify();
-                }
-            },
-        );
+        let candidates: Vec<_> = key
+            .remotes
+            .iter()
+            .filter(|remote| client.supports(&remote.repo))
+            .map(|remote| {
+                let remote_key = RemoteBranch {
+                    repo: remote.repo.clone(),
+                    owner: key
+                        .head_repo
+                        .as_ref()
+                        .filter(|head| head.host == remote.repo.host)
+                        .map_or(&remote.repo.owner, |head| &head.owner)
+                        .clone(),
+                    branch: key.branch.clone(),
+                };
+                (remote, remote_key)
+            })
+            .collect();
+        let active = self.active;
+        let found = self.cache.update(cx, |cache, cx| {
+            let keys = if active {
+                candidates.iter().map(|(_, key)| key.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            cache.watch(window, keys);
+            candidates.into_iter().find_map(|(remote, key)| {
+                let result = cache.get(&client, key, active, cx);
+                Some((
+                    repository.clone(),
+                    remote.remote.clone(),
+                    result.pull?,
+                    result.checks,
+                ))
+            })
+        });
+        if active
+            && let (
+                Some((old_repo, old_remote, old, Some(CheckOutcome::Pending))),
+                Some((repo, remote, pull, Some(checks))),
+            ) = (&self.found, &found)
+            && old_repo == repo
+            && old_remote == remote
+            && old.number == pull.number
+            && old.head_sha() == pull.head_sha()
+        {
+            let outcome = match checks {
+                CheckOutcome::Passed => Some("passed"),
+                CheckOutcome::Failed => Some("failed"),
+                _ => None,
+            };
+            if let Some(outcome) = outcome {
+                let _ = self.window.notify(
+                    format!("Checks {outcome} for pull request #{}", pull.number),
+                    cx,
+                );
+            }
+        }
+        if self.found != found {
+            self.found = found;
+            cx.notify();
+        }
     }
 }
 
 impl Render for BranchStatus {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
-        let Some((_, _, pull)) = &self.found else {
+        let Some((_, _, pull, checks)) = &self.found else {
             return div().id("gh-branch-pull");
         };
-        let (icon, color, _) = ui::pull_state(theme, &pull.state, pull.is_draft);
-        let checks = pull.checks().map(CheckOutcome::of_rollup);
+        let (icon, color, _) = ui::pull_state(theme, "OPEN", pull.draft);
         let title = match pull.title.char_indices().nth(40) {
             Some((cut, _)) => format!("{}…", &pull.title[..cut]),
             None => pull.title.clone(),
@@ -179,7 +411,7 @@ impl Render for BranchStatus {
             .text_color(theme.colors.foreground.secondary)
             .hover_style(move |style| style.text_color(theme.colors.foreground.primary))
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some((repository, remote, pull)) = this.found.clone() {
+                if let Some((repository, remote, pull, _)) = this.found.clone() {
                     router::show_pull(
                         &this.window,
                         &repository,
@@ -194,5 +426,34 @@ impl Render for BranchStatus {
             .child(ui::icon(icon, color, 12.0))
             .child(SharedString::from(format!("#{} {title}", pull.number)))
             .children(checks.map(|outcome| ui::checks_icon(theme, outcome, 12.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_modified_keeps_etag_and_checks_and_a_new_head_clears_checks() {
+        let pull = |sha| {
+            serde_json::from_value(serde_json::json!({
+                "number": 34, "title": "Test pull", "draft": false, "head": { "sha": sha },
+            }))
+            .unwrap()
+        };
+        let mut result = BranchResult {
+            etag: Some("cached".into()),
+            pull: Some(pull("old")),
+            checks: Some(CheckOutcome::Pending),
+        };
+        result.apply_pulls(BranchPulls::Unchanged);
+        assert_eq!(result.etag.as_deref(), Some("cached"));
+        assert_eq!(result.checks, Some(CheckOutcome::Pending));
+        result.apply_pulls(BranchPulls::Updated {
+            pull: Some(pull("new")),
+            etag: Some("latest".into()),
+        });
+        assert_eq!(result.etag.as_deref(), Some("latest"));
+        assert_eq!(result.checks, None);
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{App, Bounds, PaintQuad, Pixels, Window, point, px, size};
 use smallvec::SmallVec;
+use std::cell::RefCell;
 
 /// Keep the last winner for each displayed geometry, visiting the selected
 /// pass first in reverse order. Reversing the survivors preserves paint order
@@ -191,8 +192,72 @@ pub(super) fn graph_node_bounds(
     )
 }
 
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+struct LaneWinnerKey {
+    row: usize,
+    geometry: [u32; 3],
+    connect_from_top: Option<usize>,
+    draw_reserved: bool,
+    selected_color: Option<u8>,
+    palette: usize,
+}
+
+type LaneWinners = (SmallVec<[LaneItem; 8]>, SmallVec<[LaneItem; 8]>);
+
+struct CachedLaneWinners {
+    // Keep the allocation identity valid even after the graph page is replaced.
+    _page: std::sync::Weak<[history_graph::GraphRow]>,
+    winners: Arc<LaneWinners>,
+}
+
+thread_local! {
+    static WIDE_LANE_WINNERS: RefCell<lru::LruCache<LaneWinnerKey, CachedLaneWinners>> =
+        RefCell::new(lru::LruCache::new(std::num::NonZeroUsize::new(512).unwrap()));
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_history_graph(
+    theme: AppTheme,
+    row: &history_graph::GraphRow,
+    row_ix: usize,
+    connect_from_top_col: Option<usize>,
+    draw_reserved: bool,
+    is_stash_node: bool,
+    selected_lane: Option<SelectedLane>,
+    row_visual: history_canvas::HistoryRowVisual,
+    author: &HistoryAuthorVm,
+    initials_reveal: f32,
+    selection: f32,
+    bounds: Bounds<Pixels>,
+    grid: GraphGrid,
+    node_bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    paint_history_graph_with_page(
+        theme,
+        row,
+        row_ix,
+        connect_from_top_col,
+        draw_reserved,
+        is_stash_node,
+        selected_lane,
+        row_visual,
+        author,
+        initials_reveal,
+        selection,
+        bounds,
+        grid,
+        node_bounds,
+        window,
+        cx,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_history_graph_with_page(
     theme: AppTheme,
     row: &history_graph::GraphRow,
     // This row's index into `graph_rows`, so a lane can be told from an
@@ -219,6 +284,7 @@ pub(super) fn paint_history_graph(
     node_bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
+    page: Option<&Arc<[history_graph::GraphRow]>>,
 ) {
     if row.lanes_now.is_empty() {
         return;
@@ -272,26 +338,80 @@ pub(super) fn paint_history_graph(
             .is_some_and(|&lane| enters_from_top(col, lane))
             || connect_from_top_col == Some(col)
     };
-    // A join whose source column also has an incoming vertical is drawn as one
-    // continuous elbow, so the plain vertical pass must not draw it twice. A join
-    // collapsed onto one x is no elbow; the vertical pass draws its lane.
-    let joins_out_of = |col: usize| {
-        row.joins_in.iter().any(|edge| {
-            usize::from(edge.from_col) == col
-                && !same_x(x_for_col(col), x_for_col(usize::from(edge.to_col)))
-        })
+    let mut join_sources = SmallVec::<[u16; 8]>::new();
+    join_sources.extend(row.joins_in.iter().filter_map(|edge| {
+        (!same_x(
+            x_for_col(edge.from_col.into()),
+            x_for_col(edge.to_col.into()),
+        ))
+        .then_some(edge.from_col)
+    }));
+    join_sources.sort_unstable();
+    let joins_out_of =
+        |col: usize| u16::try_from(col).is_ok_and(|col| join_sources.binary_search(&col).is_ok());
+    let leaves_node = |col, lane: history_graph::LanePaint| {
+        row.is_merge && !lane.starts_at_node() && joins_out_of(col)
+    };
+    let compute_winners = || {
+        let incoming = coalesced_lanes(
+            &row.lanes_now,
+            pin_col,
+            selection_possible,
+            |col, lane| enters_from_top(col, lane) && !joins_out_of(col),
+            |col, lane| paints_last(col, lane.color_ix),
+            (None, None),
+        );
+        let continuing = continuing_winners(
+            row,
+            pin_col,
+            same_x(node_x, edge_x),
+            draw_reserved,
+            selection_possible,
+            |col, lane| paints_last(col, lane.color_ix),
+            leaves_node,
+        );
+        (incoming, continuing)
+    };
+    let cached;
+    let immediate;
+    let (incoming, continuing) = if let Some(page) = page.filter(|_| {
+        row.lanes_now
+            .len()
+            .max(row.lanes_next.len())
+            .saturating_sub(pin_col)
+            >= 128
+    }) {
+        let key = LaneWinnerKey {
+            row: std::ptr::from_ref(row).addr(),
+            geometry: [x_key(margin_x), x_key(col_gap), x_key(edge_x)],
+            connect_from_top: connect_from_top_col,
+            draw_reserved,
+            selected_color: selected_lane
+                .filter(|_| selection_possible)
+                .map(|lane| lane.color_ix),
+            palette: std::ptr::from_ref(theme.graph_lane_palette).addr(),
+        };
+        cached = WIDE_LANE_WINNERS.with_borrow_mut(|cache| {
+            if let Some(entry) = cache.get(&key) {
+                return Arc::clone(&entry.winners);
+            }
+            let winners = Arc::new(compute_winners());
+            cache.put(
+                key,
+                CachedLaneWinners {
+                    _page: Arc::downgrade(page),
+                    winners: Arc::clone(&winners),
+                },
+            );
+            winners
+        });
+        &*cached
+    } else {
+        immediate = compute_winners();
+        &immediate
     };
 
-    // Incoming vertical segments.
-    let incoming = coalesced_lanes(
-        &row.lanes_now,
-        pin_col,
-        selection_possible,
-        |col, lane| enters_from_top(col, lane) && !joins_out_of(col),
-        |col, lane| paints_last(col, lane.color_ix),
-        (None, None),
-    );
-    for (col, lane_paint) in incoming {
+    for (col, lane_paint) in incoming.iter().copied() {
         let x = x_for_col(col);
         paint_vertical_segment(
             left + x,
@@ -337,29 +457,7 @@ pub(super) fn paint_history_graph(
         );
     }
 
-    // A merge hands each lane that reached it from another column on to one of
-    // its parents, so such a lane joins the node and then carries on down its own
-    // column. Above the centre line it has already turned into the node, which
-    // leaves nothing on its column there: a straight run down from the centre
-    // would start out of thin air, a flat-topped stub beside the join's elbow.
-    // It leaves the node the way it arrived instead, through an elbow drawn with
-    // the merge edges below. Only a merge hands lanes on (every other row ends the
-    // lanes that join it), so ordinary rows skip the join scan for each lane.
-    let leaves_node = |col: usize, lane: history_graph::LanePaint| {
-        row.is_merge && !lane.starts_at_node() && joins_out_of(col)
-    };
-
-    // Continuations from current row to next row.
-    let continuing = continuing_winners(
-        row,
-        pin_col,
-        same_x(node_x, edge_x),
-        draw_reserved,
-        selection_possible,
-        |col, lane| paints_last(col, lane.color_ix),
-        leaves_node,
-    );
-    for (out_col, lane_paint) in continuing {
+    for (out_col, lane_paint) in continuing.iter().copied() {
         let x_out = x_for_col(out_col);
         let color = segment_color(x_out, lane_paint.color_ix);
         if lane_paint.starts_at_node() {

@@ -2793,7 +2793,6 @@ dependencies = [
  "gitcomet-difftastic",
  "gitcomet-extension-api",
  "gitcomet-extension-example",
- "gitcomet-fs-watch",
  "gitcomet-git-gix",
  "gitcomet-markdown",
  "gitcomet-perf",

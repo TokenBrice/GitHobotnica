@@ -20,7 +20,7 @@ const BRANDING: ProductBranding = ProductBranding::new()
     .with_app_icon_png(include_bytes!("../assets/app-icon.png"))
     .with_window_icon_png(include_bytes!("../assets/window-icon.png"))
     .with_logo_svg(include_bytes!("../assets/logo.svg"))
-    .with_mark_svg(include_bytes!("../assets/logo.svg"))
+    .with_mark_svg(include_bytes!("../assets/mark.svg"))
     .with_splash_backdrops_png(
         include_bytes!("../assets/backdrop-dark.png"),
         include_bytes!("../assets/backdrop-light.png"),
@@ -37,11 +37,15 @@ fn identity() -> ProductIdentity {
             "https://github.com/TokenBrice/GitHobotnica",
             "/releases"
         ))
+        .with_documentation(concat!(
+            "https://github.com/TokenBrice/GitHobotnica",
+            "/blob/githobotnica/docs"
+        ))
         .with_license(NamedLink::new(
             Cow::Borrowed("AGPL-3.0"),
             Cow::Borrowed(concat!(
                 "https://github.com/TokenBrice/GitHobotnica",
-                "/blob/dev/LICENSE-AGPL-3.0"
+                "/blob/githobotnica/LICENSE-AGPL-3.0"
             )),
         ));
     ProductIdentity::builder("ГитХоботница (GitHobotnica)", "githobotnica")

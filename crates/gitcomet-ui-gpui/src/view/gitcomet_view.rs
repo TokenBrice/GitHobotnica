@@ -1046,6 +1046,16 @@ impl GitCometView {
                 });
             })
         };
+        // A theme file edited on disk redraws the window with it. The
+        // observer ends with this view.
+        crate::theme::watch_user_themes(cx);
+        cx.observe_global::<crate::theme::UserThemesRevision>(|this, cx| {
+            let theme = this
+                .effective_theme_mode()
+                .resolve_theme(this.window_appearance);
+            this.set_theme(theme, cx);
+        })
+        .detach();
 
         let open_repo_input = cx.new(|cx| {
             components::TextInput::new(

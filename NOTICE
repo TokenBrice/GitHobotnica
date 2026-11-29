@@ -28,5 +28,17 @@ them. Also modified in November 2026 to:
   crates/gitcomet-ui-gpui/src/view/{settings_window/mod.rs,platform_open.rs,linux_desktop_integration.rs},
   crates/gitcomet-ui-terminal/src/viewport.rs, and
   crates/gitcomet-state/src/store/repo_monitor{,.rs,/monitor.rs,/native_watcher.rs,/plan.rs}.
+- Optimize rendering, state, diff/history performance, and add a bounded RAM/disk
+  avatar cache: crates/gitcomet-ui-gpui/src/{lib.rs,avatar_cache.rs},
+  crates/gitcomet-ui-gpui/src/view/{state_apply.rs,repository_views.rs,rows/mod.rs,rows/history_canvas.rs,rows/history_canvas/annotation_paint.rs,rows/history_graph_paint.rs,panes/history/annotations.rs,panes/main/interactive_rebase.rs,panes/diff/diff_cache/syntax_documents.rs},
+  crates/gitcomet-state/src/{model/app.rs,store/repository_registry.rs}, and
+  crates/gitcomet-git-gix/src/repo/{log/repo_impl.rs,status/scan.rs,status/worker_limit.rs}.
+- Extend design tokens, WCAG AA contrast helpers, Hobotnica Dark/Light themes,
+  live theme-directory watching, secondary-enter text submission, and
+  custom-footer extension dialogs:
+  crates/gitcomet-ui-kit/{assets/themes/gitcomet.json,assets/themes/hobotnica.json},
+  crates/gitcomet-ui-kit/src/{lib.rs,appearance.rs,components/mod.rs,theme.rs,theme/contrast.rs,theme/tests.rs,text_input.rs,text_input/configuration.rs,text_input/state.rs,text_input/tests/focus_events.rs},
+  crates/gitcomet-extension-api/src/{lib.rs,host.rs,fake_host.rs}, and
+  crates/gitcomet-ui-gpui/src/{theme.rs,view/gitcomet_view.rs,view/extension_host.rs,view/panels/popover/extension_dialog.rs}.
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

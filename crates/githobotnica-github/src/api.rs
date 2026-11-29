@@ -1,20 +1,39 @@
 //! GitHub's GraphQL and REST APIs over a blocking client. Every call blocks,
-//! so views run them on the background executor.
+//! so views run them on dedicated I/O workers.
 
 use crate::auth::SecretToken;
+use lru::LruCache;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const API_ROOT: &str = "https://api.github.com";
+pub const MAX_PAGES: usize = 20;
+const DETAIL_TTL: Duration = Duration::from_secs(30);
 
-/// A repository on github.com.
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| fail(format!("Unexpected answer from GitHub: {error}")))
+}
+
+fn backoff(attempt: u32) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let jitter = u64::from(nanos % 80);
+    std::thread::sleep(Duration::from_millis(100 * (1 << attempt) + jitter));
+}
+
+/// A GitHub repository and its host.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RepoRef {
+    pub host: String,
     pub owner: String,
     pub name: String,
 }
@@ -22,6 +41,7 @@ pub struct RepoRef {
 impl RepoRef {
     pub fn new(owner: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
+            host: "github.com".into(),
             owner: owner.into(),
             name: name.into(),
         }
@@ -31,8 +51,28 @@ impl RepoRef {
         format!("{}/{}", self.owner, self.name)
     }
 
+    pub fn web_root(&self) -> String {
+        format!("https://{}", self.host)
+    }
+
+    pub fn api_root(&self) -> String {
+        if self.host == "github.com" || self.host.ends_with(".ghe.com") {
+            format!("https://api.{}", self.host)
+        } else {
+            format!("{}/api/v3", self.web_root())
+        }
+    }
+
+    fn graphql_url(&self) -> String {
+        if self.host == "github.com" || self.host.ends_with(".ghe.com") {
+            format!("{}/graphql", self.api_root())
+        } else {
+            format!("{}/api/graphql", self.web_root())
+        }
+    }
+
     pub fn web_url(&self) -> String {
-        format!("https://github.com/{}/{}", self.owner, self.name)
+        format!("{}/{}", self.web_root(), self.slug())
     }
 }
 
@@ -59,6 +99,10 @@ pub struct Client {
     agent: ureq::Agent,
     token: Arc<SecretToken>,
     session: u64,
+    host: Arc<str>,
+    cancel: Option<Arc<AtomicBool>>,
+    rate_limit: Arc<Mutex<RateLimitSnapshot>>,
+    details: Arc<Mutex<DetailCache>>,
 }
 
 impl fmt::Debug for Client {
@@ -70,23 +114,166 @@ impl fmt::Debug for Client {
 
 #[derive(Clone, Copy)]
 enum Method {
+    Get,
+    GraphQlRead,
     Post,
     Put,
     Patch,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RateLimitSnapshot {
+    pub resources: HashMap<String, RateLimit>,
+    /// Unix timestamp in seconds.
+    pub cooldown_until: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RateLimit {
+    pub remaining: u64,
+    pub limit: u64,
+    /// Unix timestamp in seconds.
+    pub reset_at: u64,
+}
+
+impl RateLimitSnapshot {
+    fn paused_until(&self, now: u64, background: bool) -> Option<u64> {
+        self.cooldown_until
+            .into_iter()
+            .chain(self.resources.iter().filter_map(|(resource, limit)| {
+                (background
+                    && matches!(resource.as_str(), "core" | "graphql")
+                    && limit.remaining.saturating_mul(10) < limit.limit)
+                    .then_some(limit.reset_at)
+            }))
+            .filter(|&until| until > now)
+            .max()
+    }
+
+    fn observe(&mut self, status: u16, headers: &ureq::http::HeaderMap, now: u64) {
+        let number = |key| headers.get(key)?.to_str().ok()?.parse::<u64>().ok();
+        let remaining = number("x-ratelimit-remaining");
+        let reset = number("x-ratelimit-reset");
+        let resource = headers
+            .get("x-ratelimit-resource")
+            .and_then(|header| header.to_str().ok());
+        if let (Some(resource), Some(remaining), Some(reset_at)) = (resource, remaining, reset) {
+            let limit = number("x-ratelimit-limit")
+                .or_else(|| self.resources.get(resource).map(|rate| rate.limit))
+                .unwrap_or(5_000);
+            self.resources.insert(
+                resource.to_string(),
+                RateLimit {
+                    remaining,
+                    limit,
+                    reset_at,
+                },
+            );
+        }
+        let retry = number("retry-after").map(|seconds| now.saturating_add(seconds));
+        if status == 429 || (status == 403 && (retry.is_some() || remaining == Some(0))) {
+            let until = retry
+                .or_else(|| reset.filter(|&reset| reset > now && remaining == Some(0)))
+                .unwrap_or(now + 60);
+            self.cooldown_until = self.cooldown_until.max(Some(until));
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn rate_limit_error(until: u64) -> ApiError {
+    fail(format!(
+        "GitHub rate limit reached. Requests resume at Unix time {until} (UTC)."
+    ))
+}
+
+#[derive(Deserialize)]
+struct GraphQlResponse<T> {
+    data: Option<T>,
+    #[serde(default)]
+    errors: Vec<GraphQlError>,
+}
+
+#[derive(Deserialize)]
+struct GraphQlError {
+    message: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl<T> GraphQlResponse<T> {
+    fn into_data(self, allow_partial: bool) -> Result<T> {
+        self.data
+            .filter(|_| allow_partial || self.errors.is_empty())
+            .ok_or_else(|| {
+                let messages: Vec<_> = self.errors.into_iter().map(|error| error.message).collect();
+                if messages.is_empty() {
+                    fail("GitHub did not return data")
+                } else {
+                    fail(format!("GitHub: {}", messages.join("; ")))
+                }
+            })
+    }
+}
+
+type DetailKey = (RepoRef, u64);
+type CachedPull = Cached<PullPage>;
+type CachedIssue = Cached<IssueDetail>;
+
+struct Cached<T> {
+    value: T,
+    updated_at: Instant,
+}
+
+struct DetailCache {
+    pulls: LruCache<DetailKey, CachedPull>,
+    issues: LruCache<DetailKey, CachedIssue>,
+    generation: u64,
+}
+
+impl Default for DetailCache {
+    fn default() -> Self {
+        let capacity = NonZeroUsize::new(64).unwrap();
+        Self {
+            pulls: LruCache::new(capacity),
+            issues: LruCache::new(capacity),
+            generation: 0,
+        }
+    }
+}
+
 impl Client {
     pub fn new(token: SecretToken) -> Self {
+        Self::for_host(token, "github.com".into())
+    }
+
+    pub(crate) fn for_host(token: SecretToken, host: String) -> Self {
         static SESSION: AtomicU64 = AtomicU64::new(0);
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .https_only(true)
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+            .max_redirects(0)
+            .max_idle_age(Duration::from_secs(120))
+            .max_idle_connections_per_host(6)
             .http_status_as_error(false)
             .build()
             .into();
         Self {
             agent,
             token: Arc::new(token),
+            host: Arc::from(host),
             session: SESSION.fetch_add(1, Ordering::Relaxed),
+            cancel: None,
+            rate_limit: Arc::default(),
+            details: Arc::default(),
         }
     }
 
@@ -98,6 +285,33 @@ impl Client {
         self.session
     }
 
+    pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub fn rate_limit_snapshot(&self) -> RateLimitSnapshot {
+        self.rate_limit.lock().unwrap().clone()
+    }
+
+    pub fn background_paused(&self) -> bool {
+        self.rate_limit
+            .lock()
+            .unwrap()
+            .paused_until(unix_now(), true)
+            .is_some()
+    }
+
+    pub(crate) fn supports(&self, repo: &RepoRef) -> bool {
+        repo.host == *self.host
+    }
+
     fn decorate<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         request
             .header("Authorization", format!("Bearer {}", self.token()))
@@ -106,65 +320,185 @@ impl Client {
             .header("User-Agent", user_agent())
     }
 
-    fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
-        let url = format!("{API_ROOT}{path}");
-        let payload = body.map(Value::to_string).unwrap_or_default();
-        let response = match method {
-            Method::Post => self
-                .decorate(self.agent.post(&url))
-                .header("Content-Type", "application/json")
-                .send(payload.as_bytes()),
-            Method::Put => self
-                .decorate(self.agent.put(&url))
-                .header("Content-Type", "application/json")
-                .send(payload.as_bytes()),
-            Method::Patch => self
-                .decorate(self.agent.patch(&url))
-                .header("Content-Type", "application/json")
-                .send(payload.as_bytes()),
-        };
-        let mut response =
-            response.map_err(|error| fail(format!("Could not reach GitHub: {error}")))?;
-        let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| fail(format!("Could not read GitHub's answer: {error}")))?;
-        let value = if text.trim().is_empty() {
-            Value::Null
+    fn send(
+        &self,
+        repo: &RepoRef,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        etag: Option<&str>,
+    ) -> Result<(Vec<u8>, Option<String>, u16)> {
+        if !self.supports(repo) {
+            return Err(fail(format!(
+                "Sign in to {} to access {}",
+                repo.host,
+                repo.slug()
+            )));
+        }
+        let url = if path == "/graphql" {
+            repo.graphql_url()
         } else {
-            serde_json::from_str(&text).map_err(|error| {
-                fail(format!(
-                    "GitHub sent an unreadable answer ({status}): {error}"
-                ))
-            })?
+            format!("{}{path}", repo.api_root())
         };
-        if !(200..300).contains(&status) {
-            return Err(fail(describe_failure(status, &value)));
+        let payload = body.map(Value::to_string).unwrap_or_default();
+        let read = matches!(method, Method::Get | Method::GraphQlRead);
+        for attempt in 0..=2 {
+            if self.cancelled() {
+                return Err(fail("GitHub request cancelled"));
+            }
+            let now = unix_now();
+            let resource = if path == "/graphql" {
+                "graphql"
+            } else {
+                "core"
+            };
+            let until = {
+                let rate = self.rate_limit.lock().unwrap();
+                rate.paused_until(now, false).or_else(|| {
+                    rate.resources
+                        .get(resource)
+                        .filter(|rate| rate.remaining == 0 && rate.reset_at > now)
+                        .map(|rate| rate.reset_at)
+                })
+            };
+            if let Some(until) = until {
+                return Err(rate_limit_error(until));
+            }
+            let response = match method {
+                Method::Get => {
+                    let mut request = self.decorate(self.agent.get(&url));
+                    if let Some(etag) = etag {
+                        request = request.header("If-None-Match", etag);
+                    }
+                    request.call()
+                }
+                Method::Post | Method::GraphQlRead => self
+                    .decorate(self.agent.post(&url))
+                    .header("Content-Type", "application/json")
+                    .send(payload.as_bytes()),
+                Method::Put => self
+                    .decorate(self.agent.put(&url))
+                    .header("Content-Type", "application/json")
+                    .send(payload.as_bytes()),
+                Method::Patch => self
+                    .decorate(self.agent.patch(&url))
+                    .header("Content-Type", "application/json")
+                    .send(payload.as_bytes()),
+            };
+            let retry = read && attempt < 2;
+            let mut response = match response {
+                Ok(response) => response,
+                Err(ureq::Error::Io(error))
+                    if retry && error.kind() == std::io::ErrorKind::ConnectionReset =>
+                {
+                    backoff(attempt);
+                    continue;
+                }
+                Err(error) => return Err(fail(format!("Could not reach GitHub: {error}"))),
+            };
+            let status = response.status().as_u16();
+            self.rate_limit
+                .lock()
+                .unwrap()
+                .observe(status, response.headers(), unix_now());
+            let response_etag = response
+                .headers()
+                .get("etag")
+                .and_then(|etag| etag.to_str().ok())
+                .map(str::to_owned);
+            if status == 304 && etag.is_some() && matches!(method, Method::Get) {
+                return Ok((Vec::new(), response_etag, status));
+            }
+            if retry && matches!(status, 502..=504) {
+                backoff(attempt);
+                continue;
+            }
+            let bytes = match response.body_mut().read_to_vec() {
+                Ok(bytes) => bytes,
+                Err(ureq::Error::Io(error))
+                    if retry && error.kind() == std::io::ErrorKind::ConnectionReset =>
+                {
+                    backoff(attempt);
+                    continue;
+                }
+                Err(error) => return Err(fail(format!("Could not read GitHub's answer: {error}"))),
+            };
+            if !(200..300).contains(&status) {
+                let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if matches!(status, 403 | 429) {
+                    let mut rate = self.rate_limit.lock().unwrap();
+                    let now = unix_now();
+                    if rate.paused_until(now, false).is_none()
+                        && value["message"]
+                            .as_str()
+                            .is_some_and(|text| text.to_ascii_lowercase().contains("rate limit"))
+                    {
+                        rate.cooldown_until = Some(now + 60);
+                    }
+                    if let Some(until) = rate.paused_until(now, false) {
+                        return Err(rate_limit_error(until));
+                    }
+                }
+                return Err(fail(describe_failure(status, &value)));
+            }
+            return Ok((bytes, response_etag, status));
         }
-        Ok(value)
+        unreachable!("the last request attempt returns a result")
     }
 
-    fn graphql<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
+    fn mutate(&self, repo: &RepoRef, method: Method, path: &str, body: Value) -> Result<Vec<u8>> {
+        self.send(repo, method, path, Some(&body), None)
+            .map(|(bytes, _, _)| bytes)
+    }
+
+    fn graphql<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        query: &str,
+        variables: Value,
+    ) -> Result<T> {
         let body = json!({ "query": query, "variables": variables });
-        let value = self.send(Method::Post, "/graphql", Some(&body))?;
-        if let Some(errors) = value.get("errors").and_then(Value::as_array)
-            && !errors.is_empty()
+        let method = if query.trim_start().starts_with("query") {
+            Method::GraphQlRead
+        } else {
+            Method::Post
+        };
+        let (bytes, _, _) = self.send(repo, method, "/graphql", Some(&body), None)?;
+        let response = decode::<GraphQlResponse<T>>(&bytes)?;
+        if response
+            .errors
+            .iter()
+            .any(|error| error.kind.as_deref() == Some("RATE_LIMITED"))
         {
-            let messages: Vec<&str> = errors
-                .iter()
-                .filter_map(|error| error.get("message").and_then(Value::as_str))
-                .collect();
-            return Err(fail(format!("GitHub: {}", messages.join("; "))));
+            let now = unix_now();
+            let mut rate = self.rate_limit.lock().unwrap();
+            let reset = rate
+                .resources
+                .get("graphql")
+                .filter(|rate| rate.remaining == 0 && rate.reset_at > now)
+                .map(|rate| rate.reset_at);
+            let until = reset
+                .or_else(|| rate.paused_until(now, false))
+                .unwrap_or_else(|| {
+                    let until = now + 60;
+                    rate.cooldown_until = Some(until);
+                    until
+                });
+            if response.data.is_none() {
+                return Err(rate_limit_error(until));
+            }
         }
-        let data = value.get("data").cloned().unwrap_or(Value::Null);
-        serde_json::from_value(data)
-            .map_err(|error| fail(format!("Unexpected answer from GitHub: {error}")))
+        response.into_data(matches!(method, Method::GraphQlRead))
     }
 
-    /// Runs a GraphQL document and hands back its `data` as JSON.
-    pub fn query(&self, document: &str, variables: Value) -> Result<Value> {
-        self.graphql(document, variables)
+    /// Runs a GraphQL document and deserializes its `data`.
+    pub fn query<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        document: &str,
+        variables: Value,
+    ) -> Result<T> {
+        self.graphql(repo, document, variables)
     }
 
     /// The signed-in user.
@@ -176,165 +510,388 @@ impl Client {
         struct Data {
             viewer: Actor,
         }
-        let data: Data = self.graphql("query { viewer { login } }", json!({}))?;
+        let repo = RepoRef {
+            host: self.host.to_string(),
+            ..RepoRef::new("", "")
+        };
+        let data: Data = self.graphql(&repo, "query { viewer { login avatarUrl } }", json!({}))?;
         Ok(data.viewer.login)
     }
 
-    pub fn search_pulls(
+    pub fn list_pulls(
         &self,
         repo: &RepoRef,
         filter: PullFilter,
+        query: Option<&str>,
         after: Option<&str>,
     ) -> Result<Page<PullSummary>> {
-        let query = format!(
-            "repo:{} is:pr {} sort:updated-desc",
-            repo.slug(),
-            filter.qualifiers()
-        );
-        self.search(&query, &PULL_SEARCH.replace("SUMMARY", PULL_SUMMARY), after)
+        let query = query.map(str::trim).filter(|query| !query.is_empty());
+        let states = match filter {
+            PullFilter::Open => Some("OPEN"),
+            PullFilter::Closed => Some("CLOSED"),
+            PullFilter::Merged => Some("MERGED"),
+            PullFilter::Mine | PullFilter::ReviewRequested => None,
+        };
+        if let (Some(states), None) = (states, query) {
+            return self.repository_list(repo, "pullRequests", states, PULL_SUMMARY, after);
+        }
+        self.search(
+            repo,
+            "pr",
+            filter.qualifiers(),
+            query,
+            &PULL_SEARCH.replace("SUMMARY", PULL_SUMMARY),
+            after,
+        )
     }
 
-    pub fn search_issues(
+    pub fn list_issues(
         &self,
         repo: &RepoRef,
         filter: IssueFilter,
+        query: Option<&str>,
         after: Option<&str>,
     ) -> Result<Page<IssueSummary>> {
-        let query = format!(
-            "repo:{} is:issue {} sort:updated-desc",
-            repo.slug(),
-            filter.qualifiers()
-        );
+        let query = query.map(str::trim).filter(|query| !query.is_empty());
+        let states = match filter {
+            IssueFilter::Open => Some("OPEN"),
+            IssueFilter::Closed => Some("CLOSED"),
+            IssueFilter::Assigned | IssueFilter::Mine => None,
+        };
+        if let (Some(states), None) = (states, query) {
+            return self.repository_list(repo, "issues", states, ISSUE_SUMMARY, after);
+        }
         self.search(
-            &query,
+            repo,
+            "issue",
+            filter.qualifiers(),
+            query,
             &ISSUE_SEARCH.replace("SUMMARY", ISSUE_SUMMARY),
             after,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search<T: DeserializeOwned>(
         &self,
-        query: &str,
+        repo: &RepoRef,
+        kind: &str,
+        qualifiers: &str,
+        query: Option<&str>,
         document: &str,
         after: Option<&str>,
     ) -> Result<Page<T>> {
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Search<T> {
-            issue_count: u64,
-            #[serde(flatten)]
-            nodes: Nodes<T>,
-        }
-        #[derive(Deserialize)]
         struct Data<T> {
-            search: Search<T>,
+            search: Counted<T>,
         }
-        let data: Data<T> = self.graphql(document, json!({ "q": query, "after": after }))?;
-        let next = data.search.nodes.next();
-        Ok(Page {
-            items: data.search.nodes.nodes.into_iter().flatten().collect(),
-            total: data.search.issue_count,
-            next,
-        })
+        let query = format!(
+            "repo:{} is:{kind} {qualifiers} {} sort:updated-desc",
+            repo.slug(),
+            query.unwrap_or_default()
+        );
+        let data: Data<T> = self.graphql(repo, document, json!({ "q": query, "after": after }))?;
+        Ok(data.search.into_page(after))
     }
 
-    /// Fetches the pages of connection `field` of node `id` (a `typename`)
-    /// after the one in `connection`, appending them to it.
-    fn rest<T: DeserializeOwned>(
+    fn repository_list<T: DeserializeOwned>(
         &self,
+        repo: &RepoRef,
+        field: &str,
+        states: &str,
+        summary: &str,
+        after: Option<&str>,
+    ) -> Result<Page<T>> {
+        #[derive(Deserialize)]
+        struct Repository<T> {
+            page: Counted<T>,
+        }
+        let query = format!(
+            "query($owner: String!, $name: String!, $after: String) {{              repository(owner: $owner, name: $name) {{              page: {field}(first: 100, after: $after, states: [{states}],              orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ totalCount              {PAGE_INFO} nodes {{ {summary} }} }} }} }}"
+        );
+        let data: RepositoryData<Repository<T>> = self.graphql(
+            repo,
+            &query,
+            json!({ "owner": repo.owner, "name": repo.name, "after": after }),
+        )?;
+        Ok(data.visible(repo)?.page.into_page(after))
+    }
+
+    /// Keeps the initial page and any successful follow-up pages if a connection fails.
+    fn more<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
         id: &str,
         typename: &str,
         field: &str,
         selection: &str,
         connection: &mut Nodes<T>,
-    ) -> Result<()> {
-        let mut after = connection.next();
-        while let Some(cursor) = after {
-            let query = format!(
-                "query($id: ID!, $after: String) {{ node(id: $id) {{ ... on {typename} {{ \
-                 {field}(first: 100, after: $after) {{ {PAGE_INFO} nodes {{ {selection} }} }} }} }} }}"
-            );
-            let data: Value = self.graphql(&query, json!({ "id": id, "after": cursor }))?;
-            let page: Nodes<T> = serde_json::from_value(data["node"][field].clone())
-                .map_err(|error| fail(format!("Unexpected answer from GitHub: {error}")))?;
-            after = page.next();
-            connection.nodes.extend(page.nodes);
+    ) {
+        #[derive(Deserialize)]
+        struct Data<T> {
+            node: Option<ConnectionPage<T>>,
         }
-        connection.page_info = None;
-        Ok(())
+        let size = if field == "reviewThreads" { 50 } else { 100 };
+        let query = format!(
+            "query($id: ID!, $after: String) {{ node(id: $id) {{ ... on {typename} {{              page: {field}(first: {size}, after: $after) {{ {PAGE_INFO} nodes {{ {selection} }} }} }} }} }}"
+        );
+        for _ in 1..MAX_PAGES {
+            let Some(cursor) = connection.next().filter(|_| !self.cancelled()) else {
+                break;
+            };
+            let data: Result<Data<T>> =
+                self.graphql(repo, &query, json!({ "id": id, "after": cursor }));
+            let Some(page) = data.ok().and_then(|data| data.node?.page) else {
+                break;
+            };
+            if !connection.append(page, &cursor) {
+                break;
+            }
+        }
     }
 
-    /// The open pull requests whose head is `branch`, newest first.
-    pub fn pulls_for_branch(&self, repo: &RepoRef, branch: &str) -> Result<Vec<PullSummary>> {
+    fn more_thread_comments(&self, repo: &RepoRef, threads: &mut Nodes<ReviewThread>) {
+        const ALIAS_BATCH: usize = 20;
+        let mut pending: Vec<_> = threads
+            .nodes
+            .iter_mut()
+            .flatten()
+            .filter(|thread| thread.comments.next().is_some())
+            .collect();
+        for _ in 1..MAX_PAGES {
+            if pending.is_empty() || self.cancelled() {
+                break;
+            }
+            let mut next = Vec::new();
+            while !pending.is_empty() && !self.cancelled() {
+                let batch = pending.split_off(pending.len().saturating_sub(ALIAS_BATCH));
+                let mut definitions = Vec::new();
+                let mut fields = String::new();
+                let mut variables = serde_json::Map::new();
+                let mut cursors = Vec::new();
+                for (index, thread) in batch.iter().enumerate() {
+                    use std::fmt::Write as _;
+                    let cursor = thread.comments.next().expect("pending thread has a cursor");
+                    definitions.push(format!("$id{index}: ID!, $after{index}: String!"));
+                    write!(fields,
+                        "t{index}: node(id: $id{index}) {{ ... on PullRequestReviewThread {{                          page: comments(first: 100, after: $after{index}) {{                          {PAGE_INFO} nodes {{ {THREAD_COMMENT_FIELDS} }} }} }} }} "
+                    ).unwrap();
+                    variables.insert(format!("id{index}"), json!(thread.id));
+                    variables.insert(format!("after{index}"), json!(cursor));
+                    cursors.push(cursor);
+                }
+                let query = format!("query({}) {{ {fields} }}", definitions.join(", "));
+                let data: Result<HashMap<String, Option<ConnectionPage<ThreadComment>>>> =
+                    self.graphql(repo, &query, Value::Object(variables));
+                let Ok(mut data) = data else { continue };
+                for (index, (thread, cursor)) in batch.into_iter().zip(cursors).enumerate() {
+                    let Some(page) = data
+                        .remove(&format!("t{index}"))
+                        .flatten()
+                        .and_then(|node| node.page)
+                    else {
+                        continue;
+                    };
+                    if thread.comments.append(page, &cursor) && thread.comments.next().is_some() {
+                        next.push(thread);
+                    }
+                }
+            }
+            pending = next;
+        }
+    }
+
+    /// Uses the conditional REST endpoint to discover an open PR for the head.
+    pub fn pulls_for_branch(
+        &self,
+        repo: &RepoRef,
+        head_owner: &str,
+        branch: &str,
+        etag: Option<&str>,
+    ) -> Result<BranchPulls> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("head", &format!("{head_owner}:{branch}"))
+            .append_pair("state", "open")
+            .append_pair("sort", "updated")
+            .append_pair("direction", "desc")
+            .append_pair("per_page", "1")
+            .finish();
+        let (bytes, etag, status) = self.send(
+            repo,
+            Method::Get,
+            &format!("/repos/{}/pulls?{query}", repo.slug()),
+            None,
+            etag,
+        )?;
+        if status == 304 {
+            return Ok(BranchPulls::Unchanged);
+        }
+        let pulls: Vec<BranchPull> = decode(&bytes)?;
+        Ok(BranchPulls::Updated {
+            pull: pulls.into_iter().next(),
+            etag,
+        })
+    }
+
+    pub fn pull_check_rollup(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        oid: &str,
+    ) -> Result<Option<RollupState>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Pull {
+            head_ref_oid: String,
+            commits: Nodes<CommitNode<RollupCommit>>,
+        }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Repository {
-            pull_requests: Nodes<PullSummary>,
+            pull_request: Option<Pull>,
         }
         let data: RepositoryData<Repository> = self.graphql(
-            &BRANCH_PULLS.replace("SUMMARY", PULL_SUMMARY),
-            json!({ "owner": repo.owner, "name": repo.name, "head": branch }),
+            repo,
+            "query($owner: String!, $name: String!, $number: Int!) { \
+             repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+             headRefOid commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }",
+            json!({ "owner": repo.owner, "name": repo.name, "number": number }),
         )?;
-        let repository = data
-            .repository
-            .ok_or_else(|| fail(format!("{} is not visible to this account", repo.slug())))?;
-        Ok(repository
-            .pull_requests
+        let pull = data
+            .visible(repo)?
+            .pull_request
+            .filter(|pull| pull.head_ref_oid == oid)
+            .ok_or_else(|| fail("The pull request head changed while reading checks"))?;
+        Ok(pull
+            .commits
             .nodes
             .into_iter()
             .flatten()
-            .collect())
+            .next()
+            .and_then(|node| node.commit.status_check_rollup))
     }
 
-    /// A pull request with all of its comments, reviews, threads and checks,
-    /// however many pages they take.
+    pub fn commit_associations(
+        &self,
+        repo: &RepoRef,
+        oid: &str,
+    ) -> Result<Option<CommitAssociations>> {
+        #[derive(Deserialize)]
+        struct Repository {
+            object: Option<CommitAssociations>,
+        }
+        let data: RepositoryData<Repository> = self.graphql(
+            repo,
+            "query($owner: String!, $name: String!, $oid: GitObjectID!) {              repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit {              associatedPullRequests(first: 10) { nodes { number title url state isDraft } }              statusCheckRollup { state } } } } }",
+            json!({ "owner": repo.owner, "name": repo.name, "oid": oid }),
+        )?;
+        Ok(data.visible(repo)?.object)
+    }
+
+    pub fn cached_pull(&self, repo: &RepoRef, number: u64) -> Option<PullPage> {
+        self.details
+            .lock()
+            .unwrap()
+            .pulls
+            .get(&(repo.clone(), number))
+            .map(|entry| entry.value.clone())
+    }
+
+    pub fn cached_issue(&self, repo: &RepoRef, number: u64) -> Option<IssueDetail> {
+        self.details
+            .lock()
+            .unwrap()
+            .issues
+            .get(&(repo.clone(), number))
+            .map(|entry| entry.value.clone())
+    }
+
+    pub fn invalidate_pull(&self, repo: &RepoRef, number: u64) {
+        let mut cache = self.details.lock().unwrap();
+        cache.pulls.pop(&(repo.clone(), number));
+        cache.generation = cache.generation.wrapping_add(1);
+    }
+
+    pub fn invalidate_issue(&self, repo: &RepoRef, number: u64) {
+        let mut cache = self.details.lock().unwrap();
+        cache.issues.pop(&(repo.clone(), number));
+        cache.generation = cache.generation.wrapping_add(1);
+    }
+
+    /// Returns a recent cached pull, or revalidates it and loads up to MAX_PAGES per connection.
     pub fn pull(&self, repo: &RepoRef, number: u64) -> Result<PullPage> {
+        let key = (repo.clone(), number);
+        let generation = {
+            let mut cache = self.details.lock().unwrap();
+            if let Some(entry) = cache.pulls.get(&key)
+                && entry.updated_at.elapsed() < DETAIL_TTL
+            {
+                return Ok(entry.value.clone());
+            }
+            cache.generation
+        };
+        let result = self.fetch_pull(repo, number);
+        let mut cache = self.details.lock().unwrap();
+        if let Ok(page) = &result
+            && page.pull_request.is_some()
+            && cache.generation == generation
+            && !self.cancelled()
+        {
+            cache.pulls.put(
+                key,
+                Cached {
+                    value: page.clone(),
+                    updated_at: Instant::now(),
+                },
+            );
+        }
+        result
+    }
+
+    fn fetch_pull(&self, repo: &RepoRef, number: u64) -> Result<PullPage> {
         let data: RepositoryData<PullPage> = self.graphql(
+            repo,
             &pull_detail_query(),
             json!({ "owner": repo.owner, "name": repo.name, "number": number }),
         )?;
-        let mut page = data
-            .repository
-            .ok_or_else(|| fail(format!("{} is not visible to this account", repo.slug())))?;
+        let mut page = data.visible(repo)?;
         if let Some(pull) = page.pull_request.as_mut() {
-            let id = pull.id.clone();
-            self.rest(
-                &id,
+            let id = &pull.id;
+            self.more(
+                repo,
+                id,
                 "PullRequest",
                 "comments",
                 COMMENT_FIELDS,
                 &mut pull.comments,
-            )?;
-            self.rest(
-                &id,
+            );
+            self.more(
+                repo,
+                id,
                 "PullRequest",
                 "reviews",
                 REVIEW_FIELDS,
                 &mut pull.reviews,
-            )?;
-            self.rest(
-                &id,
+            );
+            self.more(
+                repo,
+                id,
                 "PullRequest",
                 "reviewRequests",
                 REVIEW_REQUEST_FIELDS,
                 &mut pull.review_requests,
-            )?;
-            self.rest(
-                &id,
+            );
+            self.more(
+                repo,
+                id,
                 "PullRequest",
                 "reviewThreads",
                 &thread_fields(),
                 &mut pull.review_threads,
-            )?;
-            for thread in pull.review_threads.nodes.iter_mut().flatten() {
-                let id = thread.id.clone();
-                self.rest(
-                    &id,
-                    "PullRequestReviewThread",
-                    "comments",
-                    THREAD_COMMENT_FIELDS,
-                    &mut thread.comments,
-                )?;
+            );
+            self.more_thread_comments(repo, &mut pull.review_threads);
+            if let Some(files) = pull.files.as_mut() {
+                self.more(repo, id, "PullRequest", "files", FILE_FIELDS, files);
             }
             let rollup = pull
                 .last_commit
@@ -344,86 +901,130 @@ impl Client {
                 .next()
                 .and_then(|node| node.commit.status_check_rollup.as_mut());
             if let Some(rollup) = rollup {
-                let id = rollup.id.clone();
-                self.rest(
-                    &id,
+                self.more(
+                    repo,
+                    &rollup.id,
                     "StatusCheckRollup",
                     "contexts",
                     CHECK_FIELDS,
                     &mut rollup.contexts,
-                )?;
+                );
             }
         }
         Ok(page)
     }
 
     pub fn issue(&self, repo: &RepoRef, number: u64) -> Result<IssueDetail> {
+        let key = (repo.clone(), number);
+        let generation = {
+            let mut cache = self.details.lock().unwrap();
+            if let Some(entry) = cache.issues.get(&key)
+                && entry.updated_at.elapsed() < DETAIL_TTL
+            {
+                return Ok(entry.value.clone());
+            }
+            cache.generation
+        };
+        let result = self.fetch_issue(repo, number);
+        let mut cache = self.details.lock().unwrap();
+        if let Ok(issue) = &result
+            && cache.generation == generation
+            && !self.cancelled()
+        {
+            cache.issues.put(
+                key,
+                Cached {
+                    value: issue.clone(),
+                    updated_at: Instant::now(),
+                },
+            );
+        }
+        result
+    }
+
+    fn fetch_issue(&self, repo: &RepoRef, number: u64) -> Result<IssueDetail> {
         #[derive(Deserialize)]
         struct Repository {
             issue: Option<IssueDetail>,
         }
         let data: RepositoryData<Repository> = self.graphql(
+            repo,
             &issue_detail_query(),
             json!({ "owner": repo.owner, "name": repo.name, "number": number }),
         )?;
         let mut issue = data
-            .repository
-            .and_then(|repository| repository.issue)
+            .visible(repo)?
+            .issue
             .ok_or_else(|| fail(format!("Issue #{number} was not found")))?;
-        let id = issue.id.clone();
-        self.rest(
-            &id,
+        let id = &issue.id;
+        self.more(
+            repo,
+            id,
             "Issue",
             "comments",
             COMMENT_FIELDS,
             &mut issue.comments,
-        )?;
-        self.rest(&id, "Issue", "labels", "name color", &mut issue.labels)?;
-        self.rest(&id, "Issue", "assignees", "login", &mut issue.assignees)?;
+        );
+        self.more(repo, id, "Issue", "labels", "name color", &mut issue.labels);
+        self.more(
+            repo,
+            id,
+            "Issue",
+            "assignees",
+            "login avatarUrl",
+            &mut issue.assignees,
+        );
         Ok(issue)
     }
 
     /// Comments on an issue or a pull request's conversation.
-    pub fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> Result<()> {
-        self.send(
+    pub fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> Result<Comment> {
+        let bytes = self.mutate(
+            repo,
             Method::Post,
             &format!("/repos/{}/issues/{number}/comments", repo.slug()),
-            Some(&json!({ "body": body })),
-        )
-        .map(drop)
+            json!({ "body": body }),
+        )?;
+        self.invalidate_pull(repo, number);
+        self.invalidate_issue(repo, number);
+        Ok(decode::<RestComment>(&bytes)?.into())
     }
 
     pub fn create_pull(&self, repo: &RepoRef, pull: &NewPull) -> Result<Created> {
-        let value = self.send(
+        decode(&self.mutate(
+            repo,
             Method::Post,
             &format!("/repos/{}/pulls", repo.slug()),
-            Some(&json!({
+            json!({
                 "title": pull.title,
                 "body": pull.body,
                 "head": pull.head,
                 "base": pull.base,
                 "draft": pull.draft,
-            })),
-        )?;
-        created(value)
+            }),
+        )?)
     }
 
     pub fn create_issue(&self, repo: &RepoRef, title: &str, body: &str) -> Result<Created> {
-        let value = self.send(
+        decode(&self.mutate(
+            repo,
             Method::Post,
             &format!("/repos/{}/issues", repo.slug()),
-            Some(&json!({ "title": title, "body": body })),
-        )?;
-        created(value)
+            json!({ "title": title, "body": body }),
+        )?)
     }
 
-    pub fn set_issue_open(&self, repo: &RepoRef, number: u64, open: bool) -> Result<()> {
-        self.send(
+    pub fn set_issue_open(&self, repo: &RepoRef, number: u64, open: bool) -> Result<IssueState> {
+        let bytes = self.mutate(
+            repo,
             Method::Patch,
             &format!("/repos/{}/issues/{number}", repo.slug()),
-            Some(&json!({ "state": if open { "open" } else { "closed" } })),
-        )
-        .map(drop)
+            json!({ "state": if open { "open" } else { "closed" } }),
+        )?;
+        self.invalidate_issue(repo, number);
+        let mut issue: IssueState = decode(&bytes)?;
+        issue.state.make_ascii_uppercase();
+        Ok(issue)
     }
 
     pub fn merge_pull(&self, repo: &RepoRef, number: u64, merge: &Merge) -> Result<()> {
@@ -437,12 +1038,14 @@ impl Client {
                 body["commit_message"] = json!(merge.message);
             }
         }
-        self.send(
+        self.mutate(
+            repo,
             Method::Put,
             &format!("/repos/{}/pulls/{number}/merge", repo.slug()),
-            Some(&body),
-        )
-        .map(drop)
+            body,
+        )?;
+        self.invalidate_pull(repo, number);
+        Ok(())
     }
 
     /// Submits a review with `comments` on `commit_id`.
@@ -456,17 +1059,19 @@ impl Client {
         comments: &[DraftComment],
     ) -> Result<()> {
         let comments: Vec<Value> = comments.iter().map(DraftComment::to_json).collect();
-        self.send(
+        self.mutate(
+            repo,
             Method::Post,
             &format!("/repos/{}/pulls/{number}/reviews", repo.slug()),
-            Some(&json!({
+            json!({
                 "commit_id": commit_id,
                 "event": event.api_name(),
                 "body": body,
                 "comments": comments,
-            })),
-        )
-        .map(drop)
+            }),
+        )?;
+        self.invalidate_pull(repo, number);
+        Ok(())
     }
 
     /// A single review comment, outside any review.
@@ -479,35 +1084,233 @@ impl Client {
     ) -> Result<()> {
         let mut body = comment.to_json();
         body["commit_id"] = json!(commit_id);
-        self.send(
+        self.mutate(
+            repo,
             Method::Post,
             &format!("/repos/{}/pulls/{number}/comments", repo.slug()),
-            Some(&body),
-        )
-        .map(drop)
+            body,
+        )?;
+        self.invalidate_pull(repo, number);
+        Ok(())
     }
 
     /// Replies in the thread that `comment_id` (a database id) starts.
-    pub fn reply(&self, repo: &RepoRef, number: u64, comment_id: u64, body: &str) -> Result<()> {
-        self.send(
+    pub fn reply(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<ThreadComment> {
+        let bytes = self.mutate(
+            repo,
             Method::Post,
             &format!(
                 "/repos/{}/pulls/{number}/comments/{comment_id}/replies",
                 repo.slug()
             ),
-            Some(&json!({ "body": body })),
-        )
-        .map(drop)
+            json!({ "body": body }),
+        )?;
+        self.invalidate_pull(repo, number);
+        let comment: RestComment = decode(&bytes)?;
+        Ok(ThreadComment {
+            id: comment.node_id,
+            database_id: Some(comment.id),
+            author: comment.user,
+            body: comment.body,
+            created_at: comment.created_at,
+            diff_hunk: comment.diff_hunk,
+        })
     }
 
-    pub fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<()> {
-        let mutation = if resolved {
-            "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }"
+    pub fn set_thread_resolved(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<ThreadResolution> {
+        #[derive(Deserialize)]
+        struct Payload {
+            thread: Option<ThreadResolution>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            result: Option<Payload>,
+        }
+        let operation = if resolved {
+            "resolveReviewThread"
         } else {
-            "mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { id } } }"
+            "unresolveReviewThread"
         };
-        self.graphql::<Value>(mutation, json!({ "id": thread_id }))
-            .map(drop)
+        let query = format!(
+            "mutation($id: ID!) {{ result: {operation}(input: {{threadId: $id}}) {{ thread {{ id isResolved }} }} }}"
+        );
+        let data: Data = self.graphql(repo, &query, json!({ "id": thread_id }))?;
+        self.invalidate_pull(repo, number);
+        data.result
+            .and_then(|payload| payload.thread)
+            .ok_or_else(|| fail("GitHub did not return the updated thread"))
+    }
+
+    pub fn mark_file_as_viewed(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        pull_id: &str,
+        path: &str,
+    ) -> Result<()> {
+        self.set_file_viewed(repo, number, pull_id, path, true)
+    }
+
+    pub fn unmark_file_as_viewed(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        pull_id: &str,
+        path: &str,
+    ) -> Result<()> {
+        self.set_file_viewed(repo, number, pull_id, path, false)
+    }
+
+    fn set_file_viewed(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        pull_id: &str,
+        path: &str,
+        viewed: bool,
+    ) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Data {
+            result: Option<serde::de::IgnoredAny>,
+        }
+        let operation = if viewed {
+            "markFileAsViewed"
+        } else {
+            "unmarkFileAsViewed"
+        };
+        let query = format!(
+            "mutation($id: ID!, $path: String!) {{ result: {operation}(input: {{pullRequestId: $id, path: $path}}) {{ clientMutationId }} }}"
+        );
+        let data: Data = self.graphql(repo, &query, json!({ "id": pull_id, "path": path }))?;
+        if data.result.is_none() {
+            return Err(fail("GitHub did not update the file's viewed state"));
+        }
+        self.invalidate_pull(repo, number);
+        Ok(())
+    }
+
+    pub fn rerun_failed_jobs(&self, repo: &RepoRef, run_id: u64) -> Result<()> {
+        self.mutate(
+            repo,
+            Method::Post,
+            &format!(
+                "/repos/{}/actions/runs/{run_id}/rerun-failed-jobs",
+                repo.slug()
+            ),
+            json!({}),
+        )?;
+        // A workflow run can provide checks for multiple cached pull requests.
+        let mut cache = self.details.lock().unwrap();
+        cache.pulls.clear();
+        cache.generation = cache.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Creates a pending review with its first thread, or adds a thread to an existing review.
+    /// Returns the review ID for subsequent additions and submission.
+    pub fn start_or_add_pending_review(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        pull_id: &str,
+        review_id: Option<&str>,
+        comment: &DraftComment,
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Payload {
+            pull_request_review: Option<Review>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            result: Option<Payload>,
+        }
+        let side = if comment.left { "LEFT" } else { "RIGHT" };
+        let mut thread = json!({ "path": comment.path, "body": comment.body, "line": comment.line, "side": side });
+        if let Some(start) = comment.start_line.filter(|start| *start < comment.line) {
+            thread["startLine"] = json!(start);
+            thread["startSide"] = json!(side);
+        }
+        let id = if let Some(id) = review_id {
+            #[derive(Deserialize)]
+            struct ThreadData {
+                result: Option<ThreadPayload>,
+            }
+            #[derive(Deserialize)]
+            struct ThreadPayload {
+                thread: Option<serde::de::IgnoredAny>,
+            }
+            thread["pullRequestReviewId"] = json!(id);
+            let data: ThreadData = self.graphql(
+                repo,
+                "mutation($input: AddPullRequestReviewThreadInput!) { result: addPullRequestReviewThread(input: $input) { thread { id } } }",
+                json!({ "input": thread }),
+            )?;
+            data.result
+                .and_then(|payload| payload.thread)
+                .ok_or_else(|| fail("GitHub did not add the draft thread"))?;
+            id.to_owned()
+        } else {
+            let query = format!(
+                "mutation($input: AddPullRequestReviewInput!) {{ result: addPullRequestReview(input: $input) {{ pullRequestReview {{ {REVIEW_FIELDS} }} }} }}"
+            );
+            let data: Data = self.graphql(
+                repo,
+                &query,
+                json!({ "input": { "pullRequestId": pull_id, "threads": [thread] } }),
+            )?;
+            data.result
+                .and_then(|payload| payload.pull_request_review)
+                .ok_or_else(|| fail("GitHub did not create the pending review"))?
+                .id
+        };
+        self.invalidate_pull(repo, number);
+        Ok(id)
+    }
+
+    pub fn submit_pending_review(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        review_id: &str,
+        event: ReviewEvent,
+        body: &str,
+    ) -> Result<Review> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Payload {
+            pull_request_review: Option<Review>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            result: Option<Payload>,
+        }
+        let query = format!(
+            "mutation($input: SubmitPullRequestReviewInput!) {{ result: submitPullRequestReview(input: $input) {{ pullRequestReview {{ {REVIEW_FIELDS} }} }} }}"
+        );
+        let data: Data = self.graphql(
+            repo,
+            &query,
+            json!({ "input": {
+            "pullRequestReviewId": review_id, "event": event.api_name(), "body": body,
+        } }),
+        )?;
+        self.invalidate_pull(repo, number);
+        data.result
+            .and_then(|payload| payload.pull_request_review)
+            .ok_or_else(|| fail("GitHub did not return the submitted review"))
     }
 }
 
@@ -557,25 +1360,65 @@ fn describe_failure(status: u16, value: &Value) -> String {
     }
 }
 
-fn created(value: Value) -> Result<Created> {
-    serde_json::from_value(value)
-        .map_err(|error| fail(format!("Unexpected answer from GitHub: {error}")))
-}
-
 #[derive(Deserialize)]
 struct RepositoryData<T> {
     repository: Option<T>,
+}
+
+impl<T> RepositoryData<T> {
+    fn visible(self, repo: &RepoRef) -> Result<T> {
+        self.repository
+            .ok_or_else(|| fail(format!("{} is not visible to this account", repo.slug())))
+    }
+}
+
+#[derive(Deserialize)]
+struct ConnectionPage<T> {
+    page: Option<Nodes<T>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Counted<T> {
+    #[serde(alias = "issueCount")]
+    total_count: u64,
+    #[serde(flatten)]
+    connection: Nodes<T>,
+}
+
+impl<T> Counted<T> {
+    fn into_page(self, after: Option<&str>) -> Page<T> {
+        let next = self.connection.next();
+        let repeated = next.as_deref().is_some_and(|cursor| Some(cursor) == after);
+        Page {
+            items: if repeated {
+                Vec::new()
+            } else {
+                self.connection.nodes.into_iter().flatten().collect()
+            },
+            total: self.total_count,
+            next: next.filter(|_| !repeated),
+            pages: 1,
+        }
+    }
 }
 
 /// A GraphQL connection's nodes; GitHub sends `null` for deleted ones.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Nodes<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    #[serde(default = "Vec::new", deserialize_with = "deserialize_nodes")]
     pub nodes: Vec<Option<T>>,
-    /// Present when the query asked for it; `None` once every page is in.
+    /// The last successful page’s metadata, if requested.
     #[serde(default)]
     pub page_info: Option<PageInfo>,
+}
+
+fn deserialize_nodes<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Option<T>>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -590,6 +1433,15 @@ impl<T> Nodes<T> {
         self.nodes.iter().flatten()
     }
 
+    fn append(&mut self, page: Self, cursor: &str) -> bool {
+        if page.next().as_deref() == Some(cursor) {
+            return false;
+        }
+        self.nodes.extend(page.nodes);
+        self.page_info = page.page_info;
+        true
+    }
+
     /// The cursor of the next page, if there is one.
     fn next(&self) -> Option<String> {
         self.page_info
@@ -599,19 +1451,32 @@ impl<T> Nodes<T> {
     }
 }
 
-/// One page of search results.
+/// Incrementally loaded results from a repository or search connection.
 #[derive(Clone, Debug)]
 pub struct Page<T> {
     pub items: Vec<T>,
-    /// How many results the search has in all (GitHub serves the first 1000).
+    /// Number of matching results on GitHub.
     pub total: u64,
     /// The cursor of the next page, if there is one.
     pub next: Option<String>,
+    pages: usize,
+}
+
+impl<T> Page<T> {
+    pub fn append(&mut self, more: Self) {
+        self.items.extend(more.items);
+        self.pages += 1;
+        self.next = more.next.filter(|_| self.pages < MAX_PAGES);
+        self.total = more.total;
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct Actor {
     pub login: String,
+    #[serde(alias = "avatar_url")]
+    pub avatar_url: Option<String>,
 }
 
 /// The login behind `actor`; GitHub shows deleted accounts as "ghost".
@@ -647,10 +1512,17 @@ pub enum PullFilter {
     Mine,
     ReviewRequested,
     Closed,
+    Merged,
 }
 
 impl PullFilter {
-    pub const ALL: [Self; 4] = [Self::Open, Self::Mine, Self::ReviewRequested, Self::Closed];
+    pub const ALL: [Self; 5] = [
+        Self::Open,
+        Self::Mine,
+        Self::ReviewRequested,
+        Self::Closed,
+        Self::Merged,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -658,6 +1530,7 @@ impl PullFilter {
             Self::Mine => "Mine",
             Self::ReviewRequested => "To review",
             Self::Closed => "Closed",
+            Self::Merged => "Merged",
         }
     }
 
@@ -666,7 +1539,8 @@ impl PullFilter {
             Self::Open => "is:open",
             Self::Mine => "is:open author:@me",
             Self::ReviewRequested => "is:open review-requested:@me",
-            Self::Closed => "is:closed",
+            Self::Closed => "is:closed is:unmerged",
+            Self::Merged => "is:merged",
         }
     }
 }
@@ -701,13 +1575,55 @@ impl IssueFilter {
     }
 }
 
-const PULL_SUMMARY: &str = "number title url state isDraft updatedAt headRefName baseRefName     reviewDecision author { login } headRepositoryOwner { login } comments { totalCount }     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
+const PULL_SUMMARY: &str = "number title url state isDraft updatedAt headRefName baseRefName     reviewDecision author { login avatarUrl } headRepositoryOwner { login } comments { totalCount }     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
 const PULL_SEARCH: &str = "query($q: String!, $after: String) { \
     search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount \
     pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { SUMMARY } } } }";
 
-const BRANCH_PULLS: &str = "query($owner: String!, $name: String!, $head: String!) {     repository(owner: $owner, name: $name) { pullRequests(headRefName: $head, states: [OPEN],     first: 5, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { SUMMARY } } } }";
+pub enum BranchPulls {
+    Unchanged,
+    Updated {
+        pull: Option<BranchPull>,
+        etag: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct BranchPull {
+    pub number: u64,
+    pub title: String,
+    pub draft: bool,
+    head: BranchHead,
+}
+
+impl BranchPull {
+    pub fn head_sha(&self) -> &str {
+        &self.head.sha
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct BranchHead {
+    sha: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitAssociations {
+    pub associated_pull_requests: Nodes<AssociatedPull>,
+    pub status_check_rollup: Option<RollupState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssociatedPull {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    pub is_draft: bool,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -741,19 +1657,21 @@ impl PullSummary {
 }
 
 const PAGE_INFO: &str = "pageInfo { hasNextPage endCursor }";
-const COMMENT_FIELDS: &str = "id author { login } body createdAt";
-const REVIEW_FIELDS: &str = "id author { login } body state submittedAt";
+const COMMENT_FIELDS: &str = "id author { login avatarUrl } body createdAt";
+const REVIEW_FIELDS: &str = "id author { login avatarUrl } body state submittedAt";
 const REVIEW_REQUEST_FIELDS: &str =
     "requestedReviewer { ... on User { login } ... on Team { name } }";
-const THREAD_COMMENT_FIELDS: &str = "id databaseId author { login } body createdAt";
+const THREAD_COMMENT_FIELDS: &str =
+    "id fullDatabaseId author { login avatarUrl } body createdAt diffHunk";
+const FILE_FIELDS: &str = "path viewerViewedState";
 const CHECK_FIELDS: &str = "__typename \
-    ... on CheckRun { name status conclusion detailsUrl } \
+    ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { databaseId resourcePath } } } \
     ... on StatusContext { context state targetUrl description }";
 
 fn thread_fields() -> String {
     format!(
-        "id isResolved isOutdated path line startLine diffSide \
-         comments(first: 100) {{ {PAGE_INFO} nodes {{ {THREAD_COMMENT_FIELDS} }} }}"
+        "id isResolved isOutdated path line originalLine startLine diffSide \
+         comments(first: 20) {{ {PAGE_INFO} nodes {{ {THREAD_COMMENT_FIELDS} }} }}"
     )
 }
 
@@ -768,12 +1686,13 @@ fn pull_detail_query() -> String {
          pullRequest(number: $number) {{ \
          id number title body url state isDraft merged mergeable reviewDecision createdAt \
          additions deletions changedFiles baseRefName baseRefOid headRefName headRefOid \
-         isCrossRepository author {{ login }} headRepositoryOwner {{ login }} \
+         isCrossRepository author {{ login avatarUrl }} headRepositoryOwner {{ login }} \
          commitCount: commits {{ totalCount }} \
          reviewRequests(first: 100) {{ {PAGE_INFO} nodes {{ {REVIEW_REQUEST_FIELDS} }} }} \
          comments(first: 100) {{ {PAGE_INFO} nodes {{ {COMMENT_FIELDS} }} }} \
          reviews(first: 100) {{ {PAGE_INFO} nodes {{ {REVIEW_FIELDS} }} }} \
-         reviewThreads(first: 100) {{ {PAGE_INFO} nodes {{ {threads} }} }} \
+         reviewThreads(first: 50) {{ {PAGE_INFO} nodes {{ {threads} }} }} \
+         files(first: 100) {{ {PAGE_INFO} nodes {{ {FILE_FIELDS} }} }} \
          lastCommit: commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ id state \
          contexts(first: 100) {{ {PAGE_INFO} nodes {{ {CHECK_FIELDS} }} }} }} }} }} }} \
          }} }} }}"
@@ -843,6 +1762,7 @@ pub struct PullDetail {
     pub comments: Nodes<Comment>,
     pub reviews: Nodes<Review>,
     pub review_threads: Nodes<ReviewThread>,
+    pub files: Option<Nodes<ChangedFile>>,
     pub last_commit: Nodes<CommitNode<ChecksCommit>>,
 }
 
@@ -916,6 +1836,7 @@ pub struct ReviewThread {
     pub path: String,
     /// The thread's last line in the current diff; `None` once outdated.
     pub line: Option<u32>,
+    pub original_line: Option<u32>,
     pub start_line: Option<u32>,
     /// LEFT (the base) or RIGHT (the head).
     pub diff_side: String,
@@ -923,6 +1844,10 @@ pub struct ReviewThread {
 }
 
 impl ReviewThread {
+    pub fn diff_hunk(&self) -> Option<&str> {
+        self.comments.iter().next()?.diff_hunk.as_deref()
+    }
+
     pub fn is_left(&self) -> bool {
         self.diff_side == "LEFT"
     }
@@ -932,7 +1857,7 @@ impl ReviewThread {
         self.comments
             .iter()
             .next()
-            .map(|comment| comment.database_id)
+            .and_then(|comment| comment.database_id)
     }
 
     /// The people in the thread, first commenter first, each once.
@@ -952,10 +1877,44 @@ impl ReviewThread {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadComment {
     pub id: String,
-    pub database_id: u64,
+    #[serde(
+        rename = "fullDatabaseId",
+        default,
+        deserialize_with = "deserialize_big_id"
+    )]
+    pub database_id: Option<u64>,
     pub author: Option<Actor>,
     pub body: String,
     pub created_at: String,
+    pub diff_hunk: Option<String>,
+}
+
+fn deserialize_big_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(|id| id.parse().ok()))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadResolution {
+    pub id: String,
+    pub is_resolved: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    pub path: String,
+    pub viewer_viewed_state: FileViewedState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FileViewedState {
+    Viewed,
+    Unviewed,
+    Dismissed,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -982,6 +1941,7 @@ pub enum CheckContext {
         /// SUCCESS, FAILURE, NEUTRAL, CANCELLED, SKIPPED, TIMED_OUT, ACTION_REQUIRED, …
         conclusion: Option<String>,
         details_url: Option<String>,
+        check_suite: Option<CheckSuite>,
     },
     StatusContext {
         context: String,
@@ -990,6 +1950,19 @@ pub enum CheckContext {
         target_url: Option<String>,
         description: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckSuite {
+    pub workflow_run: Option<WorkflowRun>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRun {
+    pub database_id: Option<u64>,
+    pub resource_path: Option<String>,
 }
 
 /// How a check looks, whatever kind it is.
@@ -1013,6 +1986,18 @@ impl CheckOutcome {
 }
 
 impl CheckContext {
+    pub fn workflow_run_id(&self) -> Option<u64> {
+        let Self::CheckRun { check_suite, .. } = self else {
+            return None;
+        };
+        let run = check_suite.as_ref()?.workflow_run.as_ref()?;
+        // GitHub's Int field can overflow for newer run IDs.
+        run.database_id.or_else(|| {
+            let (_, path) = run.resource_path.as_deref()?.split_once("/actions/runs/")?;
+            path.split('/').next()?.parse().ok()
+        })
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::CheckRun { name, .. } => name,
@@ -1058,7 +2043,7 @@ impl CheckContext {
     }
 }
 
-const ISSUE_SUMMARY: &str = "number title url state updatedAt author { login }     comments { totalCount } labels(first: 10) { nodes { name color } }";
+const ISSUE_SUMMARY: &str = "number title url state updatedAt author { login avatarUrl }     comments { totalCount } labels(first: 10) { nodes { name color } }";
 
 const ISSUE_SEARCH: &str = "query($q: String!, $after: String) { \
     search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount \
@@ -1068,9 +2053,9 @@ fn issue_detail_query() -> String {
     format!(
         "query($owner: String!, $name: String!, $number: Int!) {{ \
          repository(owner: $owner, name: $name) {{ issue(number: $number) {{ \
-         id number title body url state createdAt viewerCanUpdate author {{ login }} \
+         id number title body url state createdAt viewerCanUpdate author {{ login avatarUrl }} \
          labels(first: 100) {{ {PAGE_INFO} nodes {{ name color }} }} \
-         assignees(first: 100) {{ {PAGE_INFO} nodes {{ login }} }} \
+         assignees(first: 100) {{ {PAGE_INFO} nodes {{ login avatarUrl }} }} \
          comments(first: 100) {{ {PAGE_INFO} nodes {{ {COMMENT_FIELDS} }} }} }} }} }}"
     )
 }
@@ -1111,6 +2096,35 @@ pub struct IssueDetail {
     pub labels: Nodes<Label>,
     pub assignees: Nodes<Actor>,
     pub comments: Nodes<Comment>,
+}
+
+#[derive(Deserialize)]
+struct RestComment {
+    id: u64,
+    node_id: String,
+    user: Option<Actor>,
+    body: String,
+    created_at: String,
+    diff_hunk: Option<String>,
+}
+
+impl From<RestComment> for Comment {
+    fn from(comment: RestComment) -> Self {
+        Self {
+            id: comment.node_id,
+            database_id: Some(comment.id),
+            author: comment.user,
+            body: comment.body,
+            created_at: comment.created_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct IssueState {
+    pub number: u64,
+    pub state: String,
+    pub updated_at: String,
 }
 
 /// What `create_pull` and `create_issue` made.
@@ -1213,10 +2227,196 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_graphql_results_keep_successful_thread_aliases() {
+        let response = br#"{
+            "data": {
+                "t0": { "page": { "nodes": [
+                    { "id": "c0", "fullDatabaseId": "3000000033", "author": null,
+                      "body": "note", "createdAt": "today", "diffHunk": "@@ -1 +1 @@" }
+                ] } },
+                "t1": null,
+                "t2": { "page": { "nodes": null } }
+            },
+            "errors": [{ "message": "Thread no longer exists" }]
+        }"#;
+        let data =
+            decode::<GraphQlResponse<HashMap<String, Option<ConnectionPage<ThreadComment>>>>>(
+                response,
+            )
+            .unwrap()
+            .into_data(true)
+            .unwrap();
+        let thread = data["t0"].as_ref().unwrap().page.as_ref().unwrap();
+        assert_eq!(
+            thread.iter().next().unwrap().diff_hunk.as_deref(),
+            Some("@@ -1 +1 @@")
+        );
+        assert_eq!(
+            thread.iter().next().unwrap().database_id,
+            Some(3_000_000_033)
+        );
+        assert!(data["t1"].is_none());
+        assert!(
+            data["t2"]
+                .as_ref()
+                .unwrap()
+                .page
+                .as_ref()
+                .unwrap()
+                .nodes
+                .is_empty()
+        );
+
+        let failure = br#"{"data":null,"errors":[{"message":"Access denied"}]}"#;
+        assert_eq!(
+            decode::<GraphQlResponse<String>>(failure)
+                .unwrap()
+                .into_data(true)
+                .unwrap_err()
+                .0,
+            "GitHub: Access denied"
+        );
+    }
+
+    #[test]
+    fn detail_keeps_fetched_pages_when_a_cursor_repeats() {
+        let page = |node, cursor: &str| Nodes {
+            nodes: vec![Some(node)],
+            page_info: Some(PageInfo {
+                has_next_page: true,
+                end_cursor: Some(cursor.to_string()),
+            }),
+        };
+        let mut nodes = page(1, "first");
+        assert!(nodes.append(page(2, "second"), "first"));
+        assert!(!nodes.append(page(2, "second"), "second"));
+        assert_eq!(nodes.iter().copied().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn list_discards_duplicate_cursor_and_caps_incremental_pages() {
+        let connection = |index: usize| Counted {
+            total_count: 5_000,
+            connection: Nodes {
+                nodes: vec![Some(index)],
+                page_info: Some(PageInfo {
+                    has_next_page: true,
+                    end_cursor: Some(index.to_string()),
+                }),
+            },
+        };
+        let mut list = connection(0).into_page(None);
+        assert!(connection(0).into_page(Some("0")).items.is_empty());
+        for index in 1..MAX_PAGES {
+            assert!(list.next.is_some());
+            list.append(connection(index).into_page(Some(&(index - 1).to_string())));
+        }
+        assert!(list.next.is_none());
+        assert_eq!(list.items.len(), MAX_PAGES);
+        assert_eq!(list.total, 5_000);
+    }
+
+    #[test]
+    fn initial_pull_query_caps_threads_and_requests_review_metadata() {
+        let query = pull_detail_query();
+        assert!(query.contains("reviewThreads(first: 50)"));
+        assert!(query.contains("comments(first: 20)"));
+        assert!(query.contains("originalLine"));
+        assert!(query.contains("diffHunk"));
+        assert!(query.contains("viewerViewedState"));
+        assert!(query.contains("workflowRun { databaseId resourcePath }"));
+    }
+
+    #[test]
+    fn rate_limits_track_reset_and_secondary_cooldown() {
+        let mut rate = RateLimitSnapshot::default();
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", "9".parse().unwrap());
+        headers.insert("x-ratelimit-limit", "100".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "200".parse().unwrap());
+        headers.insert("x-ratelimit-resource", "graphql".parse().unwrap());
+        rate.observe(200, &headers, 110);
+        assert_eq!(rate.resources["graphql"].remaining, 9);
+        assert_eq!(rate.paused_until(115, true), Some(200));
+        assert_eq!(rate.paused_until(115, false), None);
+
+        headers.clear();
+        headers.insert("retry-after", "100".parse().unwrap());
+        rate.observe(403, &headers, 120);
+        assert_eq!(rate.paused_until(199, false), Some(220));
+        assert_eq!(rate.paused_until(220, true), None);
+        assert!(rate_limit_error(220).0.contains("220"));
+    }
+
+    #[test]
+    fn cancelled_and_cross_host_clients_reject_requests_before_io() {
+        let client = Client::new(SecretToken::new("test".into()));
+        let mut repo = RepoRef::new("owner", "repo");
+        repo.host = "tenant.ghe.com".into();
+        assert!(
+            client
+                .pull(&repo, 1)
+                .unwrap_err()
+                .0
+                .contains("Sign in to tenant.ghe.com")
+        );
+        let client = client.with_cancel(Arc::new(AtomicBool::new(true)));
+        repo.host = "github.com".into();
+        assert_eq!(
+            client.pull(&repo, 1).unwrap_err().0,
+            "GitHub request cancelled"
+        );
+    }
+
+    #[test]
+    fn comment_payload_supplies_ids_and_author_avatar() {
+        let response = br#"{
+            "id": 42, "node_id": "node42", "body": "hello", "created_at": "today",
+            "user": { "login": "octo", "avatar_url": "https://example.test/avatar" }
+        }"#;
+        let comment: Comment = decode::<RestComment>(response).unwrap().into();
+        assert_eq!(comment.id, "node42");
+        assert_eq!(comment.database_id, Some(42));
+        assert_eq!(
+            comment.author.unwrap().avatar_url.as_deref(),
+            Some("https://example.test/avatar")
+        );
+    }
+
+    #[test]
+    fn detail_caches_are_bounded_and_invalidate_a_single_entry() {
+        let client = Client::new(SecretToken::new("test".into()));
+        let repo = RepoRef::new("owner", "repo");
+        let page = PullPage {
+            merge_commit_allowed: false,
+            squash_merge_allowed: false,
+            rebase_merge_allowed: true,
+            viewer_permission: None,
+            pull_request: None,
+        };
+        for number in 0..65 {
+            client.details.lock().unwrap().pulls.put(
+                (repo.clone(), number),
+                Cached {
+                    value: page.clone(),
+                    updated_at: Instant::now(),
+                },
+            );
+        }
+        assert!(client.cached_pull(&repo, 0).is_none());
+        assert!(client.clone().cached_pull(&repo, 1).is_some());
+        client.invalidate_pull(&repo, 1);
+        assert!(client.cached_pull(&repo, 1).is_none());
+        assert!(client.cached_pull(&repo, 2).is_some());
+    }
+
+    #[test]
     fn check_contexts_of_both_kinds_deserialize() {
         let nodes: Nodes<CheckContext> = serde_json::from_value(json!({ "nodes": [
             { "__typename": "CheckRun", "name": "build", "status": "COMPLETED",
-              "conclusion": "FAILURE", "detailsUrl": "https://example.com/run" },
+              "conclusion": "FAILURE", "detailsUrl": "https://example.com/run",
+              "checkSuite": { "workflowRun": { "databaseId": null,
+                  "resourcePath": "/octo/repo/actions/runs/12345678901" } } },
             { "__typename": "StatusContext", "context": "ci/legacy", "state": "PENDING",
               "targetUrl": null, "description": "Waiting" },
             null
@@ -1225,6 +2425,7 @@ mod tests {
         let contexts: Vec<&CheckContext> = nodes.iter().collect();
         assert_eq!(contexts.len(), 2);
         assert_eq!(contexts[0].outcome(), CheckOutcome::Failed);
+        assert_eq!(contexts[0].workflow_run_id(), Some(12_345_678_901));
         assert_eq!(contexts[0].url(), Some("https://example.com/run"));
         assert_eq!(contexts[1].name(), "ci/legacy");
         assert_eq!(contexts[1].outcome(), CheckOutcome::Pending);

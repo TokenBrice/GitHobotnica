@@ -95,6 +95,21 @@ where
             })
             .collect();
 
+        #[cfg(target_os = "linux")]
+        let tracked = {
+            let budget = super::worker_limit::linux_budget()
+                .saturating_sub(scanners)
+                .max(1);
+            index_as_worktree::Options {
+                thread_limit: Some(
+                    tracked
+                        .thread_limit
+                        .filter(|&limit| limit != 0)
+                        .map_or(budget, |limit| limit.min(budget)),
+                ),
+                ..tracked
+            }
+        };
         let tracked = index_as_worktree(
             index,
             worktree,
@@ -169,6 +184,8 @@ fn sharing(index: &gix::index::State, options: walk::Options<'_>) -> (usize, usi
     let scanners = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(SCANNERS_MAX);
+    #[cfg(target_os = "linux")]
+    let scanners = scanners.min(super::worker_limit::linux_budget() - 1);
     (scanners, SHARED_DIRECTORY_FILES)
 }
 
