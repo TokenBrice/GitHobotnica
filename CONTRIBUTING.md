@@ -1,36 +1,18 @@
 ## Contributing
 
-<!-- gitcomet-cla:start -->
-### Contributor License Agreement
+### Contribution license
 
-GitComet's open-source edition is licensed under AGPL-3.0-only. AutoExplore Oy also plans a paid proprietary GitComet Pro edition.
+GitHobotnica uses an inbound-equals-outbound policy. By submitting a
+contribution, you license it under [AGPL-3.0-only](LICENSE-AGPL-3.0), the
+same license under which the fork distributes it. You retain copyright
+and need no separate agreement. Obtain permission before contributing
+employer-owned or other third-party material. Identify its source,
+license, and affected files in the pull request and preserve attribution.
 
-Before we merge a contribution, its rights holders must have accepted the applicable Contributor License Agreement (CLA), or AutoExplore must have verified equivalent permission under another agreement. Contributors retain ownership of their work. The CLA permits AutoExplore Oy to include their contributions in proprietary GitComet products without royalty payments while also licensing those contributions under the project's license at submission. The full agreement governs; this paragraph is a summary.
-
-Read the [Individual CLA](CLA.md). Company-owned contributions use the separate [Entity CLA](CLA-ENTITY.md) and the authorization process below.
-
-#### CLA signing instructions
-
-After opening a pull request, follow the CLA Assistant comment to read and accept the Individual CLA using your GitHub account. Provide your full legal name and a contact email address. Sign only after you have read the agreement and obtained any necessary employer permission.
-
-For an unchanged agreement, returning signers normally do not need to sign again. An agreement change may require renewed acceptance.
-
-The acceptance record identifies the agreement version that was accepted. The text shown during signing is the agreement you accept; the repository copy must be kept consistent with it.
-
-For company-owned work, have an authorized representative complete the Entity CLA and send it privately to info@gitcomet.dev. Include the company's legal name, the relevant GitHub usernames, and the contribution references. Do not sign the individual agreement as a substitute for obtaining the rights holder's authorization.
-
-Contributors under eighteen should contact info@gitcomet.dev with a parent or guardian to arrange the signing process before contributing.
-
-#### Third-party material and employer-owned contributions
-
-Identify copied or adapted third-party code, documentation, images, and other material in the pull request. Include its source, copyright notices, license, and the affected files. A CLA cannot grant rights you do not hold, and it does not automatically change a dependency's license.
-
-Do not submit employer-owned or other third-party-owned material as if you personally own it. Obtain the necessary permission and contact info@gitcomet.dev to resolve the appropriate agreement before the contribution is merged.
-
-Preserve the actual authors and co-authors of contributions. Ask maintainers for help with an unrecognized GitHub account or an incorrectly attributed commit; do not remove attribution to make the check pass.
-
-Questions about contribution permissions or signing records: info@gitcomet.dev. Do not include private signing details in public issue comments.
-<!-- gitcomet-cla:end -->
+Send fork work to the `githobotnica` branch. For fixes or features that
+apply to GitComet generally, contribute to [upstream GitComet](https://github.com/Auto-Explore/GitComet)
+under its contribution process. If you change a shared `crates/gitcomet-*`
+crate here, date and record the change in [NOTICE](NOTICE).
 
 ### AI tools
 
@@ -39,7 +21,12 @@ You may use AI tools for your contribution. The [AI policy](AI_POLICY.md) sets w
 ### Workspace layout
 
 See [Architecture](docs/architecture.md) for dependency boundaries, state flow,
-repository lifetimes, and document ownership.
+repository lifetimes, and document ownership. The
+[fork architecture](docs/githobotnica-architecture.md) describes the GitHub
+extension and launcher.
+
+- `crates/githobotnica`: fork product identity, branding, executable, and extension registration.
+- `crates/githobotnica-github`: GitHub pull requests, reviews, checks, issues, and History annotations through the public extension API.
 
 - `crates/gitcomet-base`: product identity (`identity`), per-user directories (`platform::dirs`), platform detection, file utilities, panic containment (`panic`), operation traces and work counters. No Git domain types; core re-exports these modules at their `gitcomet_core::` paths.
 - `crates/gitcomet-text`: text foundations without GPUI itself: rope and text model, tab expansion, instrumented LRU caches, syntax token kinds, date and time formatting, and cached path display. The UI kit re-exports `rope` and `text_model`.
@@ -75,6 +62,14 @@ particular member in that member's manifest.
 
 Linux prerequisites:
 
+- On Arch Linux and EndeavourOS, install the following packages:
+
+  ```bash
+  sudo pacman -S --needed base-devel clang mold pkgconf git jq \
+    fontconfig freetype2 libxcb libxkbcommon libxkbcommon-x11 wayland \
+    libglvnd vulkan-icd-loader
+  ```
+
 - Install the C toolchain, Clang, `pkg-config`, and the UI development libraries. On Ubuntu (tested on 26.04):
 
   ```bash
@@ -93,7 +88,10 @@ Linux prerequisites:
 
 Cargo uses `scripts/linux/mold-linker.sh` to select mold through Clang for all Linux build profiles, including tests, coverage, and profiling. CI and Linux releases use the same pinned installer. See the [mold 3.0.0 release](https://github.com/rui314/mold/releases/tag/v3.0.0) for upstream binaries and source installation on other architectures.
 
-To verify the linker after building, run `readelf -p .comment target/debug/gitcomet`; it should include `mold 3.0.0`. To temporarily use the system linker on x86_64 Linux, run `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc cargo build` (use `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` on ARM64).
+To verify the linker after building, run `readelf -p .comment target/debug/githobotnica`
+and look for the mold version. To temporarily use the system linker on x86_64
+Linux, run `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc cargo build --locked -p githobotnica`
+(use `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` on ARM64).
 
 Windows prerequisites (Windows 10/11):
 
@@ -102,25 +100,31 @@ Windows prerequisites (Windows 10/11):
 - Ensure both MSVC tools and Windows 10/11 SDK components are installed.
 - This repo configures Cargo to use `scripts/windows/windows-lld-linker.cmd` for x64 and ARM64 Windows builds. The wrapper uses the active Rust toolchain's bundled `rust-lld` linker and discovers the MSVC and Windows SDK libraries, so `cargo build` works from a regular PowerShell/CMD shell. No separate LLVM installation is needed; the Visual Studio components above are still required.
 
-The default build includes the GPUI app and the gix backend:
+Build and run GitHobotnica with the pinned Rust toolchain:
 
 ```bash
-cargo build --locked
+cargo build --locked -p githobotnica
+cargo run --locked -p githobotnica -- /path/to/repository
 ```
 
-To build the command-line app without GPUI:
+To build the upstream command-line app without GPUI for shared-code work:
 
 ```bash
 cargo build --locked -p gitcomet --no-default-features --features gix
 ```
 
-Run (opens the repo passed as the first arg, or falls back to the current directory):
+### Testing
+
+For fork changes, run the commands used by [GitHobotnica CI](.github/workflows/githobotnica-ci.yml):
 
 ```bash
-cargo run --locked -p gitcomet --bin gitcomet -- /path/to/repo
+cargo test --locked -p githobotnica -p githobotnica-github
+cargo clippy --locked -p githobotnica -p githobotnica-github --all-targets -- -D warnings
+python3 scripts/dev/preflight.py
 ```
 
-### Testing
+Preflight checks formatting, source layout, identity literals, documentation
+links, the license list, and crate boundaries.
 
 The [CI runner](scripts/ci/run.py) separates package feature contexts and runs
 GPUI suites in their libtest process. Use the Python and `cargo-nextest` versions
@@ -148,7 +152,8 @@ run. The `app` context disables GUI features; `app-gui` covers browser startup,
 terminal detachment, and the browser-instance broker in the application crates.
 Run the same commands with
 `--context example` to check the downstream extension product in its separate
-feature context. Recompile a context after changing its code.
+feature context. Use `--context githobotnica` for the fork's two
+packages. Recompile a context after changing its code.
 
 Large unit-test suites use private child modules. Tests move with the code they
 test, including into a new crate: use [inventory.py](scripts/ci/inventory.py) to
@@ -177,8 +182,6 @@ bash scripts/generate-open-source-licenses.sh --check
 After a dependency change, run `scripts/generate-open-source-licenses.sh` to refresh the open-source licence list the app shows.
 
 ### Measuring test coverage
-Before pushing, `python3 scripts/dev/preflight.py` runs the quick checks in under a minute: formatting, source layout, identity literals, the structural scorecard, documentation links, the licence list and crate boundaries. The [scorecard](scripts/ci/scorecard.py) holds counts such as long functions and glob imports at their recorded values; when a change lowers one, run `python3 scripts/ci/scorecard.py check --write`.
-
 
 Run coverage from the checkout with the native test prerequisites above, the
 repository's pinned nextest, and the `genhtml` command from the LCOV package.
@@ -209,64 +212,12 @@ test-only modules (including inline tests), vendored dependencies, examples,
 and code available only on other platforms or through optional features outside
 those two builds. Doctests run separately in native CI.
 
-The [Source coverage workflow](.github/workflows/source-coverage.yml) runs on
-Ubuntu 24.04 on pushes to `main` and can be started manually. It requires
-git-annex, Git LFS and the syntax corpus for their integration tests. Its job
-summary shows the counts and its coverage artifact includes the HTML and LCOV
-reports. The latest run's test logs, including any runtime skip reasons, are
-in `target/source-coverage-diagnostics/`. CI uploads these logs in the
-`gitcomet-linux-source-coverage-diagnostics` artifact even when tests fail.
 See [Code Coverage Formats, Viewers, and Rust Tooling](docs/code-coverage.md)
 for the comparison of tools and formats.
 
-### Release packaging
+### Upstream release packaging
 
-macOS packaging is handled by:
-
-```bash
-scripts/package-macos.sh --version 0.2.0 --arch arm64 --release
-scripts/package-macos.sh --version 0.2.0 --arch x86_64 --release
-```
-
-Use `--skip-dmg` when running in restricted/sandboxed environments where `hdiutil create` is unavailable.
-
-The release workflow `.github/workflows/build-release-artifacts.yml` builds and publishes:
-
-- Windows: portable ZIP + MSI
-- Linux: tar.gz + AppImage + .deb + .rpm
-- macOS: DMG + tar.gz for `arm64` and `x86_64`
-- Homebrew cask asset: `gitcomet.rb` (generated from macOS DMG artifacts and Linux AppImages plus their SHA256 values)
-
-### Homebrew deployment
-
-To push `Casks/gitcomet.rb` into a Homebrew tap repo automatically on release:
-
-1. Create a tap repository (default expected name: `OWNER/homebrew-gitcomet`).
-2. In this repo, configure:
-   - secret `HOMEBREW_TAP_TOKEN`: GitHub token with `contents:write` access to the tap repository.
-   - variable `HOMEBREW_TAP_REPO`: tap repository in `OWNER/REPO` form.
-   - optional variable `HOMEBREW_TAP_BRANCH`: target branch (default `main`).
-3. Run `.github/workflows/release-manual-main.yml` with `draft=false`.
-
-This release flow will:
-
-- build and upload release artifacts
-- publish the GitHub release
-- call `.github/workflows/deploy-homebrew-tap.yml` to update `Casks/gitcomet.rb` in the tap repo
-- call `.github/workflows/deploy-aur.yml` to update `gitcomet-bin` in the AUR
-
-You can also run `.github/workflows/deploy-homebrew-tap.yml` manually for backfills or dry-runs.
-
-### Linux packages
-
-`scripts/package-linux.sh` builds the release artifacts from one staged payload. The `.deb`, `.rpm` and AppImage include the binary, desktop entry, all five icon sizes, licence files and README. The tarball preserves its historical layout for third-party packagers: only the binary, README, `LICENSE-AGPL-3.0` and `NOTICE`. Package metadata lives in `packaging/linux/`: `debian-control.in` for the `.deb`, `gitcomet.spec` for the `.rpm`, and `PKGBUILD.in` for the AUR's `gitcomet-bin`.
-
-Linked libraries are declared automatically by `dpkg-shlibdeps` and rpm AutoReq, and explicitly in `PKGBUILD.in`. Libraries the app loads at runtime (Vulkan, EGL, Wayland) are declared by hand. `scripts/check-linux-runtime-deps.sh` runs in CI and on every release build, and fails when the binary's libraries or its glibc baseline drift from those declarations. Update all three package templates when the runtime dependencies change. Arch requires `libglvnd` for EGL and offers `vulkan-icd-loader` as an optional dependency; `wayland` is optional because X11 is the fallback.
-
-The `deb_revision` and `rpm_release` inputs of `.github/workflows/release-manual-main.yml` set the package revision (the `1` in `1.2.3-1`). Raise them when rebuilding packages for an existing version through a manual dispatch of `.github/workflows/build-release-artifacts.yml`.
-
-The RPM supports Fedora 42 and newer.
-
-The release workflow publishes `gitcomet-bin` after the GitHub release is public. `.github/workflows/deploy-aur.yml` can also be dispatched for backfills or with `dry_run: true` to verify sources and preview the generated PKGBUILD and `.SRCINFO` without pushing. It uses the existing `AUR_PRIVATE_SSH_KEY` and `AUR_PRIVATE_SSH_KEY_PASSPHRASE` secrets. `AUR_GIT_REPOSITORY` defaults to `ssh://aur@aur.archlinux.org/gitcomet-bin.git`; an existing `gitcomet.git` URL is redirected to `gitcomet-bin.git`. `AUR_GIT_BRANCH` defaults to `master`.
-
-`scripts/update-aur.sh` renders the template with checksums of both release tarballs and the tagged source archive, which supplies the desktop entry and icons. Arch's `aarch64` uses the `linux-arm64` release artifact. New versions start at `pkgrel=1`; metadata changes for the same version increment `pkgrel`, while identical reruns leave it unchanged. Release candidates use `1.2.3rc.1` as the Arch version and retain `1.2.3-rc.1` in download URLs. Run `scripts/test-aur-packaging.sh` as a non-root user on Arch to verify metadata, source checksums, and the full payload for both architectures.
+Upstream's Linux, macOS, and Windows packaging applies to GitComet. See the
+[upstream repository](https://github.com/Auto-Explore/GitComet) for its release
+process. The [GitHobotnica build guide](README.md#build-on-arch-linux-or-endeavouros)
+covers building and installing the fork from source.

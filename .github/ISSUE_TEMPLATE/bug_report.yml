@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a problem in GitHobotnica.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For vulnerabilities, use [private security reporting](https://github.com/TokenBrice/GitHobotnica/security/advisories/new).
+        Remove tokens, private repository URLs, and personal data from anything you share here.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the action you took and any relevant repository or remote setup.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Tell us what you expected and what happened. Include any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        GitHobotnica version (githobotnica --version) or commit:
+        OS and version:
+        Desktop and display protocol (for example, Hyprland/Wayland):
+        GitHub credential source (if relevant, see Settings → GitHub):
+    validations:
+      required: true

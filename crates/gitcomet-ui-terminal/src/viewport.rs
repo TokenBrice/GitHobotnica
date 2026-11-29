@@ -890,11 +890,7 @@ impl TerminalViewportView {
     }
 
     pub(super) fn paste_text(&mut self, text: &str, cx: &mut gpui::Context<Self>) {
-        let bracketed = self
-            .last_content
-            .as_ref()
-            .map(|c| c.mode.contains(TerminalModes::BRACKETED_PASTE))
-            .unwrap_or(false);
+        let bracketed = self.live_modes().contains(TerminalModes::BRACKETED_PASTE);
         let bytes = terminal_paste_bytes(text, bracketed);
         self.queue_input(bytes, cx);
     }
@@ -1037,7 +1033,17 @@ impl TerminalViewportView {
             self.queue_mouse_event(event.position, button, event.modifiers, true, mode, cx);
             self.pressed_mouse_button = Some(button);
             cx.stop_propagation();
-        } else if button == gpui::MouseButton::Left {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if button == MouseButton::Middle {
+            if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+                self.paste_text(&text, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if button == MouseButton::Left {
             // Starting a manual selection cancels a prior "select all".
             self.select_all_active = false;
             self.selecting = true;
@@ -1123,6 +1129,12 @@ impl TerminalViewportView {
         // dismisses the previous selection.
         if self.selection_end.is_none() {
             self.selection_start = None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if !self.live_modes().mouse_mode()
+            && let Some(text) = self.selected_text()
+        {
+            cx.write_to_primary(gpui::ClipboardItem::new_string(text));
         }
         cx.notify();
     }
@@ -1953,3 +1965,93 @@ fn terminal_scroll_wheel_delta(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+mod primary_selection_tests {
+    use super::*;
+    use alacritty_terminal::{event_loop::Msg, vte::ansi::Processor};
+
+    #[gpui::test]
+    fn mouse_selection_and_middle_paste_yield_to_terminal_mouse_reporting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (events, _rx) = smol::channel::unbounded();
+        let term = new_term(
+            &terminal_config(100),
+            &TerminalDims {
+                columns: 10,
+                screen_lines: 5,
+                total_lines: 105,
+            },
+            events,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.lock(), b"sample\x1b[?2004h");
+
+        let (pty, messages) = PtySender::recording();
+        let (view, cx) = cx.add_window_view(|_window, cx| {
+            TerminalViewportView::with_backend(cx.focus_handle(), Some(term.clone()), None, cx)
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.selection_start = Some(TerminalGridPoint::new(0, 0));
+                view.selection_end = Some(TerminalGridPoint::new(0, 5));
+                view.selecting = true;
+                view.end_selection_drag(cx);
+                assert_eq!(
+                    cx.read_from_primary()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("sample")
+                );
+                assert!(gitcomet_ui_kit::clipboard::read_text(cx).is_none());
+
+                view.pty_sender = Some(pty);
+                let middle = MouseDownEvent {
+                    button: MouseButton::Middle,
+                    position: point(px(1.), px(1.)),
+                    ..MouseDownEvent::default()
+                };
+                view.handle_mouse_down(&middle, window, cx, middle.button);
+                let Msg::Input(bytes) = messages.try_recv().unwrap() else {
+                    panic!("middle click should send paste input");
+                };
+                assert_eq!(bytes.as_ref(), b"\x1b[200~sample\x1b[201~");
+
+                parser.advance(&mut *term.lock(), b"\x1b[?1000h\x1b[?1006h");
+                view.last_content = Some(make_terminal_content(&term.lock()));
+                view.viewport_bounds =
+                    Some(Bounds::new(point(px(0.), px(0.)), size(px(60.), px(60.))));
+                view.layout_cache = Some(TerminalLayoutCache {
+                    rem_size: px(16.),
+                    key: TerminalLayoutKey::default(),
+                    base_style: gpui::TextStyle::default(),
+                    metrics: TerminalTextMetrics {
+                        font_size: px(10.),
+                        cell_width: px(6.),
+                        line_height: px(12.),
+                    },
+                });
+                view.handle_mouse_down(&middle, window, cx, middle.button);
+                view.handle_mouse_up(
+                    &MouseUpEvent {
+                        button: middle.button,
+                        position: middle.position,
+                        modifiers: middle.modifiers,
+                        click_count: middle.click_count,
+                    },
+                    window,
+                    cx,
+                    middle.button,
+                );
+                for expected in [b"\x1b[<1;1;1M", b"\x1b[<1;1;1m"] {
+                    let Msg::Input(bytes) = messages.try_recv().unwrap() else {
+                        panic!("mouse reporting should send input");
+                    };
+                    assert_eq!(bytes.as_ref(), expected);
+                }
+                assert!(messages.is_empty());
+            });
+        });
+    }
+}

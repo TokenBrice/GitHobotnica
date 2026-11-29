@@ -114,11 +114,36 @@ pub fn resolve_visibility(
     decorations: Decorations,
     is_maximized: bool,
 ) -> ResolvedWindowControls {
+    resolve_visibility_on(
+        mode,
+        system_layout,
+        system_layout_supported,
+        decorations,
+        is_maximized,
+        crate::linux_gui_env::LinuxGuiEnvironment::is_tiling_wm(),
+    )
+}
+
+/// [`resolve_visibility`] on a desktop that does or does not run a tiling
+/// compositor.
+fn resolve_visibility_on(
+    mode: WindowControlsMode,
+    system_layout: Option<WindowButtonLayout>,
+    system_layout_supported: bool,
+    decorations: Decorations,
+    is_maximized: bool,
+    tiling_wm: bool,
+) -> ResolvedWindowControls {
     // Wayland reports every tiled edge for maximized windows too. Those
     // windows still need their minimize and restore controls.
     let system_window_is_tiled = !is_maximized
         && matches!(decorations, Decorations::Client { tiling }
             if tiling.top || tiling.bottom || tiling.left || tiling.right);
+    // A tiling compositor closes, moves and sizes windows from the keyboard,
+    // so following the system leaves it every control, close included.
+    let compositor_manages_window = tiling_wm
+        || (!is_maximized
+            && matches!(decorations, Decorations::Client { tiling } if tiling == gpui::Tiling::tiled()));
     let trailing = |minimize: bool, maximize: bool| ResolvedWindowControls {
         left: [None; 3],
         right: [
@@ -130,6 +155,12 @@ pub fn resolve_visibility(
     match mode {
         WindowControlsMode::Show => trailing(true, true),
         WindowControlsMode::Hide => trailing(false, false),
+        WindowControlsMode::System if system_layout_supported && compositor_manages_window => {
+            ResolvedWindowControls {
+                left: [None; 3],
+                right: [None; 3],
+            }
+        }
         WindowControlsMode::System if system_layout_supported => {
             let layout = system_layout.unwrap_or(WindowButtonLayout {
                 left: [None; 3],
@@ -159,6 +190,38 @@ pub fn resolve_visibility(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A floating desktop: these cases are about the layout, not the compositor.
+    fn resolve_visibility(
+        mode: WindowControlsMode,
+        system_layout: Option<WindowButtonLayout>,
+        system_layout_supported: bool,
+        decorations: Decorations,
+        is_maximized: bool,
+    ) -> ResolvedWindowControls {
+        resolve_visibility_on(
+            mode,
+            system_layout,
+            system_layout_supported,
+            decorations,
+            is_maximized,
+            false,
+        )
+    }
+
+    const NO_CONTROLS: ResolvedWindowControls = ResolvedWindowControls {
+        left: [None; 3],
+        right: [None; 3],
+    };
+
+    const PARTLY_TILED: Decorations = Decorations::Client {
+        tiling: gpui::Tiling {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        },
+    };
 
     const ALL_EDGES_TILED: Decorations = Decorations::Client {
         tiling: gpui::Tiling {
@@ -270,6 +333,17 @@ mod tests {
     #[test]
     fn system_mode_hides_minimize_and_maximize_for_tiled_linux_windows() {
         assert_eq!(
+            resolve_visibility(WindowControlsMode::System, None, true, PARTLY_TILED, false),
+            ResolvedWindowControls {
+                left: [None; 3],
+                right: [None, None, Some(WindowButton::Close)],
+            }
+        );
+    }
+
+    #[test]
+    fn system_mode_hides_every_control_for_a_window_tiled_on_every_edge() {
+        assert_eq!(
             resolve_visibility(
                 WindowControlsMode::System,
                 None,
@@ -277,9 +351,104 @@ mod tests {
                 ALL_EDGES_TILED,
                 false
             ),
+            NO_CONTROLS
+        );
+    }
+
+    #[test]
+    fn system_mode_leaves_every_control_to_a_tiling_compositor() {
+        let floating = Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+        for (decorations, is_maximized) in [
+            (floating, false),
+            (PARTLY_TILED, false),
+            (ALL_EDGES_TILED, false),
+            (ALL_EDGES_TILED, true),
+            (Decorations::Server, false),
+        ] {
+            assert_eq!(
+                resolve_visibility_on(
+                    WindowControlsMode::System,
+                    None,
+                    true,
+                    decorations,
+                    is_maximized,
+                    true,
+                ),
+                NO_CONTROLS,
+                "{decorations:?} maximized={is_maximized}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_modes_still_show_controls_on_a_tiling_compositor() {
+        let resolve = |mode| resolve_visibility_on(mode, None, true, ALL_EDGES_TILED, false, true);
+        assert_eq!(
+            resolve(WindowControlsMode::Show),
+            ResolvedWindowControls {
+                left: [None; 3],
+                right: [
+                    Some(WindowButton::Minimize),
+                    Some(WindowButton::Maximize),
+                    Some(WindowButton::Close),
+                ],
+            }
+        );
+        assert_eq!(
+            resolve(WindowControlsMode::Hide),
             ResolvedWindowControls {
                 left: [None; 3],
                 right: [None, None, Some(WindowButton::Close)],
+            }
+        );
+    }
+
+    #[test]
+    fn platforms_without_a_layout_api_ignore_the_compositor() {
+        assert_eq!(
+            resolve_visibility_on(
+                WindowControlsMode::System,
+                None,
+                false,
+                ALL_EDGES_TILED,
+                false,
+                true
+            ),
+            ResolvedWindowControls {
+                left: [None; 3],
+                right: [
+                    Some(WindowButton::Minimize),
+                    Some(WindowButton::Maximize),
+                    Some(WindowButton::Close),
+                ],
+            }
+        );
+    }
+
+    /// Outside the live app the session's compositor is never consulted, so
+    /// the public entry point keeps every control on a floating window even
+    /// when the tests run under Hyprland or Sway.
+    #[test]
+    fn the_public_resolver_ignores_the_session_outside_the_live_app() {
+        assert_eq!(
+            super::resolve_visibility(
+                WindowControlsMode::System,
+                None,
+                true,
+                Decorations::Client {
+                    tiling: gpui::Tiling::default(),
+                },
+                false,
+            ),
+            ResolvedWindowControls {
+                left: [None; 3],
+                right: [
+                    Some(WindowButton::Minimize),
+                    Some(WindowButton::Maximize),
+                    Some(WindowButton::Close),
+                ],
             }
         );
     }

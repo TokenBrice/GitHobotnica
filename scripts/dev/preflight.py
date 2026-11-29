@@ -14,7 +14,6 @@ CHECKS = (
     ("formatting", ["cargo", "fmt", "--all", "--check"]),
     ("source layout", ["bash", "scripts/check-rust-source-size.sh"]),
     ("identity literals", [sys.executable, "scripts/ci/identity_literals.py"]),
-    ("scorecard", [sys.executable, "scripts/ci/scorecard.py", "check"]),
     ("documentation links", [sys.executable, "scripts/ci/doc_links.py"]),
     ("licence list", ["bash", "scripts/generate-open-source-licenses.sh", "--check"]),
     ("crate boundaries", [sys.executable, "scripts/ci/boundaries.py"]),

@@ -1,18 +1,18 @@
 //! The Issues view: the repository's issues, and the one picked with its
 //! conversation.
 
-use crate::api::{IssueDetail, IssueFilter, IssueSummary, Page, login};
+use crate::api::{Client, IssueDetail, IssueFilter, IssueSummary, Page, login};
 use crate::github::{Account, GitHub, github, spawn_work};
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::Open;
 use crate::ui::{self, Load};
-use crate::util::ago;
+use crate::util::{ago, auth_session};
 use gitcomet_extension_api::{MarkdownView, RepositoryViewContext, StateSubscription};
 use gitcomet_ui_kit::components::{Button, ButtonStyle, TextInput};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, WeakEntity, Window, div,
-    px,
+    AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, WeakEntity, Window,
+    div, px,
 };
 use gitcomet_ui_kit::theme::AppTheme;
 
@@ -24,7 +24,9 @@ pub struct IssuesView {
     filter: IssueFilter,
     list: Load<Page<IssueSummary>>,
     loading_more: bool,
+    load_more_error: Option<SharedString>,
     request: u64,
+    session: Option<u64>,
     selected: Option<u64>,
     detail: Option<Entity<IssueDetailView>>,
     _github: Subscription,
@@ -34,12 +36,7 @@ pub struct IssuesView {
 impl IssuesView {
     pub fn new(context: RepositoryViewContext, cx: &mut Context<Self>) -> Self {
         let github = github(cx);
-        let observe = cx.observe(&github, |this, _, cx| {
-            if matches!(this.list, Load::Idle | Load::Failed(_)) {
-                this.load(cx);
-            }
-            cx.notify();
-        });
+        let observe = cx.observe(&github, |this, _, cx| this.account_changed(cx));
         let repo_id = context.repository.repo_id();
         let remotes = context
             .window
@@ -75,7 +72,9 @@ impl IssuesView {
             filter: IssueFilter::Open,
             list: Load::Idle,
             request: 0,
+            session: None,
             loading_more: false,
+            load_more_error: None,
             selected: None,
             detail: None,
             _github: observe,
@@ -94,24 +93,34 @@ impl IssuesView {
         self.remotes.get(self.remote)
     }
 
+    fn account_changed(&mut self, cx: &mut Context<Self>) {
+        if self.session != auth_session(self.github.read(cx)) {
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
     pub fn load(&mut self, cx: &mut Context<Self>) {
-        let client = self.github.read(cx).client();
+        let account = self.github.read(cx);
+        self.session = auth_session(account);
+        self.request += 1;
+        self.loading_more = false;
+        self.load_more_error = None;
+        let client = account.client();
         let (Some(client), Some(remote)) = (client, self.remote().cloned()) else {
             self.list = Load::Idle;
             cx.notify();
             return;
         };
-        self.request += 1;
         let request = self.request;
         let filter = self.filter;
         self.list = Load::Loading;
-        self.loading_more = false;
         cx.notify();
         spawn_work(
             cx,
             move || client.search_issues(&remote.repo, filter, None),
             move |this, result, cx| {
-                if this.request != request {
+                if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
                 this.list = match result {
@@ -125,16 +134,17 @@ impl IssuesView {
 
     /// Appends the next page of the list.
     fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.loading_more || self.session != auth_session(self.github.read(cx)) {
+            return;
+        }
         let client = self.github.read(cx).client();
         let next = self.list.ready().and_then(|page| page.next.clone());
         let (Some(client), Some(remote), Some(next)) = (client, self.remote().cloned(), next)
         else {
             return;
         };
-        if self.loading_more {
-            return;
-        }
         self.loading_more = true;
+        self.load_more_error = None;
         let request = self.request;
         let filter = self.filter;
         cx.notify();
@@ -142,7 +152,7 @@ impl IssuesView {
             cx,
             move || client.search_issues(&remote.repo, filter, Some(&next)),
             move |this, result, cx| {
-                if this.request != request {
+                if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
                 this.loading_more = false;
@@ -152,7 +162,7 @@ impl IssuesView {
                         page.next = more.next;
                         page.total = more.total;
                     }
-                    (Err(error), _) => this.list = Load::Failed(error.to_string().into()),
+                    (Err(error), _) => this.load_more_error = Some(error.to_string().into()),
                     _ => {}
                 }
                 cx.notify();
@@ -180,6 +190,9 @@ impl IssuesView {
         let Some(remote) = self.remote().cloned() else {
             return;
         };
+        if self.selected == Some(open.number) && self.detail.is_some() {
+            return;
+        }
         self.selected = Some(open.number);
         let context = self.context.clone();
         let owner = cx.weak_entity();
@@ -385,6 +398,9 @@ impl IssuesView {
             return ui::empty(theme, "This repository has no remote on github.com.")
                 .into_any_element();
         }
+        if self.session != auth_session(self.github.read(cx)) {
+            return ui::empty(theme, "Loading…").into_any_element();
+        }
         match &self.list {
             Load::Idle | Load::Loading => ui::empty(theme, "Loading issues…").into_any_element(),
             Load::Failed(error) => div()
@@ -406,6 +422,11 @@ impl IssuesView {
                     .size_full()
                     .overflow_y_scroll()
                     .children(rows)
+                    .children(
+                        self.load_more_error
+                            .clone()
+                            .map(|error| div().px_3().pt_2().child(ui::error_text(theme, error))),
+                    )
                     .child(footer)
                     .into_any_element()
             }
@@ -449,6 +470,8 @@ pub struct IssueDetailView {
     number: u64,
     issue: Load<IssueDetail>,
     request: u64,
+    session: Option<u64>,
+    _github: Subscription,
     body: Option<MarkdownView>,
     comments: Vec<(String, String, Option<MarkdownView>)>,
     composer: Entity<TextInput>,
@@ -465,9 +488,14 @@ impl IssueDetailView {
         owner: WeakEntity<IssuesView>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let github = github(cx);
+        let session = auth_session(github.read(cx));
+        let observe = cx.observe(&github, |this, _, cx| this.account_changed(cx));
         let mut this = Self {
             context,
-            github: github(cx),
+            github,
+            session,
+            _github: observe,
             remote,
             number,
             issue: Load::Idle,
@@ -483,8 +511,31 @@ impl IssueDetailView {
         this
     }
 
+    fn client(&self, cx: &App) -> Option<Client> {
+        self.github
+            .read(cx)
+            .client()
+            .filter(|client| Some(client.session()) == self.session)
+    }
+
+    fn account_changed(&mut self, cx: &mut Context<Self>) {
+        let session = auth_session(self.github.read(cx));
+        if self.session != session {
+            self.session = session;
+            self.request += 1;
+            self.issue = Load::Idle;
+            self.body = None;
+            self.comments.clear();
+            self.busy = None;
+            self.error = None;
+            ui::set_input(&self.composer, "", cx);
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.github.read(cx).client() else {
+        let Some(client) = self.client(cx) else {
             return;
         };
         self.request += 1;
@@ -499,7 +550,7 @@ impl IssueDetailView {
             cx,
             move || client.issue(&repo, number),
             move |this, result, cx| {
-                if this.request != request {
+                if this.request != request || this.client(cx).is_none() {
                     return;
                 }
                 match result {
@@ -542,8 +593,11 @@ impl IssueDetailView {
     }
 
     fn comment(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let body = ui::input_text(&self.composer, cx);
-        let Some(client) = self.github.read(cx).client() else {
+        let Some(client) = self.client(cx) else {
             return;
         };
         if body.is_empty() {
@@ -551,29 +605,42 @@ impl IssueDetailView {
         }
         let repo = self.remote.repo.clone();
         let number = self.number;
+        let session = client.session();
         self.busy = Some("Commenting…".into());
         self.error = None;
         cx.notify();
         spawn_work(
             cx,
             move || client.comment(&repo, number, &body),
-            |this, result, cx| this.done(result, true, cx),
+            move |this, result, cx| {
+                if auth_session(this.github.read(cx)) == Some(session) {
+                    this.done(result, true, cx);
+                }
+            },
         );
     }
 
     fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        let Some(client) = self.github.read(cx).client() else {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(client) = self.client(cx) else {
             return;
         };
         let repo = self.remote.repo.clone();
         let number = self.number;
+        let session = client.session();
         self.busy = Some(if open { "Reopening…" } else { "Closing…" }.into());
         self.error = None;
         cx.notify();
         spawn_work(
             cx,
             move || client.set_issue_open(&repo, number, open),
-            |this, result, cx| this.done(result, false, cx),
+            move |this, result, cx| {
+                if auth_session(this.github.read(cx)) == Some(session) {
+                    this.done(result, false, cx);
+                }
+            },
         );
     }
 }
@@ -582,6 +649,9 @@ impl Render for IssueDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.context.window.theme(cx);
         let root = div().size_full().flex().flex_col();
+        if self.session != auth_session(self.github.read(cx)) {
+            return root.child(ui::empty(theme, "Loading issue…"));
+        }
         let issue = match &self.issue {
             Load::Idle | Load::Loading => return root.child(ui::empty(theme, "Loading issue…")),
             Load::Failed(error) => {
@@ -642,7 +712,7 @@ impl Render for IssueDetailView {
                         theme,
                         cx,
                         move |this, _, _, cx| {
-                            let _ = this.context.window.open_url(&url, cx);
+                            crate::util::open_https_url(&this.context.window, &url, cx);
                         },
                     ))
                     .when(issue.viewer_can_update, |row| {

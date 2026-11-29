@@ -897,7 +897,7 @@ fn watch_degraded_transition_fires_once_per_degraded_episode() {
             &mut degraded,
             WatchSetupOutcome::WorktreeSubdirsSkipped { dir_count: 9000 }
         ),
-        Some(RepoWatchDegradedReason::TooManyFolders { dir_count: 9000 })
+        Some(WatchSetupOutcome::WorktreeSubdirsSkipped { dir_count: 9000 })
     );
     // Staying degraded (e.g. a .gitignore rebuild that is still over budget) does not re-warn.
     assert_eq!(
@@ -922,7 +922,7 @@ fn watch_degraded_transition_fires_once_per_degraded_episode() {
             &mut degraded,
             WatchSetupOutcome::Watching { failed_dirs: 7 }
         ),
-        Some(RepoWatchDegradedReason::WatchLimitReached { unwatched_dirs: 7 })
+        Some(WatchSetupOutcome::Watching { failed_dirs: 7 })
     );
     // Still partially failing on a rebuild does not re-warn.
     assert_eq!(

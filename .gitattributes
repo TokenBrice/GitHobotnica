@@ -38,6 +38,8 @@ vendor/** linguist-vendored
 *.ps1       text eol=crlf
 
 *.png       binary
+*.gif       binary
+*.mp4       binary
 *.jpg       binary
 *.jpeg      binary
 *.ico       binary

@@ -3,6 +3,69 @@ use gitcomet_base::platform::detect_is_wsl;
 #[cfg(target_os = "linux")]
 use gitcomet_base::platform::read_linux_osrelease;
 use gpui::Decorations;
+use std::sync::OnceLock;
+
+const WINDOW_FRAME_ENV: &str = "GITCOMET_WINDOW_FRAME";
+const HYPRLAND_ENV: &str = "HYPRLAND_INSTANCE_SIGNATURE";
+const SWAY_ENV: &str = "SWAYSOCK";
+
+/// Who draws the frame around a window -- its outline and rounded corners. The
+/// app's own title bar, tabs and controls stay either way.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WindowFrameMode {
+    /// The compositor on a tiling compositor (Hyprland, Sway), which borders
+    /// and rounds every window itself; the app everywhere else.
+    #[default]
+    Auto,
+    /// The app outlines and rounds every edge and corner the compositor has
+    /// not tiled.
+    App,
+    /// The compositor: the app draws neither outline nor rounding.
+    Compositor,
+}
+
+impl WindowFrameMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::App, Self::Compositor];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::App => "app",
+            Self::Compositor => "compositor",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| key.trim().eq_ignore_ascii_case(mode.key()))
+    }
+
+    /// Whether the compositor frames the window, given whether it tiles.
+    pub const fn compositor_frames(self, tiling_wm: bool) -> bool {
+        match self {
+            Self::Auto => tiling_wm,
+            Self::App => false,
+            Self::Compositor => true,
+        }
+    }
+}
+
+/// Only the live app reads the session's compositor; tests and benchmarks run
+/// on a plain desktop wherever they run.
+fn reads_session_desktop() -> bool {
+    cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && crate::ui_runtime::current().mode() == crate::ui_runtime::UiRuntimeMode::Live
+}
+
+fn tiling_wm_from_sources(
+    hyprland: Option<&std::ffi::OsStr>,
+    sway: Option<&std::ffi::OsStr>,
+) -> bool {
+    [hyprland, sway]
+        .into_iter()
+        .any(|value| value.is_some_and(|value| !value.is_empty()))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LinuxGuiEnvironment {
@@ -55,6 +118,39 @@ impl LinuxGuiEnvironment {
 
     pub fn should_suppress_custom_window_frame(decorations: Decorations) -> bool {
         !Self::should_render_custom_window_chrome(decorations)
+    }
+
+    /// Whether the session runs a tiling compositor that borders, rounds,
+    /// moves and closes windows itself: Hyprland or Sway.
+    pub fn is_tiling_wm() -> bool {
+        static TILING_WM: OnceLock<bool> = OnceLock::new();
+        reads_session_desktop()
+            && *TILING_WM.get_or_init(|| {
+                tiling_wm_from_sources(
+                    std::env::var_os(HYPRLAND_ENV).as_deref(),
+                    std::env::var_os(SWAY_ENV).as_deref(),
+                )
+            })
+    }
+
+    /// This session's frame mode: `GITCOMET_WINDOW_FRAME` (`auto`, `app` or
+    /// `compositor`), else [`WindowFrameMode::Auto`].
+    pub fn window_frame_mode() -> WindowFrameMode {
+        static MODE: OnceLock<WindowFrameMode> = OnceLock::new();
+        if !reads_session_desktop() {
+            return WindowFrameMode::Auto;
+        }
+        *MODE.get_or_init(|| {
+            std::env::var(WINDOW_FRAME_ENV)
+                .ok()
+                .and_then(|key| WindowFrameMode::from_key(&key))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Whether the compositor, not the app, frames this session's windows.
+    pub fn compositor_draws_window_frame() -> bool {
+        Self::window_frame_mode().compositor_frames(Self::is_tiling_wm())
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -143,6 +239,58 @@ mod tests {
                 tiling: Tiling::default(),
             }
         ));
+    }
+
+    #[test]
+    fn hyprland_and_sway_are_tiling_compositors() {
+        let set = Some(std::ffi::OsStr::new("a1b2c3_1764374400_123456"));
+        let empty = Some(std::ffi::OsStr::new(""));
+        assert!(tiling_wm_from_sources(set, None), "Hyprland");
+        assert!(
+            tiling_wm_from_sources(
+                None,
+                Some(std::ffi::OsStr::new("/run/user/1000/sway-ipc.sock"))
+            ),
+            "Sway"
+        );
+        assert!(!tiling_wm_from_sources(None, None), "a floating desktop");
+        assert!(
+            !tiling_wm_from_sources(empty, empty),
+            "an exported but empty variable names no compositor"
+        );
+    }
+
+    #[test]
+    fn auto_frame_mode_leaves_the_frame_to_a_tiling_compositor() {
+        assert!(WindowFrameMode::Auto.compositor_frames(true));
+        assert!(!WindowFrameMode::Auto.compositor_frames(false));
+        assert!(!WindowFrameMode::App.compositor_frames(true));
+        assert!(WindowFrameMode::Compositor.compositor_frames(false));
+        assert_eq!(WindowFrameMode::default(), WindowFrameMode::Auto);
+    }
+
+    #[test]
+    fn window_frame_mode_keys_round_trip_and_tolerate_case() {
+        for mode in WindowFrameMode::ALL {
+            assert_eq!(WindowFrameMode::from_key(mode.key()), Some(mode));
+        }
+        assert_eq!(
+            WindowFrameMode::from_key(" Compositor\n"),
+            Some(WindowFrameMode::Compositor)
+        );
+        assert_eq!(WindowFrameMode::from_key("server"), None);
+    }
+
+    /// The live app reads the session; everything else must not, or a test
+    /// run under Hyprland would lose its window controls and frame.
+    #[test]
+    fn only_the_live_app_reads_the_session_desktop() {
+        assert!(!LinuxGuiEnvironment::is_tiling_wm());
+        assert_eq!(
+            LinuxGuiEnvironment::window_frame_mode(),
+            WindowFrameMode::Auto
+        );
+        assert!(!LinuxGuiEnvironment::compositor_draws_window_frame());
     }
 
     #[test]

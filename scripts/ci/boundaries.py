@@ -44,6 +44,7 @@ RULES = (
     ("gitcomet-extension-api", (), (*UI_HOST, *APPLICATION)),
     # A downstream product library reaches the host only through the API.
     ("gitcomet-extension-example", (), (*UI_HOST, *APPLICATION)),
+    ("githobotnica-github", (), (*UI_HOST, *APPLICATION)),
     # The headless application: no windowing stack at all.
     ("gitcomet", ("--no-default-features", "--features", "gix"), (*GPUI, "gitcomet-ui-kit", *UI_HOST)),
     ("gitcomet-app", ("--no-default-features",), (*GPUI, "gitcomet-ui-kit", *UI_HOST)),

@@ -18,13 +18,30 @@ fn metadata_discovery_required(policy: &PolicySnapshot) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WatchSetupOutcome {
     Watching { failed_dirs: usize },
+    DirectoryAccessFailed,
+    NativeLimitReached,
     WorktreeSubdirsSkipped { dir_count: usize },
+    MetadataBudgetReached { limit: usize },
     PolicyFailed,
+}
+
+impl WatchSetupOutcome {
+    pub fn is_degraded(self) -> bool {
+        self != Self::Watching { failed_dirs: 0 }
+    }
+
+    pub fn diagnosed_failure(cause: WatchFailureCause) -> Option<Self> {
+        match cause {
+            WatchFailureCause::DirectoryAccess => Some(Self::DirectoryAccessFailed),
+            WatchFailureCause::NativeLimit => Some(Self::NativeLimitReached),
+            WatchFailureCause::Registration => None,
+        }
+    }
 }
 
 pub(super) enum WatchSetup {
     Ready(MonitorWatcher, WatchSetupOutcome),
-    Unavailable,
+    Unavailable(WatchSetupOutcome),
     Cancelled,
 }
 
@@ -270,8 +287,7 @@ impl MonitorState {
                     if !enabled.load(Ordering::Relaxed) {
                         return WatchSetup::Cancelled;
                     }
-                    record_monitor_failure(MonitorFailureKind::Start, "create watcher", error);
-                    return WatchSetup::Unavailable;
+                    return self.failed_setup(error);
                 }
             };
             #[cfg(not(target_os = "macos"))]
@@ -355,8 +371,7 @@ impl MonitorState {
                     if !enabled.load(Ordering::Relaxed) {
                         return WatchSetup::Cancelled;
                     }
-                    record_monitor_failure(MonitorFailureKind::Start, "create watcher", error);
-                    return WatchSetup::Unavailable;
+                    return self.failed_setup(error);
                 }
             };
             #[cfg(target_os = "macos")]
@@ -388,6 +403,16 @@ impl MonitorState {
             reload = true;
         }
         unreachable!()
+    }
+
+    fn failed_setup(&mut self, error: notify::Error) -> WatchSetup {
+        let cause = WatchFailureCause::registration(&error);
+        record_monitor_failure(MonitorFailureKind::Start, "create watcher", &error);
+        self.plan.record_failure(cause, error);
+        WatchSetup::Unavailable(
+            WatchSetupOutcome::diagnosed_failure(cause)
+                .unwrap_or(WatchSetupOutcome::Watching { failed_dirs: 1 }),
+        )
     }
 
     pub(super) fn apply_directories(
@@ -694,7 +719,7 @@ pub(super) fn repo_monitor_thread(
     );
     let (mut watcher, mut outcome) = match initial {
         WatchSetup::Ready(watcher, outcome) => (Some(watcher), outcome),
-        WatchSetup::Unavailable => (None, WatchSetupOutcome::Watching { failed_dirs: 1 }),
+        WatchSetup::Unavailable(outcome) => (None, outcome),
         WatchSetup::Cancelled => return,
     };
     if !monitor_enabled.load(Ordering::Relaxed) {
@@ -703,7 +728,14 @@ pub(super) fn repo_monitor_thread(
     let change_generation = Arc::clone(&config.change_generation);
     let degraded_flag = Arc::clone(&config.degraded);
     let mut degraded = false;
-    note_watch_outcome(&msg_tx, repo_id, &mut degraded, &degraded_flag, outcome);
+    note_watch_outcome(
+        &msg_tx,
+        repo_id,
+        &mut degraded,
+        &degraded_flag,
+        outcome,
+        &state.plan,
+    );
     // Watching starts here: a change made during the setup walk is never
     // reported, so a tab left before this point must not count as unchanged.
     change_generation.fetch_add(1, Ordering::SeqCst);
@@ -826,6 +858,7 @@ pub(super) fn repo_monitor_thread(
                                             &mut degraded,
                                             &degraded_flag,
                                             outcome,
+                                            &state.plan,
                                         );
                                         if degraded && !was_degraded {
                                             last_recovery = Some(Instant::now());
@@ -858,7 +891,14 @@ pub(super) fn repo_monitor_thread(
                 }
                 if state.rules.failed && outcome != WatchSetupOutcome::PolicyFailed {
                     outcome = WatchSetupOutcome::PolicyFailed;
-                    note_watch_outcome(&msg_tx, repo_id, &mut degraded, &degraded_flag, outcome);
+                    note_watch_outcome(
+                        &msg_tx,
+                        repo_id,
+                        &mut degraded,
+                        &degraded_flag,
+                        outcome,
+                        &state.plan,
+                    );
                     rebuild = Some("ignore-lookup");
                     due_change = debouncer
                         .push(RepoExternalChange::all(), Instant::now())
@@ -956,13 +996,18 @@ pub(super) fn repo_monitor_thread(
                         watcher = Some(new);
                         outcome = result;
                     }
-                    WatchSetup::Unavailable => {
-                        outcome = WatchSetupOutcome::Watching { failed_dirs: 1 }
-                    }
+                    WatchSetup::Unavailable(result) => outcome = result,
                     WatchSetup::Cancelled => break,
                 }
                 loaded = true;
-                note_watch_outcome(&msg_tx, repo_id, &mut degraded, &degraded_flag, outcome);
+                note_watch_outcome(
+                    &msg_tx,
+                    repo_id,
+                    &mut degraded,
+                    &degraded_flag,
+                    outcome,
+                    &state.plan,
+                );
                 debouncer.take();
                 due_change = Some(RepoExternalChange {
                     verification_context: policy_dirty,

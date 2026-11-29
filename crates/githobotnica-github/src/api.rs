@@ -1,11 +1,13 @@
 //! GitHub's GraphQL and REST APIs over a blocking client. Every call blocks,
 //! so views run them on the background executor.
 
+use crate::auth::SecretToken;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const API_ROOT: &str = "https://api.github.com";
@@ -55,7 +57,8 @@ fn fail(message: impl Into<String>) -> ApiError {
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
-    token: Arc<str>,
+    token: Arc<SecretToken>,
+    session: u64,
 }
 
 impl fmt::Debug for Client {
@@ -73,7 +76,8 @@ enum Method {
 }
 
 impl Client {
-    pub fn new(token: impl Into<Arc<str>>) -> Self {
+    pub fn new(token: SecretToken) -> Self {
+        static SESSION: AtomicU64 = AtomicU64::new(0);
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
@@ -81,17 +85,22 @@ impl Client {
             .into();
         Self {
             agent,
-            token: token.into(),
+            token: Arc::new(token),
+            session: SESSION.fetch_add(1, Ordering::Relaxed),
         }
     }
 
     pub fn token(&self) -> &str {
-        &self.token
+        self.token.expose()
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session
     }
 
     fn decorate<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         request
-            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Authorization", format!("Bearer {}", self.token()))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", user_agent())
@@ -160,6 +169,9 @@ impl Client {
 
     /// The signed-in user.
     pub fn viewer(&self) -> Result<String> {
+        if let Some(error) = self.token.discovery_error() {
+            return Err(fail(error));
+        }
         #[derive(Deserialize)]
         struct Data {
             viewer: Actor,

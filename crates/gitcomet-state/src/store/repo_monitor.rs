@@ -38,7 +38,7 @@ use monitor::{MonitorConfig, WatchSetupOutcome, repo_monitor_thread};
 #[cfg(test)]
 use monitor::{StartupProgress, WatchSetup};
 use native_watcher::MonitorWatcher;
-use plan::WatchPlan;
+use plan::{WatchFailureCause, WatchPlan};
 use policy::{
     PathClass, PolicyCell, PolicySnapshot, Triage, WatchInputs, normalized, structural_event,
     triage,
@@ -694,18 +694,42 @@ fn stop_monitor_handle(repo_id: RepoId, handle: RepoMonitorHandle, context: &'st
     spawn_monitor_join(repo_id, handle.join, context);
 }
 
-fn watch_degraded_reason(outcome: WatchSetupOutcome) -> Option<RepoWatchDegradedReason> {
-    match outcome {
-        WatchSetupOutcome::PolicyFailed => Some(RepoWatchDegradedReason::IgnorePolicyFailed),
+fn watch_degraded_message(repo_id: RepoId, outcome: WatchSetupOutcome, plan: &WatchPlan) -> Msg {
+    let reason = match outcome {
+        WatchSetupOutcome::PolicyFailed => RepoWatchDegradedReason::IgnorePolicyFailed,
         WatchSetupOutcome::WorktreeSubdirsSkipped { dir_count } => {
-            Some(RepoWatchDegradedReason::TooManyFolders { dir_count })
+            RepoWatchDegradedReason::TooManyFolders { dir_count }
         }
-        WatchSetupOutcome::Watching { failed_dirs } if failed_dirs > 0 => {
-            Some(RepoWatchDegradedReason::WatchLimitReached {
-                unwatched_dirs: failed_dirs,
-            })
+        WatchSetupOutcome::Watching { failed_dirs } => RepoWatchDegradedReason::WatchLimitReached {
+            unwatched_dirs: failed_dirs,
+        },
+        WatchSetupOutcome::DirectoryAccessFailed | WatchSetupOutcome::NativeLimitReached => {
+            let problem = if outcome == WatchSetupOutcome::DirectoryAccessFailed {
+                "A repository directory could not be accessed"
+            } else {
+                "The operating system's inotify watch or instance limit was reached"
+            };
+            let detail = plan
+                .first_failure
+                .as_ref()
+                .map_or_else(String::new, |(_, error)| format!(" ({error})"));
+            return watch_failure_notice(format!("{problem}{detail}."));
         }
-        WatchSetupOutcome::Watching { .. } => None,
+        WatchSetupOutcome::MetadataBudgetReached { limit } => {
+            return watch_failure_notice(format!(
+                "The application reached its {limit}-directory watch budget for Git metadata."
+            ));
+        }
+    };
+    Msg::RepoWatchDegraded { repo_id, reason }
+}
+
+fn watch_failure_notice(problem: String) -> Msg {
+    Msg::ReportError {
+        repo_id: None,
+        message: format!(
+            "{problem} Live file watching is limited. Changes refresh when the window regains focus, and watching will retry automatically."
+        ),
     }
 }
 
@@ -715,11 +739,10 @@ fn watch_degraded_reason(outcome: WatchSetupOutcome) -> Option<RepoWatchDegraded
 fn watch_degraded_transition(
     previously_degraded: &mut bool,
     outcome: WatchSetupOutcome,
-) -> Option<RepoWatchDegradedReason> {
-    let reason = watch_degraded_reason(outcome);
-    let should_warn = reason.is_some() && !*previously_degraded;
-    *previously_degraded = reason.is_some();
-    if should_warn { reason } else { None }
+) -> Option<WatchSetupOutcome> {
+    let should_warn = outcome.is_degraded() && !*previously_degraded;
+    *previously_degraded = outcome.is_degraded();
+    should_warn.then_some(outcome)
 }
 
 /// Surfaces the degraded-watch warning to the user when the worktree setup transitions into a
@@ -730,10 +753,16 @@ fn note_watch_outcome(
     previously_degraded: &mut bool,
     degraded_flag: &AtomicBool,
     outcome: WatchSetupOutcome,
+    plan: &WatchPlan,
 ) {
-    if let Some(reason) = watch_degraded_transition(previously_degraded, outcome) {
+    if let Some(outcome) = watch_degraded_transition(previously_degraded, outcome) {
+        if let Some((cause, error)) = &plan.first_failure {
+            gitcomet_core::process::write_stderr_line(format_args!(
+                "Repository watcher degraded for {repo_id:?} ({cause:?}): {error}"
+            ));
+        }
         msg_tx.send_repo_monitor_or_log(
-            Msg::RepoWatchDegraded { repo_id, reason },
+            watch_degraded_message(repo_id, outcome, plan),
             "repo monitor watch degraded",
         );
     }

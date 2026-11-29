@@ -31,12 +31,14 @@ benchmarks = [
 
 [dependencies]
 alacritty_terminal = { workspace = true }
+fast_image_resize = { workspace = true }
 futures = { workspace = true }
 gitcomet-conflict-resolver = { workspace = true }
 gitcomet-core = { workspace = true }
 gitcomet-difftastic = { workspace = true }
 gitcomet-diagrams = { workspace = true }
 gitcomet-extension-api = { workspace = true }
+gitcomet-fs-watch = { workspace = true }
 gitcomet-markdown = { workspace = true }
 gitcomet-git-gix = { workspace = true, optional = true }
 gitcomet-perf = { workspace = true, optional = true }
@@ -51,6 +53,8 @@ gitcomet-ui-terminal = { workspace = true }
 gpui = { workspace = true, features = ["profiler"] }
 gpui_platform = { workspace = true }
 image = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
 memchr = { workspace = true }
 palette = { workspace = true }
 regex = { workspace = true }
@@ -63,6 +67,7 @@ semver = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 shlex = { workspace = true }
 smallvec = { workspace = true }
 smol = { workspace = true }

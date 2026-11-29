@@ -2,8 +2,6 @@
 resolver = "3"
 members = [
   "crates/gitcomet",
-  "crates/githobotnica",
-  "crates/githobotnica-github",
   "crates/gitcomet-app",
   "crates/gitcomet-base",
   "crates/gitcomet-conflict-resolver",
@@ -31,6 +29,9 @@ members = [
   "vendor/difftastic",
   # Upstream source, a member so its dependencies are the workspace's versions.
   "vendor/mermaid-rs-renderer",
+  # GitHobotnica fork crates
+  "crates/githobotnica",
+  "crates/githobotnica-github",
 ]
 exclude = [
   "vendor/block",
@@ -84,8 +85,6 @@ exclude = [
 
 default-members = [
   "crates/gitcomet",
-  "crates/githobotnica",
-  "crates/githobotnica-github",
   "crates/gitcomet-app",
   "crates/gitcomet-base",
   "crates/gitcomet-conflict-resolver",
@@ -101,6 +100,9 @@ default-members = [
   "crates/gitcomet-ui-media",
   "crates/gitcomet-ui-terminal",
   "vendor/difftastic",
+  # GitHobotnica fork crates
+  "crates/githobotnica",
+  "crates/githobotnica-github",
 ]
 
 [workspace.package]
@@ -140,6 +142,7 @@ gitcomet-ui-kit = { path = "crates/gitcomet-ui-kit" }
 gitcomet-ui-media = { path = "crates/gitcomet-ui-media" }
 gitcomet-ui-terminal = { path = "crates/gitcomet-ui-terminal" }
 gitcomet-win32-window-utils = { path = "crates/win32-window-utils" }
+githobotnica-github = { path = "crates/githobotnica-github" }
 
 # External crates
 alacritty_terminal = "0.26"
@@ -547,3 +550,9 @@ strip = "debuginfo"
 inherits = "release"
 debug = 2
 strip = "none"
+
+# Faster local optimized builds for iterative performance testing.
+[profile.release-local]
+inherits = "release"
+lto = "thin"
+codegen-units = 8

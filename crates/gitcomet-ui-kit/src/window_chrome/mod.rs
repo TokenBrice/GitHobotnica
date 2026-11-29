@@ -286,9 +286,46 @@ fn should_suppress_window_frame(decorations: Decorations) -> bool {
     crate::linux_gui_env::LinuxGuiEnvironment::should_suppress_custom_window_frame(decorations)
 }
 
+/// The outline and rounding the app draws around the window surface, as the
+/// tiling that rules some out: an edge the compositor tiled is left flush with
+/// it, unoutlined, and so are the corners at either end. `None` when the
+/// compositor frames the window -- server-side decorations on Linux, a
+/// compositor-drawn frame, or a window tiled on every edge -- so its border
+/// and rounding are the only ones.
+fn app_drawn_frame(decorations: Decorations, compositor_frame: bool) -> Option<Tiling> {
+    match decorations {
+        // macOS and Windows report server decorations for every window, yet
+        // leave the surface's edge to the app.
+        Decorations::Server if !cfg!(any(target_os = "linux", target_os = "freebsd")) => {
+            Some(Tiling::default())
+        }
+        Decorations::Server => None,
+        Decorations::Client { tiling } if compositor_frame || tiling == Tiling::tiled() => None,
+        Decorations::Client { tiling } => Some(tiling),
+    }
+}
+
+/// The corners between two untiled edges -- the only ones the frame rounds.
+fn rounded_corners(tiling: Tiling) -> gpui::Corners<bool> {
+    gpui::Corners {
+        top_left: !tiling.top && !tiling.left,
+        top_right: !tiling.top && !tiling.right,
+        bottom_right: !tiling.bottom && !tiling.right,
+        bottom_left: !tiling.bottom && !tiling.left,
+    }
+}
+
+fn session_app_drawn_frame(decorations: Decorations) -> Option<Tiling> {
+    app_drawn_frame(
+        decorations,
+        crate::linux_gui_env::LinuxGuiEnvironment::compositor_draws_window_frame(),
+    )
+}
+
 /// Corner radii the window's edge bars (title bar, bottom bar) must adopt so
 /// their square backgrounds don't poke past the rounded client frame. `None`
-/// when the frame is native, suppressed, or the window is maximized.
+/// when the frame is native, suppressed, the compositor's, or the window is
+/// maximized.
 pub struct FrameCornerRounding {
     pub top_left: bool,
     pub top_right: bool,
@@ -308,17 +345,18 @@ pub fn client_frame_corner_rounding(
     if should_suppress_window_frame(decorations) {
         return None;
     }
-    let Decorations::Client { tiling } = decorations else {
+    if !matches!(decorations, Decorations::Client { .. }) {
         return None;
-    };
+    }
+    let corners = rounded_corners(session_app_drawn_frame(decorations)?);
     // Children sit inside the frame's 1px border, so their arcs must be one
     // pixel tighter to stay flush with the frame's inner edge.
     let radius = px((theme.radii.window - 1.0).max(0.0));
     Some(FrameCornerRounding {
-        top_left: !tiling.top && !tiling.left,
-        top_right: !tiling.top && !tiling.right,
-        bottom_left: !tiling.bottom && !tiling.left,
-        bottom_right: !tiling.bottom && !tiling.right,
+        top_left: corners.top_left,
+        top_right: corners.top_right,
+        bottom_left: corners.bottom_left,
+        bottom_right: corners.bottom_right,
         radius,
     })
 }
@@ -428,15 +466,23 @@ pub fn window_frame(
         .relative()
         .bg(theme.colors.surface.canvas);
 
-    if !suppress_frame {
-        let draw_outline = should_draw_window_frame_outline();
+    if !suppress_frame && let Some(tiling) = session_app_drawn_frame(decorations) {
+        let outline = should_draw_window_frame_outline();
+        let corners = rounded_corners(tiling);
+        let radius = px(theme.radii.window);
+        let round = !cfg!(target_os = "macos");
         inner = inner
-            .when(draw_outline, |d| {
-                d.border_1().border_color(window_frame_outline_color(theme))
+            .when(outline, |d| {
+                d.border_color(window_frame_outline_color(theme))
+                    .when(!tiling.top, |d| d.border_t_1())
+                    .when(!tiling.right, |d| d.border_r_1())
+                    .when(!tiling.bottom, |d| d.border_b_1())
+                    .when(!tiling.left, |d| d.border_l_1())
             })
-            .when(!cfg!(target_os = "macos"), |d| {
-                d.rounded(px(theme.radii.window))
-            });
+            .when(round && corners.top_left, |d| d.rounded_tl(radius))
+            .when(round && corners.top_right, |d| d.rounded_tr(radius))
+            .when(round && corners.bottom_right, |d| d.rounded_br(radius))
+            .when(round && corners.bottom_left, |d| d.rounded_bl(radius));
     }
 
     inner = inner.child(content);

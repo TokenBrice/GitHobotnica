@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/TokenBrice/GitHobotnica/security/advisories/new
+    about: Report credential exposure, unsafe subprocess execution, or unsafe URL handling privately.
+  - name: Upstream GitComet
+    url: https://github.com/Auto-Explore/GitComet/issues
+    about: For issues that also reproduce in upstream GitComet.

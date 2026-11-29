@@ -24,19 +24,19 @@ fn traversal_budget_only_degrades_per_directory_coverage() {
         );
         assert_eq!(plan.dirs.len(), 1, "discovery must stay bounded");
         assert_eq!(plan.skipped.is_some(), worktree);
-        assert_eq!(plan.git_dirs_skipped, !worktree);
+        assert_eq!(plan.git_dir_limit, (!worktree).then_some(1));
         assert_eq!(plan.failures, 0, "a traversal limit is not a watch error");
         assert_eq!(
             plan.outcome(&rules, &rules.state.inputs, WatchMode::Shallow),
             if worktree {
                 WatchSetupOutcome::WorktreeSubdirsSkipped { dir_count: 2 }
             } else {
-                WatchSetupOutcome::Watching { failed_dirs: 1 }
+                WatchSetupOutcome::MetadataBudgetReached { limit: 1 }
             },
         );
         let outcome = plan.outcome(&rules, &rules.state.inputs, WatchMode::Recursive);
         assert_eq!(outcome, WatchSetupOutcome::Watching { failed_dirs: 0 });
-        assert!(watch_degraded_reason(outcome).is_none());
+        assert!(!outcome.is_degraded());
 
         // A successful recursive root watch is required: real registration
         // failures and incomplete root discovery must still trigger recovery.
@@ -57,6 +57,64 @@ fn traversal_budget_only_degrades_per_directory_coverage() {
             WatchSetupOutcome::PolicyFailed,
         );
     }
+}
+
+#[test]
+fn incomplete_directory_discovery_retains_the_first_error() {
+    let (_temp, root) = repository();
+    let mut rules = load_gitignore_rules(&root);
+    let missing = root.join("missing");
+    let another = root.join("another-missing");
+    let mut plan = WatchPlan::default();
+    plan.walk(
+        [missing.clone(), another],
+        true,
+        &rules.state.snapshot(),
+        &mut rules.state.rules,
+        &mut rules.state.inputs,
+        2,
+        |_| Ok(()),
+    );
+    assert_eq!(plan.failures, 2);
+    let (cause, error) = plan.first_failure.as_ref().unwrap();
+    assert_eq!(*cause, WatchFailureCause::DirectoryAccess);
+    assert_eq!(error.paths, [missing]);
+    let outcome = plan.outcome(&rules, &rules.state.inputs, WatchMode::Shallow);
+    assert_eq!(outcome, WatchSetupOutcome::DirectoryAccessFailed);
+    assert!(matches!(
+        watch_degraded_message(RepoId(1), outcome, &plan),
+        Msg::ReportError { message, .. }
+        if message.contains("directory could not be accessed")
+            && message.contains("regains focus") && message.contains("retry automatically")
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_native_watch_limits_have_a_distinct_diagnosis() {
+    let (_temp, root) = repository();
+    let rules = load_gitignore_rules(&root);
+    for error in [
+        notify::Error::new(notify::ErrorKind::MaxFilesWatch),
+        notify::Error::io(rustix::io::Errno::NOSPC.into()),
+        notify::Error::io(rustix::io::Errno::MFILE.into()),
+    ] {
+        let cause = WatchFailureCause::registration(&error);
+        assert_eq!(cause, WatchFailureCause::NativeLimit);
+        let mut plan = WatchPlan::default();
+        plan.record_failure(cause, error);
+        let outcome = plan.outcome(&rules, &rules.state.inputs, WatchMode::Shallow);
+        assert_eq!(outcome, WatchSetupOutcome::NativeLimitReached);
+        assert!(matches!(
+            watch_degraded_message(RepoId(1), outcome, &plan),
+            Msg::ReportError { message, .. } if message.contains("inotify watch or instance limit")
+        ));
+    }
+    let denied = notify::Error::io(std::io::ErrorKind::PermissionDenied.into());
+    assert_eq!(
+        WatchFailureCause::registration(&denied),
+        WatchFailureCause::DirectoryAccess
+    );
 }
 
 #[test]

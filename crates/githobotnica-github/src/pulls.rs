@@ -6,7 +6,7 @@ use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::Open;
 use crate::ui::{self, Load};
-use crate::util::ago;
+use crate::util::{ago, auth_session};
 use gitcomet_extension_api::{RepositoryViewContext, StateSubscription};
 use gitcomet_ui_kit::components::{Button, ButtonStyle};
 use gitcomet_ui_kit::gpui::prelude::*;
@@ -23,7 +23,9 @@ pub struct PullsView {
     filter: PullFilter,
     list: Load<Page<PullSummary>>,
     loading_more: bool,
+    load_more_error: Option<SharedString>,
     request: u64,
+    session: Option<u64>,
     selected: Option<u64>,
     detail: Option<Entity<PullDetailView>>,
     /// The list steps aside while a pull request's files are shown.
@@ -62,7 +64,9 @@ impl PullsView {
             filter: PullFilter::Open,
             list: Load::Idle,
             request: 0,
+            session: None,
             loading_more: false,
+            load_more_error: None,
             selected: None,
             detail: None,
             list_hidden: false,
@@ -82,7 +86,8 @@ impl PullsView {
     }
 
     fn account_changed(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.list, Load::Idle | Load::Failed(_)) {
+        if self.session != auth_session(self.github.read(cx)) {
+            self.list_hidden = false;
             self.load(cx);
         }
         cx.notify();
@@ -103,23 +108,26 @@ impl PullsView {
 
     /// Reloads the list.
     pub fn load(&mut self, cx: &mut Context<Self>) {
-        let client = self.github.read(cx).client();
+        let account = self.github.read(cx);
+        self.session = auth_session(account);
+        self.request += 1;
+        self.loading_more = false;
+        self.load_more_error = None;
+        let client = account.client();
         let (Some(client), Some(remote)) = (client, self.remote().cloned()) else {
             self.list = Load::Idle;
             cx.notify();
             return;
         };
-        self.request += 1;
         let request = self.request;
         let filter = self.filter;
         self.list = Load::Loading;
-        self.loading_more = false;
         cx.notify();
         spawn_work(
             cx,
             move || client.search_pulls(&remote.repo, filter, None),
             move |this, result, cx| {
-                if this.request != request {
+                if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
                 this.list = match result {
@@ -133,16 +141,17 @@ impl PullsView {
 
     /// Appends the next page of the list.
     fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.loading_more || self.session != auth_session(self.github.read(cx)) {
+            return;
+        }
         let client = self.github.read(cx).client();
         let next = self.list.ready().and_then(|page| page.next.clone());
         let (Some(client), Some(remote), Some(next)) = (client, self.remote().cloned(), next)
         else {
             return;
         };
-        if self.loading_more {
-            return;
-        }
         self.loading_more = true;
+        self.load_more_error = None;
         let request = self.request;
         let filter = self.filter;
         cx.notify();
@@ -150,7 +159,7 @@ impl PullsView {
             cx,
             move || client.search_pulls(&remote.repo, filter, Some(&next)),
             move |this, result, cx| {
-                if this.request != request {
+                if this.request != request || this.session != auth_session(this.github.read(cx)) {
                     return;
                 }
                 this.loading_more = false;
@@ -160,7 +169,7 @@ impl PullsView {
                         page.next = more.next;
                         page.total = more.total;
                     }
-                    (Err(error), _) => this.list = Load::Failed(error.to_string().into()),
+                    (Err(error), _) => this.load_more_error = Some(error.to_string().into()),
                     _ => {}
                 }
                 cx.notify();
@@ -431,6 +440,9 @@ impl PullsView {
             return ui::empty(theme, "This repository has no remote on github.com.")
                 .into_any_element();
         }
+        if self.session != auth_session(self.github.read(cx)) {
+            return ui::empty(theme, "Loading…").into_any_element();
+        }
         match &self.list {
             Load::Idle | Load::Loading => {
                 ui::empty(theme, "Loading pull requests…").into_any_element()
@@ -454,6 +466,11 @@ impl PullsView {
                     .size_full()
                     .overflow_y_scroll()
                     .children(rows)
+                    .children(
+                        self.load_more_error
+                            .clone()
+                            .map(|error| div().px_3().pt_2().child(ui::error_text(theme, error))),
+                    )
                     .child(footer)
                     .into_any_element()
             }

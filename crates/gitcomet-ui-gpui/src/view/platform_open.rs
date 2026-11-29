@@ -255,7 +255,7 @@ fn open_with_default(arg: &str) -> Result<(), io::Error> {
         run_linux_open_with_fallbacks(
             current_linux_is_wsl(),
             LinuxOpenTarget::ExternalResource,
-            |helper| launch_linux_open_helper_str(helper, arg),
+            |helper| launch_linux_open_helper(helper, arg.as_ref()),
         )
     }
 
@@ -294,7 +294,7 @@ fn open_with_default_os_str(arg: &std::ffi::OsStr) -> Result<(), io::Error> {
         run_linux_open_with_fallbacks(
             current_linux_is_wsl(),
             LinuxOpenTarget::FilePath,
-            |helper| launch_linux_open_helper_os_str(helper, arg),
+            |helper| launch_linux_open_helper(helper, arg),
         )
     }
 
@@ -371,31 +371,26 @@ fn linux_missing_opener_error(target: LinuxOpenTarget, is_wsl: bool) -> io::Erro
 fn run_linux_open_with_fallbacks(
     is_wsl: bool,
     target: LinuxOpenTarget,
-    mut launch: impl FnMut(LinuxOpenHelper) -> io::Result<()>,
+    mut launch: impl FnMut(LinuxOpenHelper) -> io::Result<Option<std::process::ExitStatus>>,
 ) -> io::Result<()> {
-    let mut deferred_spawn_error = None;
+    let mut first_error = None;
 
-    for helper in linux_open_helpers(is_wsl) {
-        match launch(*helper) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                if is_wsl && *helper != LinuxOpenHelper::WslView {
-                    if deferred_spawn_error.is_none() {
-                        deferred_spawn_error = Some(err);
-                    }
-                    continue;
-                }
-                return Err(err);
+    for &helper in linux_open_helpers(is_wsl) {
+        match launch(helper) {
+            Ok(None) => return Ok(()),
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                first_error.get_or_insert_with(|| linux_open_exit_error(helper, status));
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if is_wsl && helper != LinuxOpenHelper::WslView => {
+                first_error.get_or_insert(err);
+            }
+            Err(err) => return Err(first_error.unwrap_or(err)),
         }
     }
 
-    if let Some(err) = deferred_spawn_error {
-        return Err(err);
-    }
-
-    Err(linux_missing_opener_error(target, is_wsl))
+    Err(first_error.unwrap_or_else(|| linux_missing_opener_error(target, is_wsl)))
 }
 
 #[cfg(target_os = "linux")]
@@ -409,26 +404,48 @@ fn current_linux_is_wsl() -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn launch_linux_open_helper_str(helper: LinuxOpenHelper, arg: &str) -> io::Result<()> {
-    let mut command = std::process::Command::new(linux_open_helper_program(helper));
-    if helper == LinuxOpenHelper::GioOpen {
-        command.arg("open");
-    }
-    let _ = command.arg(arg).spawn()?;
-    Ok(())
+fn linux_open_exit_error(helper: LinuxOpenHelper, status: std::process::ExitStatus) -> io::Error {
+    io::Error::other(format!(
+        "{} exited with {status}",
+        linux_open_helper_program(helper)
+    ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn launch_linux_open_helper_os_str(
+fn launch_linux_open_helper(
     helper: LinuxOpenHelper,
     arg: &std::ffi::OsStr,
-) -> io::Result<()> {
-    let mut command = std::process::Command::new(linux_open_helper_program(helper));
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let mut command = smol::process::Command::new(linux_open_helper_program(helper));
     if helper == LinuxOpenHelper::GioOpen {
         command.arg("open");
     }
-    let _ = command.arg(arg).spawn()?;
-    Ok(())
+    let mut child = command.arg(arg).spawn()?;
+    let status = smol::block_on(smol::future::or(
+        async { child.status().await.map(Some) },
+        async {
+            smol::Timer::after(std::time::Duration::from_secs(3)).await;
+            Ok(None)
+        },
+    ))?;
+    if status.is_none() {
+        // Some openers wait for the launched app to exit. Retrying after
+        // that point could open a second copy of the URL or file.
+        smol::spawn(async move {
+            let result = child.status().await.and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(linux_open_exit_error(helper, status))
+                }
+            });
+            if let Err(err) = result {
+                log::warn!("Desktop opener failed after launch: {err}");
+            }
+        })
+        .detach();
+    }
+    Ok(status)
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -593,7 +610,9 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
+    use std::process::ExitStatus;
 
     #[test]
     fn file_uri_percent_encodes_utf8_and_reserved_characters() {
@@ -636,7 +655,7 @@ mod tests {
                     LinuxOpenHelper::GioOpen => {
                         Err(std::io::Error::from(std::io::ErrorKind::NotFound))
                     }
-                    LinuxOpenHelper::WslView => Ok(()),
+                    LinuxOpenHelper::WslView => Ok(Some(ExitStatus::from_raw(0))),
                 }
             });
 
@@ -649,6 +668,34 @@ mod tests {
                 LinuxOpenHelper::WslView
             ]
         );
+    }
+
+    #[test]
+    fn failed_xdg_open_retries_gio_and_reports_failure_if_unavailable() {
+        for gio_available in [true, false] {
+            let mut seen = Vec::new();
+            let result =
+                run_linux_open_with_fallbacks(false, LinuxOpenTarget::FilePath, |helper| {
+                    seen.push(helper);
+                    match helper {
+                        LinuxOpenHelper::XdgOpen => Ok(Some(ExitStatus::from_raw(3 << 8))),
+                        LinuxOpenHelper::GioOpen if gio_available => {
+                            Ok(Some(ExitStatus::from_raw(0)))
+                        }
+                        _ => Err(std::io::ErrorKind::NotFound.into()),
+                    }
+                });
+
+            assert_eq!(seen, DEFAULT_LINUX_OPEN_HELPERS);
+            if gio_available {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "xdg-open exited with exit status: 3"
+                );
+            }
+        }
     }
 
     #[test]

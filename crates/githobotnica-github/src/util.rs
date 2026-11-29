@@ -1,6 +1,27 @@
 //! Small helpers with no better home.
 
+use crate::github::{Account, GitHub};
+use gitcomet_extension_api::WindowHost;
+use gitcomet_ui_kit::gpui::App;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn auth_session(github: &GitHub) -> Option<u64> {
+    match &github.account {
+        Account::SignedIn { client, .. } => Some(client.session()),
+        _ => None,
+    }
+}
+
+fn web_url(url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+pub fn open_https_url(window: &WindowHost, url: &str, cx: &mut App) {
+    if let Some(url) = web_url(url) {
+        let _ = window.open_url(url.as_str(), cx);
+    }
+}
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -71,6 +92,21 @@ pub fn hex_color(hex: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_urls_require_http_or_https() {
+        for url in ["https://github.com/octo/repo", "http://localhost:8000/"] {
+            assert!(web_url(url).is_some(), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ssh://git@github.com",
+            "//github.com",
+        ] {
+            assert!(web_url(url).is_none(), "{url}");
+        }
+    }
 
     #[test]
     fn base64_matches_the_rfc_examples() {

@@ -210,3 +210,223 @@ fn window_menu_position_scales_logical_pixels_to_device_pixels() {
         (16, 10)
     );
 }
+
+const FLOATING: gpui::Tiling = gpui::Tiling {
+    top: false,
+    left: false,
+    right: false,
+    bottom: false,
+};
+
+fn tilings() -> impl Iterator<Item = gpui::Tiling> {
+    (0..16u8).map(|bits| gpui::Tiling {
+        top: bits & 1 != 0,
+        left: bits & 2 != 0,
+        right: bits & 4 != 0,
+        bottom: bits & 8 != 0,
+    })
+}
+
+/// The app outlines the edges the compositor left floating and rounds only
+/// the corners between two of them, so a tiled edge sits flush against the
+/// compositor's own border with no second line or clipped arc.
+#[test]
+fn the_app_frames_only_the_untiled_edges_and_corners_of_a_client_window() {
+    for tiling in tilings().filter(|tiling| *tiling != gpui::Tiling::tiled()) {
+        assert_eq!(
+            app_drawn_frame(Decorations::Client { tiling }, false),
+            Some(tiling),
+            "{tiling:?}"
+        );
+        let corners = rounded_corners(tiling);
+        assert_eq!(corners.top_left, !tiling.top && !tiling.left, "{tiling:?}");
+        assert_eq!(
+            corners.top_right,
+            !tiling.top && !tiling.right,
+            "{tiling:?}"
+        );
+        assert_eq!(
+            corners.bottom_left,
+            !tiling.bottom && !tiling.left,
+            "{tiling:?}"
+        );
+        assert_eq!(
+            corners.bottom_right,
+            !tiling.bottom && !tiling.right,
+            "{tiling:?}"
+        );
+    }
+    let floating = rounded_corners(FLOATING);
+    assert!(
+        floating.top_left && floating.top_right && floating.bottom_left && floating.bottom_right
+    );
+}
+
+#[test]
+fn a_window_tiled_on_every_edge_or_framed_by_the_compositor_gets_no_app_frame() {
+    assert_eq!(
+        app_drawn_frame(
+            Decorations::Client {
+                tiling: gpui::Tiling::tiled()
+            },
+            false
+        ),
+        None
+    );
+    for tiling in tilings() {
+        assert_eq!(
+            app_drawn_frame(Decorations::Client { tiling }, true),
+            None,
+            "compositor frame mode, {tiling:?}"
+        );
+    }
+}
+
+#[test]
+fn server_decorations_leave_the_frame_to_the_compositor_on_linux() {
+    for compositor_frame in [false, true] {
+        let frame = app_drawn_frame(Decorations::Server, compositor_frame);
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            assert_eq!(frame, None);
+        } else {
+            // macOS and Windows report server decorations for every window.
+            assert_eq!(frame, Some(FLOATING));
+        }
+    }
+}
+
+/// Tests run on a plain desktop, wherever they run: the session's compositor
+/// and `GITCOMET_WINDOW_FRAME` belong to the live app.
+#[test]
+fn outside_the_live_app_the_session_never_takes_the_frame() {
+    for tiling in tilings() {
+        let decorations = Decorations::Client { tiling };
+        assert_eq!(
+            session_app_drawn_frame(decorations),
+            app_drawn_frame(decorations, false),
+            "{tiling:?}"
+        );
+    }
+}
+
+struct FrameView(Decorations);
+
+impl gpui::Render for FrameView {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        window_frame(
+            AppTheme::gitcomet_dark(),
+            self.0,
+            div().size_full().into_any_element(),
+            None,
+            ui_scale::DEFAULT_UI_SCALE_PERCENT,
+        )
+    }
+}
+
+/// The surface's outline widths and corner radii, per side, in device pixels
+/// at 1x. gpui paints a border as its own quad over the children, on the
+/// background quad's bounds.
+fn painted_surface(
+    decorations: Decorations,
+    cx: &mut gpui::TestAppContext,
+) -> ([f32; 4], [f32; 4]) {
+    let canvas = gpui::Background::from(AppTheme::gitcomet_dark().colors.surface.canvas);
+    let (_, cx) = cx.add_window_view(|_, _| FrameView(decorations));
+    let quads = cx.update(|window, app| {
+        window.set_scale_factor(1.0);
+        let _ = window.draw(app);
+        window.painted_quads()
+    });
+    let surface = quads
+        .iter()
+        .find(|quad| quad.background == canvas)
+        .expect("the window surface paints its canvas");
+    let borders = quads
+        .iter()
+        .filter(|quad| quad.bounds == surface.bounds)
+        .map(|quad| quad.border_widths)
+        .fold(
+            gpui::Edges::<gpui::ScaledPixels>::default(),
+            |seen, widths| gpui::Edges {
+                top: seen.top.max(widths.top),
+                right: seen.right.max(widths.right),
+                bottom: seen.bottom.max(widths.bottom),
+                left: seen.left.max(widths.left),
+            },
+        );
+    let radii = surface.corner_radii;
+    (
+        [
+            borders.top.0,
+            borders.right.0,
+            borders.bottom.0,
+            borders.left.0,
+        ],
+        [
+            radii.top_left.0,
+            radii.top_right.0,
+            radii.bottom_right.0,
+            radii.bottom_left.0,
+        ],
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[gpui::test]
+fn the_painted_frame_follows_the_tiling(cx: &mut gpui::TestAppContext) {
+    let radius = AppTheme::gitcomet_dark().radii.window;
+    assert_eq!(
+        painted_surface(Decorations::Client { tiling: FLOATING }, cx),
+        ([1.0; 4], [radius; 4]),
+        "a floating window is outlined and rounded all round"
+    );
+
+    // Tiled to the left of a dwindle split: the top, bottom and right edges
+    // meet the compositor's border and gaps, only the left stays floating.
+    let left_column = gpui::Tiling {
+        top: true,
+        left: false,
+        right: true,
+        bottom: true,
+    };
+    assert_eq!(
+        painted_surface(
+            Decorations::Client {
+                tiling: left_column
+            },
+            cx
+        ),
+        ([0.0, 0.0, 0.0, 1.0], [0.0; 4]),
+        "only the untiled edge keeps its outline; no corner sits between two untiled edges"
+    );
+
+    // Snapped to the right half: the left edge and its corners stay framed.
+    let right_half = gpui::Tiling {
+        top: false,
+        left: false,
+        right: true,
+        bottom: false,
+    };
+    assert_eq!(
+        painted_surface(Decorations::Client { tiling: right_half }, cx),
+        ([1.0, 0.0, 1.0, 1.0], [radius, 0.0, 0.0, radius]),
+        "the left corners round; the right edge and its corners stay flush"
+    );
+
+    let unframed = ([0.0; 4], [0.0; 4]);
+    assert_eq!(
+        painted_surface(
+            Decorations::Client {
+                tiling: gpui::Tiling::tiled()
+            },
+            cx
+        ),
+        unframed,
+        "a window tiled on every edge leaves the frame to the compositor"
+    );
+    assert_eq!(
+        painted_surface(Decorations::Server, cx),
+        unframed,
+        "server decorations leave the frame to the compositor"
+    );
+}

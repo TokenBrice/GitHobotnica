@@ -111,7 +111,9 @@ impl MonitorWatcher {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        if !snapshot.workdir.is_dir() {
+        let metadata = fs::metadata(&snapshot.workdir)
+            .map_err(|error| notify::Error::io(error).add_path(snapshot.workdir.clone()))?;
+        if !metadata.is_dir() {
             return Err(notify::Error::path_not_found().add_path(snapshot.workdir.clone()));
         }
         #[cfg(test)]

@@ -1,21 +1,8 @@
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
-    target-branch: "dev"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "04:00"
-      timezone: "UTC"
-    open-pull-requests-limit: 10
-    labels:
-      - "dependencies"
-      - "security"
-
   - package-ecosystem: "github-actions"
     directory: "/"
-    target-branch: "dev"
+    target-branch: "githobotnica"
     schedule:
       interval: "weekly"
       day: "monday"

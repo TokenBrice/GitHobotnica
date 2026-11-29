@@ -1,19 +1,21 @@
 //! One pull request: its conversation, its changes with review threads in
 //! the diff, and its checks.
 
-use crate::api::{CheckOutcome, PullDetail, PullPage, login};
+use crate::api::{CheckOutcome, Client, PullDetail, PullPage, login};
 use crate::files::FilesView;
+use crate::git::PullRevision;
 use crate::github::{GitHub, github, spawn_work};
 use crate::pulls::PullsView;
 use crate::remotes::GitHubRemote;
 use crate::ui::{self, Load};
-use crate::util::ago;
+use crate::util::{ago, auth_session};
 use gitcomet_extension_api::{MarkdownView, NotificationKind, RepositoryViewContext};
 use gitcomet_state::msg::Msg;
 use gitcomet_ui_kit::components::{Button, ButtonStyle, TextInput};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Context, Entity, FontWeight, SharedString, WeakEntity, Window, div, px,
+    AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, WeakEntity, Window,
+    div, px,
 };
 use gitcomet_ui_kit::theme::AppTheme;
 
@@ -40,6 +42,8 @@ pub struct PullDetailView {
     number: u64,
     page: Load<PullPage>,
     request: u64,
+    session: Option<u64>,
+    _github: Subscription,
     tab: Tab,
     description: Option<MarkdownView>,
     timeline: Vec<Entry>,
@@ -58,9 +62,14 @@ impl PullDetailView {
         owner: WeakEntity<PullsView>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let github = github(cx);
+        let session = auth_session(github.read(cx));
+        let observe = cx.observe(&github, |this, _, cx| this.account_changed(cx));
         let mut this = Self {
             context,
-            github: github(cx),
+            github,
+            session,
+            _github: observe,
             remote,
             number,
             page: Load::Idle,
@@ -82,6 +91,31 @@ impl PullDetailView {
         self.page.ready()?.pull_request.as_ref()
     }
 
+    fn client(&self, cx: &App) -> Option<Client> {
+        self.github
+            .read(cx)
+            .client()
+            .filter(|client| Some(client.session()) == self.session)
+    }
+
+    fn account_changed(&mut self, cx: &mut Context<Self>) {
+        let session = auth_session(self.github.read(cx));
+        if self.session != session {
+            self.session = session;
+            self.request += 1;
+            self.page = Load::Idle;
+            self.description = None;
+            self.timeline.clear();
+            self.files = None;
+            self.busy = None;
+            self.error = None;
+            self.tab = Tab::Conversation;
+            ui::set_input(&self.composer, "", cx);
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
     /// Reloads the pull request, and the list beside it when `with_list`.
     pub fn reload(&mut self, with_list: bool, cx: &mut Context<Self>) {
         self.load(cx);
@@ -91,7 +125,7 @@ impl PullDetailView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.github.read(cx).client() else {
+        let Some(client) = self.client(cx) else {
             return;
         };
         self.request += 1;
@@ -106,7 +140,7 @@ impl PullDetailView {
             cx,
             move || client.pull(&repo, number),
             move |this, result, cx| {
-                if this.request != request {
+                if this.request != request || this.client(cx).is_none() {
                     return;
                 }
                 match result {
@@ -159,7 +193,8 @@ impl PullDetailView {
         self.timeline = timeline;
         if let Some(files) = &self.files {
             let threads = pull.review_threads.iter().cloned().collect();
-            files.update(cx, |files, cx| files.set_threads(threads, cx));
+            let revision = PullRevision::from(pull);
+            files.update(cx, |files, cx| files.set_pull(revision, threads, cx));
         }
         self.page = Load::Ready(page);
     }
@@ -174,22 +209,25 @@ impl PullDetailView {
             && let Some(pull) = self.pull()
         {
             let threads = pull.review_threads.iter().cloned().collect();
-            let base = pull.base_ref_name.clone();
-            let base_oid = pull.base_ref_oid.clone();
+            let revision = PullRevision::from(pull);
             let context = self.context.clone();
-            let repo = self.remote.repo.clone();
+            let remote = self.remote.clone();
             let number = self.number;
             let owner = cx.weak_entity();
-            self.files = Some(cx.new(|cx| {
-                FilesView::new(context, repo, number, base, base_oid, threads, owner, cx)
-            }));
+            self.files =
+                Some(cx.new(|cx| {
+                    FilesView::new(context, remote, number, revision, threads, owner, cx)
+                }));
         }
         cx.notify();
     }
 
     fn comment(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let body = ui::input_text(&self.composer, cx);
-        let Some(client) = self.github.read(cx).client() else {
+        let Some(client) = self.client(cx) else {
             return;
         };
         if body.is_empty() {
@@ -197,13 +235,17 @@ impl PullDetailView {
         }
         let repo = self.remote.repo.clone();
         let number = self.number;
+        let session = client.session();
         self.busy = Some("Commenting…".into());
         self.error = None;
         cx.notify();
         spawn_work(
             cx,
             move || client.comment(&repo, number, &body),
-            |this, result, cx| {
+            move |this, result, cx| {
+                if auth_session(this.github.read(cx)) != Some(session) {
+                    return;
+                }
                 this.busy = None;
                 match result {
                     Ok(()) => {
@@ -221,17 +263,20 @@ impl PullDetailView {
     /// lives in this repository; `pr/<number>` from GitHub's pull ref for a
     /// fork. Switches with Git, then has the host reload the repository.
     fn checkout(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let Some(pull) = self.pull().cloned() else {
             return;
         };
-        let Some(client) = self.github.read(cx).client() else {
+        let Some(client) = self.client(cx) else {
             return;
         };
         let repo_id = self.context.repository.repo_id();
         let workdir = self.context.repository.workdir().to_path_buf();
         let remote = self.remote.clone();
         let number = self.number;
-        let token = client.token().to_string();
+        let session = client.session();
         self.busy = Some("Fetching the pull request…".into());
         self.error = None;
         cx.notify();
@@ -239,26 +284,20 @@ impl PullDetailView {
             cx,
             move || {
                 let branch = if pull.is_cross_repository {
-                    crate::git::fetch_pull(
+                    let commits = crate::git::fetch_pull(
                         &workdir,
-                        &remote.repo,
+                        &remote,
                         number,
-                        &pull.base_ref_name,
-                        &pull.base_ref_oid,
-                        &token,
+                        &PullRevision::from(&pull),
+                        client.token(),
                     )?;
                     let branch = format!("pr/{number}");
-                    crate::git::switch_to(
-                        &workdir,
-                        &branch,
-                        &crate::git::pull_head_ref(number),
-                        None,
-                    )?;
+                    crate::git::switch_to(&workdir, &branch, &commits.head, None)?;
                     branch
                 } else {
                     let branch = pull.head_ref_name.clone();
                     crate::git::fetch_branch(&workdir, &remote.remote, &branch)?;
-                    let start = format!("{}/{branch}", remote.remote);
+                    let start = format!("refs/remotes/{}/{branch}", remote.remote);
                     crate::git::switch_to(
                         &workdir,
                         &branch,
@@ -270,6 +309,9 @@ impl PullDetailView {
                 Ok::<_, String>(branch)
             },
             move |this, result, cx| {
+                if auth_session(this.github.read(cx)) != Some(session) {
+                    return;
+                }
                 this.busy = None;
                 match result {
                     Ok(branch) => {
@@ -292,14 +334,18 @@ impl PullDetailView {
     }
 
     fn open_review(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.client(cx).is_none() {
+            return;
+        }
         let Some(pull) = self.pull() else {
             return;
         };
-        let head = self
-            .files
-            .as_ref()
-            .and_then(|files| files.read(cx).head().map(str::to_string))
-            .unwrap_or_else(|| pull.head_ref_oid.clone());
+        let head = pull.head_ref_oid.clone();
+        if !self.review_is_current(&head, cx) {
+            self.error = Some("Wait for the current pull request comparison to load.".into());
+            cx.notify();
+            return;
+        }
         crate::dialogs::open_review(
             &self.context.window,
             self.remote.repo.clone(),
@@ -311,7 +357,19 @@ impl PullDetailView {
         );
     }
 
+    pub fn review_is_current(&self, head: &str, cx: &App) -> bool {
+        self.client(cx).is_some()
+            && self.pull().is_some_and(|pull| pull.head_ref_oid == head)
+            && self
+                .files
+                .as_ref()
+                .is_none_or(|files| files.read(cx).head() == Some(head))
+    }
+
     fn open_merge(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.client(cx).is_none() {
+            return;
+        }
         let (Some(page), Some(pull)) = (self.page.ready(), self.pull()) else {
             return;
         };
@@ -439,7 +497,7 @@ impl PullDetailView {
                         theme,
                         cx,
                         move |this, _, _, cx| {
-                            let _ = this.context.window.open_url(&url, cx);
+                            crate::util::open_https_url(&this.context.window, &url, cx);
                         },
                     ))
                     .child(
@@ -600,7 +658,7 @@ impl PullDetailView {
                     .children(url.map(|url| {
                         Button::new(SharedString::from(format!("gh-check-{index}")), "Details")
                             .on_click(theme, cx, move |this, _, _, cx| {
-                                let _ = this.context.window.open_url(&url, cx);
+                                crate::util::open_https_url(&this.context.window, &url, cx);
                             })
                     }))
                     .into_any_element()
@@ -624,6 +682,9 @@ impl Render for PullDetailView {
             .flex()
             .flex_col()
             .text_color(theme.colors.foreground.primary);
+        if self.session != auth_session(self.github.read(cx)) {
+            return root.child(ui::empty(theme, "Loading pull request…"));
+        }
         let page = match &self.page {
             Load::Idle | Load::Loading => {
                 return root.child(ui::empty(theme, "Loading pull request…"));

@@ -45,7 +45,7 @@ impl GitCometHttpClient {
             agent: config.into(),
             user_agent: format!(
                 "{}/{} ({}; {})",
-                gitcomet_core::identity::current().display_name(),
+                gitcomet_core::identity::current().executable_name(),
                 gitcomet_core::identity::current().version(),
                 std::env::consts::OS,
                 std::env::consts::ARCH
@@ -118,8 +118,12 @@ mod tests {
     fn user_agent_identifies_the_app_and_platform() {
         let client = GitCometHttpClient::new();
 
+        assert!(client.user_agent.is_ascii(), "{}", client.user_agent);
         assert!(
-            client.user_agent.starts_with("GitComet/"),
+            client.user_agent.starts_with(&format!(
+                "{}/",
+                gitcomet_core::identity::current().executable_name()
+            )),
             "servers should be able to attribute the request: {}",
             client.user_agent
         );

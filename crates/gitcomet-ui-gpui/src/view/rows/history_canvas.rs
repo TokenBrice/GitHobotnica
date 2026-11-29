@@ -641,7 +641,7 @@ pub(super) fn paint_history_author_node(
         window,
     );
     let text_opacity = ((initials_reveal - 0.5) * 2.0).clamp(0.0, 1.0);
-    if text_opacity == 0.0 {
+    if text_opacity == 0.0 || author.initials.is_empty() {
         return;
     }
     paint_author_initials(
@@ -652,39 +652,6 @@ pub(super) fn paint_history_author_node(
         foreground,
         text_opacity,
         window,
-    );
-}
-
-/// An author's picture over their disc, `inset` inside its edge, once the
-/// image has loaded; until then, and when it cannot load, the disc's
-/// initials show.
-fn paint_history_avatar(
-    disc: Bounds<Pixels>,
-    uri: &SharedString,
-    inset: Pixels,
-    backdrop: gpui::Rgba,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    let resource = gpui::Resource::Uri(gpui::SharedUri::from(uri.clone()));
-    let Some(Ok(image)) = window.use_asset::<gpui::ImgResourceLoader>(&resource, cx) else {
-        return;
-    };
-    let side = (disc.size.width.min(disc.size.height) - inset * 2.0).max(px(0.0));
-    let bounds = Bounds::new(
-        point(disc.center().x - side * 0.5, disc.center().y - side * 0.5),
-        size(side, side),
-    );
-    // Opaque under the picture, so initials never show through a transparent one.
-    super::history_shapes::paint_disc(bounds, backdrop, window);
-    let _ = window.paint_image(
-        bounds,
-        bounds,
-        gpui::Corners::all(side * 0.5),
-        0.0,
-        image,
-        0,
-        false,
     );
 }
 
@@ -1909,9 +1876,8 @@ pub(super) fn history_commit_row_canvas(
             } else {
                 0.0
             };
-            // A row with a picture keeps its full disc, as every row's does.
             let initials_reveal = if author_run_interior
-                && annotation.avatar.is_none()
+                && !annotation_paint::avatar_keeps_full_disc(&annotation, cx)
                 && branch_chips.is_empty()
                 && tag_names.is_empty()
                 && connect_from_top_col.is_none()
@@ -2345,6 +2311,16 @@ pub(super) fn history_commit_row_canvas(
                 }
             }
 
+            // A loaded picture covers the node's initials, so it is handed none.
+            let graph_avatar = annotation_paint::graph_avatar(
+                &annotation,
+                graph_node,
+                is_stash_node || graph_row.is_merge,
+                initials_reveal,
+                window,
+                cx,
+            );
+            let no_initials = HistoryAuthorVm::default();
             if let (Some(grid), Some(node_bounds)) = (graph_grid, graph_node) {
                 window.with_content_mask(
                     Some(ContentMask {
@@ -2362,7 +2338,7 @@ pub(super) fn history_commit_row_canvas(
                                 is_stash_node,
                                 selected_lane,
                                 row_visual,
-                                &author,
+                                graph_avatar.as_ref().map_or(&author, |_| &no_initials),
                                 initials_reveal,
                                 selection,
                                 graph_bounds,
@@ -2376,25 +2352,13 @@ pub(super) fn history_commit_row_canvas(
                 );
             }
 
-            if let (Some(avatar), Some(node_bounds)) = (annotation.avatar.as_ref(), graph_node)
-                && initials_reveal > 0.5
-            {
-                let ring = super::history_node::ring_width(scale, window.scale_factor());
-                window.with_content_mask(
-                    Some(ContentMask {
-                        bounds: graph_bounds,
-                        ..Default::default()
-                    }),
-                    |window| {
-                        paint_history_avatar(
-                            node_bounds,
-                            avatar,
-                            ring,
-                            row_visual.background,
-                            window,
-                            cx,
-                        )
-                    },
+            if let Some(avatar) = graph_avatar {
+                annotation_paint::paint_graph_avatar_overlay(
+                    avatar,
+                    graph_bounds,
+                    scale,
+                    row_visual.background,
+                    window,
                 );
             }
 
@@ -2456,42 +2420,20 @@ pub(super) fn history_commit_row_canvas(
                         );
                     },
                 );
-                // An annotator's detail, quieter, in the width the summary leaves.
-                if let Some(detail) = annotation.detail.as_ref() {
-                    let left = summary_text_bounds.left() + shaped.width + sm_font * 0.75;
-                    let available = summary_text_bounds.right() - left;
-                    if available > sm_font * 4.0 {
-                        use std::hash::{Hash, Hasher};
-                        let mut hasher = FxHasher::default();
-                        detail.hash(&mut hasher);
-                        let detail_line = shape_truncated_line_cached(
-                            window,
-                            &base_style,
-                            sm_font,
-                            detail,
-                            hasher.finish(),
-                            available,
-                            theme.colors.foreground.secondary,
-                            None,
-                        );
-                        window.with_content_mask(
-                            Some(ContentMask {
-                                bounds: summary_text_bounds,
-                                ..Default::default()
-                            }),
-                            |window| {
-                                let _ = detail_line.paint(
-                                    point(left, center_y(sm_line_height)),
-                                    sm_line_height,
-                                    gpui::TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        );
-                    }
-                }
+                annotation_paint::paint_commit_detail_text(
+                    theme,
+                    annotation.detail.as_ref(),
+                    summary_text_bounds,
+                    point(
+                        summary_text_bounds.left() + shaped.width,
+                        center_y(sm_line_height),
+                    ),
+                    &base_style,
+                    sm_font,
+                    sm_line_height,
+                    window,
+                    cx,
+                );
             }
 
             // Hover regions resolved during paint and read by the shared move
@@ -2508,35 +2450,18 @@ pub(super) fn history_commit_row_canvas(
                 // Matches the header's extra left inset that clears the
                 // column resize handle.
                 let avatar_left = author_bounds.left() + cell_pad_x * 2.0;
-                let identity_color = components::author_color(theme, author.as_ref());
                 if !show_graph && author_bounds.size.width >= avatar_d + cell_pad_x * 2.0 {
                     let avatar_top = author_bounds.top()
                         + (author_bounds.size.height - avatar_d).max(px(0.0)) * 0.5;
-                    let avatar = super::history_shapes::paint_disc(
+                    annotation_paint::paint_author_avatar_overlay(
+                        theme,
                         Bounds::new(point(avatar_left, avatar_top), size(avatar_d, avatar_d)),
-                        with_alpha(identity_color, 0.22),
-                        window,
-                    );
-
-                    paint_author_initials(
-                        avatar,
                         &author,
-                        scale.ui_text(components::AVATAR_FONT_PX),
-                        avatar_d,
-                        identity_color,
-                        1.0,
+                        annotation.avatar.as_ref(),
+                        row_visual.background,
                         window,
+                        cx,
                     );
-                    if let Some(uri) = annotation.avatar.as_ref() {
-                        paint_history_avatar(
-                            avatar,
-                            uri,
-                            px(0.0),
-                            row_visual.background,
-                            window,
-                            cx,
-                        );
-                    }
                 }
 
                 // Signature badge, parked at the trailing edge of the author
@@ -2956,5 +2881,6 @@ pub(super) fn history_commit_row_canvas(
     .into_any_element()
 }
 
+pub(super) mod annotation_paint;
 #[cfg(test)]
 mod tests;

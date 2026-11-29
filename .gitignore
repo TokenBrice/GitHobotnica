@@ -31,3 +31,7 @@ criterion
 # check for the vendored grammar's own bindings) writes a lockfile there. The
 # workspace lock is what governs the real build.
 vendor/*/Cargo.lock
+
+# Local CI and build logs.
+*-job-logs.txt
+agents/*.log

@@ -1,410 +1,180 @@
-# <img alt="GitHobotnica logo" src="crates/githobotnica/assets/logo.svg" width="26" /> GitHobotnica
+# <img alt="" src="crates/githobotnica/assets/logo.svg" width="40" /> GitHobotnica
 
-GitHobotnica is [GitComet](https://github.com/Auto-Explore/GitComet) with GitHub built in: pull requests, review in the diff, checks and issues. It is a fork, not affiliated with AutoExplore Oy. The GitHub support is an extension in `crates/githobotnica-github`, launched by the `githobotnica` app in `crates/githobotnica`, through GitComet's public extension API. The one change to GitComet itself is small and generic: History rows can show an author's picture and the rest of a commit's message when an extension supplies them.
+[![GitHobotnica CI](https://github.com/TokenBrice/GitHobotnica/actions/workflows/githobotnica-ci.yml/badge.svg?branch=githobotnica)](https://github.com/TokenBrice/GitHobotnica/actions/workflows/githobotnica-ci.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE-AGPL-3.0)
 
-## What it adds
+GitHobotnica is a desktop Git client for GitHub.com pull requests, reviews,
+checks, and issues alongside local Git history. It extends GitComet's Git
+and diff tools. Open a local clone that has a GitHub.com remote to get started.
 
-- **Pull requests**, a view beside History: open, mine, waiting for my review, or closed, from any of the repository's GitHub remotes (upstream, origin, …).
-- **Conversation**: the description and every comment and review, rendered as Markdown, and a box to comment.
-- **Files changed** in GitComet's own diff: review threads sit between the lines they discuss, with Reply and Resolve. Click a line number, or select lines and choose **Comment**, to post a single comment or add one to your pending review, then submit it with **Comment**, **Approve** or **Request changes**.
-- **Checks**, each with a link to its details, and **Merge** with whichever methods the repository allows.
-- **Check out** a pull request: its own branch, or `pr/<number>` for one from a fork.
-- **Create pull request** from the current branch (command palette) or from any branch's menu. The branch is pushed first when it needs to be, and a fork's pull request targets `upstream`.
-- **Issues**, a view beside Pull requests: read, comment, close or reopen, and file new ones.
-- In the status bar: the current branch's pull request and its checks; click to open it.
-- **History** shows each author's GitHub picture in the graph and the rest of each commit's message after its summary, as GitKraken does.
-- Lists load 50 at a time with **Load more**, and a pull request or issue shows every comment, review, thread and check, however many there are.
+## GitHub inside your repository
 
-## Signing in
+- **Pull requests** sit beside History. Browse open, closed, or your own
+  requests, or requests waiting for your review. Choose a GitHub remote.
+- **Conversation and review** bring Markdown descriptions, comments,
+  and reviews into the app. In **Files changed**, click a line number
+  or select lines to comment in the diff. Reply to or resolve threads,
+  then submit a review as **Comment**, **Approve**, or **Request changes**.
+- **Checks and merge** show individual check results with links to
+  their details. The current branch's pull request and checks also
+  appear in the status bar. Merge using a method the repository allows.
+- **Checkout and creation** let you check out a fork's request as
+  `pr/<number>` or create a request from a branch menu or the command palette.
+- **Issues** support browsing, filing, commenting, closing, and reopening.
+  Use **Load more** in the issue and pull request lists.
+- **History** shows commit message details and available GitHub author avatars.
 
-GitHobotnica uses the GitHub login you already have, in this order: the `GH_TOKEN` or `GITHUB_TOKEN` environment variable, the GitHub CLI (`gh auth login`), or a github.com password stored by Git's credential helper. It stores no token of its own. **Settings → GitHub** shows which login is in use.
-
-## Building
-
-```bash
-cargo build --release -p githobotnica
-./target/release/githobotnica /path/to/repository
-```
-
-The requirements are GitComet's: Rust 1.100, and Clang and mold on Linux.
-
-## Staying in sync with GitComet
-
-The extension lives in its own crates and the change to GitComet is a few dozen lines, so GitComet's changes merge cleanly:
+## Sign in to GitHub
 
 ```bash
-git fetch upstream
-git merge upstream/dev
+gh auth login --hostname github.com
 ```
 
-GitComet's extension API is still evolving; a merge can need small changes in `crates/githobotnica-github`.
+GitHobotnica takes the first available credential in this order:
 
-## License
+1. `GH_TOKEN` from the app's environment.
+2. `GITHUB_TOKEN` from the app's environment.
+3. The GitHub CLI login, read through `gh auth token --hostname github.com`.
+4. The token returned in the password field by Git's HTTPS credential
+   helper for `github.com`.
 
-AGPL-3.0-only, like GitComet. See [NOTICE](NOTICE) and [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0).
+Open **Settings → GitHub** to see the account and credential source.
+Use **Check again** after updating a stored login. If you set an environment
+variable, relaunch from a session that exports it. Credentials stay in memory.
 
----
+For a classic personal access token, use `public_repo` for public
+repositories or `repo` for private repository access. If you supply a
+fine-grained token, select the repositories it should access and grant the
+permissions your actions require. Pull Requests and Issues read access
+cover browsing. Review and issue updates need write access, and merging
+requires Contents write access. Organization approval or SSO authorization
+may also be required. [GitHub's token permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 
-*GitComet's own README follows.*
+## Build on Arch Linux or EndeavourOS
 
+Install the native build tools and the Wayland and X11 libraries:
 
-# <img alt="GitComet logo" src="assets/gitcomet_logo.svg" width="26" /> GitComet
+```bash
+sudo pacman -S --needed base-devel clang mold pkgconf git jq \
+  fontconfig freetype2 libxcb libxkbcommon libxkbcommon-x11 wayland \
+  libglvnd vulkan-icd-loader
+```
 
-[![Build Status](https://github.com/Auto-Explore/GitComet/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/Auto-Explore/GitComet/actions/workflows/rust.yml)
-[![Discord](https://img.shields.io/badge/Discord-Join%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/2ufDGP8RnA)
-[![Website](https://img.shields.io/badge/Website-gitcomet.dev-0A66C2?logo=googlechrome&logoColor=white)](https://gitcomet.dev)
-[![AutoExplore](https://img.shields.io/badge/AutoExplore-autoexplore.ai-0B7A75?logo=safari&logoColor=white)](https://autoexplore.ai)
-[![license](https://img.shields.io/github/license/Auto-Explore/gitcomet.svg)](LICENSE-AGPL-3.0)
-[![latest](https://img.shields.io/github/v/release/Auto-Explore/gitcomet.svg)](https://github.com/Auto-Explore/gitcomet/releases/latest)
-[![downloads](https://img.shields.io/github/downloads/Auto-Explore/gitcomet/total)](https://github.com/Auto-Explore/gitcomet/releases)
+Use the Vulkan driver for your GPU and install `github-cli` for `gh auth login`.
+Install [Rust with rustup](https://rustup.rs/). The checkout pins Rust 1.100.
 
-**Fastest Open Source Git GUI**
+```bash
+git clone --branch githobotnica https://github.com/TokenBrice/GitHobotnica.git
+cd GitHobotnica
+cargo build --locked --profile release-local -p githobotnica
+```
 
-GitComet is built for teams that want fast Git operations with local-first privacy, familiar workflows, and open source freedom.
+### Install for your user on Hyprland
 
-Available for Linux, Windows, and macOS on x86-64 and ARM64. Linux supports Wayland, X11, and WSLg.
+From the checkout, install the binary and open a repository from your
+Hyprland session:
 
-[Documentation](https://docs.gitcomet.dev/) · [Features](https://gitcomet.dev/features/) · [GitComet Pro](https://gitcomet.dev/pro/)
+```bash
+install -Dm755 target/release-local/githobotnica "$HOME/.local/bin/githobotnica"
+"$HOME/.local/bin/githobotnica" /path/to/repository
+```
 
-<video src="https://github.com/user-attachments/assets/1fc93e58-a04a-4cee-98ed-7b8e14f7a9da" controls></video>
+On startup, GitHobotnica can register a per-user desktop entry and icon.
+Choose **Install desktop integration** in the app menu to register
+explicitly from the installed binary. Search for **GitHobotnica** in your
+application launcher. The native Wayland window uses the `githobotnica`
+app ID for Hyprland window rules.
 
-### Download
+<details>
+<summary>Debian and Ubuntu</summary>
 
-Download the latest Open Source binaries/installers from [GitHub Releases](https://github.com/Auto-Explore/GitComet/releases), or see [all installation options](https://gitcomet.dev/download/). Windows installers are signed, and the macOS disk image is notarized.
+Install `build-essential clang git jq pkg-config libfontconfig1-dev
+libfreetype6-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` with
+`apt`. Install mold from your distribution or run
+`python3 scripts/install-mold.py --bin-dir "$HOME/.local/bin"` from the
+checkout and put that directory on your `PATH`. Use the Linux build and
+user installation commands above.
 
-Bought a GitComet Pro license? [Download the separate Pro client from your account](https://pro.gitcomet.dev/app/downloads). It installs beside the free edition.
+</details>
+
+<details>
+<summary>Fedora</summary>
+
+Install `clang gcc gcc-c++ make git jq mold pkgconf-pkg-config
+fontconfig-devel freetype-devel libxcb-devel libxkbcommon-devel
+libxkbcommon-x11-devel` with `dnf`, then use the Linux build and install commands.
+
+</details>
+
+<details>
+<summary>macOS</summary>
+
+Install the Xcode command-line tools with `xcode-select --install` and
+use rustup for Rust 1.100. The workspace targets macOS 15.0 or later.
+Run `cargo build --locked --profile release-local -p githobotnica` and
+launch `./target/release-local/githobotnica` from the checkout.
+
+</details>
 
 <details>
 <summary>Windows</summary>
 
-Download the latest Windows installer or portable binary from [GitHub Releases](https://github.com/Auto-Explore/GitComet/releases).
-
-Install from the Microsoft Store:
-
-<a href="https://apps.microsoft.com/detail/XPFD182V1H793R?referrer=appbadge&mode=full" target="_blank"  rel="noopener noreferrer">
-  <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200"/>
-</a>
+Install Git and Visual Studio 2022 Build Tools with **Desktop development
+with C++** and a Windows SDK. Use Rust 1.100 with the MSVC toolchain.
+Run `cargo build --locked --profile release-local -p githobotnica`, then
+launch `.\target\release-local\githobotnica.exe` in PowerShell.
 
 </details>
 
-<details>
-<summary>Homebrew (macOS / Linux)</summary>
-
-App and `gitcomet` command from tap:
+## Command line and crash reports
 
 ```bash
-brew install --cask gitcomet
+githobotnica /path/to/repository
+githobotnica --version
+githobotnica --help
+githobotnica setup --dry-run
 ```
 
-On Linux, the cask installs the AppImage build. If your system cannot launch AppImages, use the APT repo, the RPM, the release tarball, or the `.deb` instead.
+Put the binary on your `PATH` to use these commands. The default path is the
+current directory. `difftool` and `mergetool` open focused file views.
+`setup` configures Git and `uninstall` removes those Git settings.
 
-</details>
+Linux crash reports live in `~/.local/state/githobotnica/crashes/` by
+default, or in `$XDG_STATE_HOME/githobotnica/crashes/` if set. On macOS,
+look in `~/Library/Logs/githobotnica/crashes/`. On Windows, look in
+`%LOCALAPPDATA%\githobotnica\crashes\`. Review reports for private data
+before attaching them to an [issue](https://github.com/TokenBrice/GitHobotnica/issues/new/choose).
+Send security reports through the [private channel](SECURITY.md).
 
-<details>
-<summary>AUR (Arch Linux)</summary>
+## GitComet features
 
-The [`gitcomet-bin`](https://aur.archlinux.org/packages/gitcomet-bin) package repackages the release tarballs for x86_64 and aarch64 and is updated by the release workflow:
+- [Indexed history](docs/indexed-history-performance.md) and [keyboard shortcuts](docs/shortcuts.md)
+- [Difftastic structural diffs](docs/difftastic.md) and [Markdown previews](docs/markdown-previews.md)
+- [Git LFS](docs/git-lfs.md), [git-annex](docs/git-annex.md), and [bare repositories](docs/bare-repositories.md)
+- [Commit signature review](docs/commit-signature-review.md) and custom themes:
+  Custom themes are loaded from JSON bundle files in your per-user themes directory
+  that GitHobotnica creates on startup; see [THEMES.md](docs/themes.md).
+
+## Contributing and syncing upstream
+
+Send fork changes to `githobotnica`. The local `dev` mirrors `upstream/dev`.
+Add the upstream remote once, then sync from the fork branch:
 
 ```bash
-git clone https://aur.archlinux.org/gitcomet-bin.git
-cd gitcomet-bin && makepkg -si
+git remote add upstream https://github.com/Auto-Explore/GitComet.git
+git switch githobotnica
+git fetch upstream && git merge upstream/dev
 ```
 
-</details>
-
-<details>
-<summary>GURU (Gentoo Linux)</summary>
-
-```bash
-emerge --ask dev-vcs/gitcomet
-```
-
-</details>
-
-<details>
-<summary>Nix / NixOS</summary>
-
-Run without installing:
-
-```bash
-nix run nixpkgs#gitcomet
-```
-
-Install for your user:
-
-```bash
-nix profile install nixpkgs#gitcomet
-```
-
-On NixOS, add `gitcomet` to `environment.systemPackages` in `/etc/nixos/configuration.nix` and apply it with `sudo nixos-rebuild switch`. See the [Nixpkgs package](https://search.nixos.org/packages?channel=unstable&show=gitcomet).
-
-</details>
-
-<details>
-<summary>apt (Debian/Ubuntu)</summary>
-
-```bash
-curl -fsSL https://apt.gitcomet.dev/gitcomet-archive-keyring.gpg | sudo tee /usr/share/keyrings/gitcomet-archive-keyring.gpg >/dev/null
-curl -fsSL https://apt.gitcomet.dev/gitcomet.sources | sudo tee /etc/apt/sources.list.d/gitcomet.sources >/dev/null
-sudo apt update
-sudo apt install gitcomet
-```
-
-If you install a Linux tarball or Homebrew binary on Debian, Ubuntu, or WSLg instead of the official `apt` package, install the GUI runtime libraries separately. GitComet uses Fontconfig to discover fonts, draws with Vulkan, or EGL when Vulkan is unavailable, and uses the Wayland libraries in Wayland sessions:
-
-```bash
-sudo apt install libfontconfig1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 libegl1 libwayland-client0 libwayland-egl1
-```
-
-</details>
-
-<details>
-<summary>RPM (Fedora)</summary>
-
-Download the `.rpm` for your architecture from [GitHub Releases](https://github.com/Auto-Explore/GitComet/releases) and install it:
-
-```bash
-sudo dnf install ./gitcomet-<version>-1.x86_64.rpm
-```
-
-The RPM supports Fedora 42 and newer. It needs glibc 2.35 or newer, so RHEL 9 and its rebuilds (glibc 2.34) cannot install it.
-
-</details>
-
-### Requirements
-
-GitComet requires a local Git installation of `2.53` or newer. With an older Git, GitComet shows a notice asking you to update, and features that need newer Git (such as repository maintenance) are turned off.
-
-### GitComet User Survey
-
-We’re running this short survey to better understand how people use our Git GUI client in their daily work. Your feedback will help us improve the product and prioritize the features that matter most.
-
-https://docs.google.com/forms/d/e/1FAIpQLSd8DKIl222UomSXrpv1q9rWodRlBSQo9pJDD62GbZEANTgD1A/viewform?usp=dialog
-
-### Why GitComet
-
-GitComet started from frustration with existing tools on huge codebases like Chromium. We could not find a product that stays responsive and functional when browsing large repositories and file diffs.
-
-### Editions
-
-#### Open Source
-
-- **Price**: €0 forever
-- **Usage**: Free for personal and commercial use
-- **Privacy**: No account or cloud upload required; works with private repositories
-- **Includes**:
-  - Full local-first desktop workflow
-  - Git remotes, [branch-scoped Pull](docs/pull.md), push, staging, commits
-  - Configurable automatic background fetch across open workspaces ([docs](docs/automatic-fetch.md))
-  - Worktrees, branching, and full history, without agent checkpoints and other tool refs ([docs](docs/hidden-refs.md))
-  - Bare repository browsing and conversion ([docs](docs/bare-repositories.md))
-  - Multi-repository workspaces and windows
-  - Inline and side-by-side diffs, line-level staging, and [Difftastic](docs/difftastic.md)
-  - 2-way and 3-way merge tools
-  - Interactive rebase, cherry-pick, blame, stashes, and submodules
-  - Built-in editor, embedded terminal, and custom themes
-  - Git LFS: file status, content downloads, locks and tracking ([docs](docs/git-lfs.md))
-  - git-annex: content get/drop/copy/move, special remotes, adjusted branches ([docs](docs/git-annex.md))
-
-#### GitComet Pro
-
-[![GitComet Pro connects coding agents, AI providers, and cloud and self-hosted Git forges](assets/gitcomet_pro.png)](https://gitcomet.dev/pro/)
-
-GitComet Pro is available now as a separate desktop app for Linux, macOS, and Windows. Every license includes everything in Open Source, plus:
-
-- Pull request review, comments, approval, and merging on GitHub, GitLab, Azure DevOps, Bitbucket, Gitea, and Forgejo, with capabilities depending on the forge
-- Cloud and self-hosted forge connections, with several accounts at once
-- Coding agent sessions in History: Claude Code, Codex, OpenCode, and Copilot CLI
-- Optional AI for commit messages, explanations, change notes, and pull request descriptions, using your own provider or a local model
-- Projects and per-project Git identity
-
-| License | Price | Details |
-| --- | --- | --- |
-| Personal | €4 / month | Billed annually, plus VAT where applicable. For your own personal or commercial work, on up to five computers. |
-| Organization | €4 / user / month | Billed annually, plus VAT where applicable. Minimum 2 seats. Includes team management and Single Sign-On (SSO) support. |
-
-Forge credentials stay in your operating system's keychain, and pull requests, comments, and merges go directly from your desktop to the forge. The Pro service handles your account and license. AI is optional and sends requests to the provider you choose.
-
-[Compare plans and buy a license](https://gitcomet.dev/pro/#pricing). After purchase, [download and install the Pro client](https://pro.gitcomet.dev/app/downloads), then choose **Connect this machine** and approve the displayed code in your browser. See the [Pro getting started guide](https://docs.gitcomet.dev/gitcomet-pro/getting-started/) for installation and activation.
-
-### Build from source
-
-On Linux, install Clang and mold first; see [developer setup](CONTRIBUTING.md#getting-started).
-
-```bash
-cargo build -p gitcomet --features ui-gpui,gix
-cargo run -p gitcomet --features ui-gpui,gix -- /path/to/repo
-```
-
-### Contributing
-
-Developer setup, workspace layout, testing, and coverage docs live in `CONTRIBUTING.md`.
-
-### Using as a Git difftool / mergetool
-
-GitComet can be used as a standalone diff and merge tool invoked by `git difftool` and `git mergetool`. It supports both headless (algorithm-only) and GUI (interactive GPUI window) modes.
-
-#### Setup / uninstall (recommended)
-
-```bash
-# Configure Git globally to use GitComet for both difftool + mergetool
-gitcomet setup
-
-# Remove GitComet integration safely
-gitcomet uninstall
-```
-
-- Use `--local` to target only the current repository instead of global config.
-- Use `--dry-run` to print the commands before applying changes.
-
-This setup registers both headless and GUI variants with `guiDefault=auto`, so Git chooses GUI when display is available and falls back to headless otherwise.
-`setup`/`uninstall` are designed to be idempotent.
-
-<details>
-<summary>Show detailed setup/uninstall behavior and manual commands</summary>
-
-Built-in `setup` writes these Git config entries:
-
-```bash
-GITCOMET_BIN="/absolute/path/to/gitcomet"
-
-# Headless tool: algorithm-only merge/diff for CI, scripts, and no-display environments
-git config --global merge.tool gitcomet
-git config --global mergetool.gitcomet.cmd \
-  "'$GITCOMET_BIN' mergetool --base \"\$BASE\" --local \"\$LOCAL\" --remote \"\$REMOTE\" --merged \"\$MERGED\""
-git config --global mergetool.trustExitCode true
-git config --global mergetool.gitcomet.trustExitCode true
-git config --global mergetool.prompt false
-
-git config --global diff.tool gitcomet
-git config --global difftool.gitcomet.cmd \
-  "'$GITCOMET_BIN' difftool --local \"\$LOCAL\" --remote \"\$REMOTE\" --path \"\$MERGED\""
-git config --global difftool.trustExitCode true
-git config --global difftool.gitcomet.trustExitCode true
-git config --global difftool.prompt false
-
-# GUI tool: opens focused GPUI windows for interactive diff/merge
-git config --global merge.guitool gitcomet-gui
-git config --global mergetool.gitcomet-gui.cmd \
-  "'$GITCOMET_BIN' mergetool --gui --base \"\$BASE\" --local \"\$LOCAL\" --remote \"\$REMOTE\" --merged \"\$MERGED\""
-git config --global mergetool.gitcomet-gui.trustExitCode true
-
-git config --global diff.guitool gitcomet-gui
-git config --global difftool.gitcomet-gui.cmd \
-  "'$GITCOMET_BIN' difftool --gui --local \"\$LOCAL\" --remote \"\$REMOTE\" --path \"\$MERGED\""
-git config --global difftool.gitcomet-gui.trustExitCode true
-
-# Auto-select GUI tool when DISPLAY is available, headless otherwise
-git config --global mergetool.guiDefault auto
-git config --global difftool.guiDefault auto
-```
-
-Built-in `setup` stores previous user values for shared generic keys under `gitcomet.backup.*` (when needed).  
-Built-in `uninstall` restores those backups only when the key still has the setup-managed value. If the user changed a setting after setup, uninstall preserves that user-edited value and then removes GitComet-specific keys.
-
-</details>
-
-#### CLI modes
-
-**Browser (default):**
-
-```bash
-gitcomet [path] [--foreground]
-```
-
-On Unix, release builds relaunch the browser in a separate session when standard input is a terminal. Debug builds stay attached by default. For a detached launch, the command returns success once its first native window opens (including a first-run dialog), or an existing browser accepts the request. Startup diagnostics remain visible. Failure before that acknowledgement returns exit code 2; startup times out after 60 seconds and stops the launched process group. If the detached copy cannot be started at all (for example, no writable socket directory), the browser runs in the foreground instead. The command does not wait for repository loading, onboarding completion, or eventual window closure.
-
-Pass `--foreground` (or set `GITCOMET_FOREGROUND=1`) to keep a newly started browser attached for continuous diagnostics or to wait for completion in a script. A script launched from a terminal can inherit terminal input and detach too; use `gitcomet --foreground "$repo"` to wait for a browser that the script starts. Requests forwarded to an existing browser still return after it accepts the request. Finder, `open`, and launches without terminal input do not use automatic terminal detachment. Focused difftool and mergetool modes continue to wait and report their final exit status.
-
-`GITCOMET_FOREGROUND` accepts `1`/`true` and `0`/`false` (case-insensitive). An empty or unset value uses the build default: attached with debug assertions enabled, automatic detachment otherwise. Set `GITCOMET_FOREGROUND=0` to opt into detachment in a debug build. Other values are errors; `--foreground` overrides the environment.
-
-Products built on the library opt into terminal detachment with `AppLaunch::run_cli()` or `App::run()`. Existing `AppLaunch::run()` and `run_with_args()` calls do not automatically detach. Use `run_cli()` at a process entry point whose configuration can be recreated when its executable restarts.
-
-CLI requests to an existing browser are forwarded before preparation hooks or extension registration. A new browser performs that preparation once in its own process. Startup diagnostics use the caller's standard error; a helper started before readiness can retain that stream after the launcher returns.
-
-**Difftool:**
-
-```bash
-gitcomet difftool --local <path> --remote <path> [--path <display_name>] [--label-left <label>] [--label-right <label>]
-```
-
-Also reads `LOCAL`/`REMOTE` from environment as a fallback when invoked by Git.
-
-**Mergetool:**
-
-```bash
-gitcomet mergetool --local <path> --remote <path> --merged <path> [--base <path>] [--label-local <label>] [--label-remote <label>] [--label-base <label>]
-```
-
-Also reads `LOCAL`/`REMOTE`/`MERGED`/`BASE` from environment. Base is optional for add/add conflicts.
-
-#### Compatibility
-
-KDiff3 and Meld invocation forms are supported (`--L1/--L2/--L3`, `-o/--output/--out`, `--base`, positional arguments), so GitComet can be a drop-in replacement.
-
-### Commit signature verification
-
-Verification is disabled by default because it can slow down the Git log. Enable **Settings → Git log → Verify commit signatures** to show verification badges.
-
-GitComet shows verification badges on signed commits. Git performs the check, using `gpg` for GPG and X.509 signatures and `ssh-keygen` for SSH signatures, so badges need those programs and the signers' public keys. **Settings → Executables** shows which programs GitComet found.
-
-To install GnuPG, trust GitHub's signing key, and configure SSH allowed signers, see the [commit signature guide](docs/commit-signatures.md).
-
-### Difftastic
-
-Choose **Settings → Diff → Diff Engine** to make Difftastic the default, or use the diff viewer's cog for a temporary override. Both Split and Inline layouts support it. See [Difftastic](docs/difftastic.md) for partial staging and fallbacks.
-
-### Themes
-
-GitComet supports built-in themes and user-provided custom themes.
-
-Built-in themes are embedded in the GitComet binary. Custom themes are loaded from JSON bundle files in your per-user themes directory, which GitComet creates on startup.
-
-The full theme guide, including file locations, schema details, example bundles, and override behavior, now lives in [THEMES.md](docs/themes.md).
-
-### Crash logs
-
-GitComet keeps local crash reports and recent session diagnostics in:
-
-- Linux: `$XDG_STATE_HOME/gitcomet/crashes/` (fallback: `~/.local/state/gitcomet/crashes/`)
-- macOS: `~/Library/Logs/gitcomet/crashes/`
-- Windows: `%LOCALAPPDATA%\gitcomet\crashes\` (fallback: `%APPDATA%\gitcomet\crashes\`)
-
-GitComet offers a report on the next launch after it records a fatal Rust panic
-or finds an operating-system crash record for the exact previous session. The
-banner shows the observed crash time or the time the OS logged the event. The
-prefilled GitHub issue can include the app version, environment, and confirmed
-failure details. Windows reports include the faulting module and its offset
-when the matching event provides them. A Rust panic observation in the local
-file can include the original location and backtrace. Review it before adding
-it to your report.
-
-For an unfinished session, GitComet looks for native crash evidence once.
-It checks macOS DiagnosticReports, the Windows Application event log, or a
-supported Linux systemd-coredump journal. A late or unavailable OS record can
-leave a crash unconfirmed. External stops and recovered panics leave no startup
-prompt. Check `latest-session.log` for the latest local diagnostic and attach
-it manually when it helps describe a hang or other failure. Review diagnostics
-before sharing them.
-
-Each confirmed session has its own `session-in-progress-*.v1.json` file. Opening
-the issue page preserves the report. Use **Dismiss** after reviewing it to clear
-that incident.
-
-### Prior work and ideas inspired by:
-
-SourceTree, GitKraken, Zed, GPUI, KDiff3, Meld, Github Desktop, Git, Gix, Rust, Smol, and many more.
-
-This project has been created with the help of AI tools, including OpenAI Codex and Claude Code. The [AI policy](AI_POLICY.md) sets how contributors use them.
-
-### Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=Auto-Explore/gitcomet&type=Date)](https://star-history.com/#Auto-Explore/gitcomet&Date)
-
-### License
-
-GitComet is licensed under the GNU Affero General Public License Version 3
-(AGPL-3.0-only). See `LICENSE-AGPL-3.0`.
-
-Copyright (C) 2026 AutoExplore Oy  
-Contact: info@autoexplore.ai
+If the merge conflicts in `README.md`, keep the GitHobotnica front page
+and integrate relevant upstream documentation changes. See the
+[contributor guide](CONTRIBUTING.md), [agent guide](AGENTS.md), and
+[fork architecture](docs/githobotnica-architecture.md).
+
+## Attribution and license
+
+GitHobotnica is an independent fork of GitComet by AutoExplore Oy.
+AutoExplore Oy has no affiliation with this fork. Upstream lives at
+[Auto-Explore/GitComet](https://github.com/Auto-Explore/GitComet).
+GitHobotnica is licensed under [AGPL-3.0-only](LICENSE-AGPL-3.0).
+[NOTICE](NOTICE) records attribution and changes to inherited code.

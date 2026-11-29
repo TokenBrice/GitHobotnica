@@ -1,64 +1,165 @@
-//! Authors' GitHub pictures and the rest of each commit's message, for
-//! History rows, as GitKraken shows them. Rows ask for what they show; a
-//! background task reads those commits with Git, finds the authors' GitHub
-//! accounts, and has History draw them again.
+//! Background commit messages and GitHub author avatars for History.
 
 use crate::api::{Client, RepoRef};
+use crate::git::is_oid;
 use crate::remotes::github_remotes;
-use gitcomet_core::domain::Commit;
+use gitcomet_core::domain::{Commit, Remote};
 use gitcomet_extension_api::{
     HistoryAnnotator, HistoryRowAnnotation, HostNotifier, RepositoryViewContext, Slot, SlotSignal,
 };
 use gitcomet_ui_kit::gpui::{App, SharedString, WindowId};
+use lru::LruCache;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
-/// The longest detail drawn after a summary.
 const MAX_DETAIL_CHARS: usize = 300;
-/// GitHub GraphQL aliases per avatar lookup.
 const AVATAR_BATCH: usize = 50;
+const COMMIT_BATCH: usize = 200;
+const DETAIL_RETRY: Duration = Duration::from_secs(5 * 60);
+const MISSING_AVATAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+type CommitKey = (PathBuf, String);
 
 #[derive(Clone)]
-struct Detail {
-    email: String,
-    body: Option<SharedString>,
+enum DetailState {
+    Ready {
+        email: String,
+        body: Option<SharedString>,
+    },
+    Unavailable {
+        retry_after: Instant,
+    },
 }
 
-#[derive(Default)]
+impl DetailState {
+    fn retry_due(&self, now: Instant) -> bool {
+        matches!(self, Self::Unavailable { retry_after } if now >= *retry_after)
+    }
+}
+
+enum AvatarState {
+    Found(String),
+    NotOnGitHub { checked_at: Instant },
+    TransientError { retry_after: Instant, failures: u32 },
+}
+
+impl AvatarState {
+    fn retry_due(&self, now: Instant) -> bool {
+        match self {
+            Self::Found(_) => false,
+            Self::NotOnGitHub { checked_at } => now >= *checked_at + MISSING_AVATAR_TTL,
+            Self::TransientError { retry_after, .. } => now >= *retry_after,
+        }
+    }
+
+    fn transient(previous: Option<&Self>, now: Instant) -> Self {
+        let failures = match previous {
+            Some(Self::TransientError { failures, .. }) => (failures + 1).min(8),
+            _ => 1,
+        };
+        Self::TransientError {
+            retry_after: now + Duration::from_secs(15 * (1 << (failures - 1))),
+            failures,
+        }
+    }
+}
+
+struct Repos {
+    remotes: Arc<Vec<Remote>>,
+    candidates: Arc<Vec<RepoRef>>,
+}
+
 struct State {
-    /// Commit details by repository and full commit id.
-    commits: HashMap<PathBuf, HashMap<String, Detail>>,
-    /// Avatar by author email; `None` when GitHub knows no account for it.
-    avatars: HashMap<String, Option<String>>,
-    /// Commits a row asked for, not read yet, by repository.
-    pending: HashMap<PathBuf, HashSet<String>>,
-    /// Emails to ask GitHub about, each with a commit of theirs and its
-    /// repository. They wait here until the account is ready.
-    lookups: HashMap<String, (PathBuf, String)>,
-    /// Each workdir's GitHub repositories, preferred first, to find a commit in.
-    repos: HashMap<PathBuf, Vec<RepoRef>>,
+    commits: LruCache<CommitKey, DetailState>,
+    avatars: LruCache<String, AvatarState>,
+    pending: LruCache<CommitKey, ()>,
+    lookups: LruCache<String, CommitKey>,
+    repos: LruCache<PathBuf, Repos>,
+    notifiers: LruCache<WindowId, HostNotifier>,
     working: bool,
-    /// Who to wake when rows can be drawn again, by window.
-    notifiers: HashMap<WindowId, HostNotifier>,
 }
 
-/// Shared by the annotator and its background task.
+impl Default for State {
+    fn default() -> Self {
+        fn cache<K: std::hash::Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
+            LruCache::new(NonZeroUsize::new(capacity).unwrap())
+        }
+        Self {
+            commits: cache(10_000),
+            avatars: cache(5_000),
+            pending: cache(10_000),
+            lookups: cache(5_000),
+            repos: cache(256),
+            notifiers: cache(128),
+            working: false,
+        }
+    }
+}
+
+impl State {
+    fn avatar(&mut self, email: &str, key: &CommitKey, now: Instant) -> Option<String> {
+        match self.avatars.get(email) {
+            Some(AvatarState::Found(url)) => return Some(url.clone()),
+            Some(avatar) if !avatar.retry_due(now) => return None,
+            _ => {}
+        }
+        if let Some(url) = noreply_avatar(email) {
+            self.avatars
+                .put(email.to_string(), AvatarState::Found(url.clone()));
+            return Some(url);
+        }
+        if !email.is_empty()
+            && self
+                .repos
+                .peek(&key.0)
+                .is_some_and(|repos| !repos.candidates.is_empty())
+        {
+            self.lookups
+                .get_or_insert(email.to_string(), || key.clone());
+        }
+        None
+    }
+
+    fn has_work(&self, client: Option<&Client>) -> bool {
+        !self.pending.is_empty() || (client.is_some() && !self.lookups.is_empty())
+    }
+
+    fn forget_missing_avatars(&mut self) {
+        let expired: Vec<_> = self
+            .avatars
+            .iter()
+            .filter(|(_, entry)| !matches!(entry, AvatarState::Found(_)))
+            .map(|(email, _)| email.clone())
+            .collect();
+        for email in expired {
+            self.avatars.pop(&email);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CommitDetails {
     state: Arc<Mutex<State>>,
+    client: Arc<RwLock<Option<Client>>>,
     signal: SlotSignal,
 }
 
-/// The one instance, so the account check can wake it.
 static DETAILS: OnceLock<CommitDetails> = OnceLock::new();
 
-/// Called when the GitHub account is ready: rows whose authors waited for
-/// it are drawn again, which looks them up.
+/// Wakes rows whose authors waited for sign-in.
 pub fn account_ready() {
     if let Some(details) = DETAILS.get() {
-        details.redraw();
+        let has_authors = {
+            let state = details.lock();
+            !state.lookups.is_empty() || !state.avatars.is_empty()
+        };
+        if has_authors {
+            details.redraw();
+        }
     }
 }
 
@@ -67,6 +168,7 @@ impl CommitDetails {
         DETAILS
             .get_or_init(|| Self {
                 state: Arc::default(),
+                client: Arc::default(),
                 signal: SlotSignal::default(),
             })
             .clone()
@@ -85,6 +187,13 @@ impl CommitDetails {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn latest_client(&self) -> Option<Client> {
+        self.client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn annotate(
         &self,
         context: &RepositoryViewContext,
@@ -93,64 +202,78 @@ impl CommitDetails {
     ) -> HistoryRowAnnotation {
         let workdir = context.repository.workdir();
         let id = commit.id.as_ref();
+        let key = (workdir.to_path_buf(), id.to_ascii_lowercase());
+        let now = Instant::now();
+        let app = context.window.state(cx).ok();
+        let repo_id = context.repository.repo_id();
         let mut state = self.lock();
         state
             .notifiers
-            .entry(context.window.id())
-            .or_insert_with(|| context.window.notifier());
-        if !state.repos.contains_key(workdir) {
-            let repos = context
-                .window
-                .state(cx)
-                .map(|app| {
-                    let mut repos: Vec<RepoRef> = Vec::new();
-                    for remote in github_remotes(&app, context.repository.repo_id()) {
-                        if !repos.contains(&remote.repo) {
-                            repos.push(remote.repo);
+            .get_or_insert(context.window.id(), || context.window.notifier());
+        if let Some(app) = app
+            && let Some(remotes) = app
+                .repos
+                .iter()
+                .find(|repo| repo.id == repo_id)
+                .and_then(|repo| repo.remotes.ready())
+        {
+            let cached = state.repos.get(workdir);
+            if cached.is_none_or(|cached| !Arc::ptr_eq(&cached.remotes, remotes)) {
+                let mut candidates = Vec::new();
+                for remote in github_remotes(&app, repo_id) {
+                    if !candidates.contains(&remote.repo) {
+                        candidates.push(remote.repo);
+                    }
+                }
+                let candidates = match cached {
+                    Some(cached) if *cached.candidates == candidates => cached.candidates.clone(),
+                    cached => {
+                        if cached.is_some() {
+                            state.forget_missing_avatars();
                         }
+                        Arc::new(candidates)
                     }
-                    repos
-                })
-                .unwrap_or_default();
-            state.repos.insert(workdir.to_path_buf(), repos);
-        }
-        let mut row = HistoryRowAnnotation::default();
-        let detail = state
-            .commits
-            .get(workdir)
-            .and_then(|commits| commits.get(id))
-            .cloned();
-        match detail {
-            Some(detail) => {
-                match state.avatars.get(&detail.email) {
-                    Some(Some(avatar)) => row = row.with_avatar(avatar.clone()),
-                    Some(None) => {}
-                    None => {
-                        state
-                            .lookups
-                            .entry(detail.email.clone())
-                            .or_insert_with(|| (workdir.to_path_buf(), id.to_string()));
-                    }
-                }
-                if let Some(body) = detail.body {
-                    row = row.with_detail(body);
-                }
-            }
-            None => {
-                state
-                    .pending
-                    .entry(workdir.to_path_buf())
-                    .or_default()
-                    .insert(id.to_string());
+                };
+                state.repos.put(
+                    key.0.clone(),
+                    Repos {
+                        remotes: remotes.clone(),
+                        candidates,
+                    },
+                );
             }
         }
         let client = crate::github::client(cx);
-        let work = !state.pending.is_empty() || (!state.lookups.is_empty() && client.is_some());
-        if work && !state.working {
+        {
+            let mut latest = self
+                .client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if client.as_ref().map(Client::session) != latest.as_ref().map(Client::session) {
+                *latest = client.clone();
+                state.avatars.clear();
+            }
+        }
+        let mut row = HistoryRowAnnotation::default();
+        match state.commits.get(&key).cloned() {
+            Some(DetailState::Ready { email, body }) => {
+                if let Some(avatar) = state.avatar(&email, &key, now) {
+                    row = row.with_avatar(avatar);
+                }
+                if let Some(body) = body {
+                    row = row.with_detail(body);
+                }
+            }
+            Some(detail) if !detail.retry_due(now) => {}
+            _ => {
+                state.pending.put(key, ());
+            }
+        }
+        if !state.working && state.has_work(client.as_ref()) {
             state.working = true;
             let details = self.clone();
             cx.background_executor()
-                .spawn(async move { details.work(client) })
+                .spawn(async move { details.work() })
                 .detach();
         }
         row
@@ -158,113 +281,176 @@ impl CommitDetails {
 
     fn redraw(&self) {
         self.signal.bump();
-        let notifiers: Vec<HostNotifier> = self.lock().notifiers.values().cloned().collect();
+        let notifiers: Vec<_> = self
+            .lock()
+            .notifiers
+            .iter()
+            .map(|(_, notifier)| notifier.clone())
+            .collect();
         for notifier in notifiers {
             notifier.notify(Slot::History);
         }
     }
 
-    /// Reads the commits rows asked for, then asks GitHub about their
-    /// authors, until nothing is left that it can do.
-    fn work(&self, client: Option<Client>) {
+    fn work(&self) {
+        let mut changed = false;
         loop {
-            let (pending, lookups, repos) = {
+            let mut pending: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            {
                 let mut state = self.lock();
-                let pending = std::mem::take(&mut state.pending);
-                let lookups = if client.is_some() {
-                    std::mem::take(&mut state.lookups)
-                } else {
-                    HashMap::new()
-                };
-                if pending.is_empty() && lookups.is_empty() {
-                    state.working = false;
-                    return;
+                let now = Instant::now();
+                while let Some((key, ())) = state.pending.pop_lru() {
+                    if state
+                        .commits
+                        .peek(&key)
+                        .is_none_or(|detail| detail.retry_due(now))
+                    {
+                        pending.entry(key.0).or_default().push(key.1);
+                    }
                 }
-                (pending, lookups, state.repos.clone())
-            };
+            }
             for (workdir, ids) in pending {
-                self.read(&workdir, ids);
+                for chunk in ids.chunks(COMMIT_BATCH) {
+                    self.read(&workdir, chunk);
+                    changed = true;
+                }
             }
-            if let Some(client) = &client {
-                self.look_up(client, lookups, &repos);
+            changed |= self.look_up();
+            let mut state = self.lock();
+            if !state.has_work(self.latest_client().as_ref()) {
+                state.working = false;
+                break;
             }
+        }
+        if changed {
             self.redraw();
         }
     }
 
-    fn read(&self, workdir: &Path, ids: HashSet<String>) {
-        let ids: Vec<String> = {
-            let state = self.lock();
-            let known = state.commits.get(workdir);
-            ids.into_iter()
-                .filter(|id| known.is_none_or(|known| !known.contains_key(id)))
-                .collect()
-        };
-        if ids.is_empty() {
-            return;
-        }
-        let details = crate::git::commit_details(workdir, &ids).unwrap_or_default();
-        let mut state = self.lock();
-        for detail in details {
-            if !state.avatars.contains_key(&detail.email)
-                && let Some(avatar) = noreply_avatar(&detail.email)
-            {
-                state.avatars.insert(detail.email.clone(), Some(avatar));
+    fn read(&self, workdir: &Path, ids: &[String]) {
+        let mut details: HashMap<_, _> = match crate::git::commit_details(workdir, ids) {
+            Ok(details) => details
+                .into_iter()
+                .map(|detail| (detail.id.clone(), detail))
+                .collect(),
+            Err(error) => {
+                log::debug!("Could not read commit details: {error}");
+                HashMap::new()
             }
-            state
-                .commits
-                .entry(workdir.to_path_buf())
-                .or_default()
-                .insert(
-                    detail.id,
-                    Detail {
+        };
+        let now = Instant::now();
+        let mut state = self.lock();
+        for id in ids {
+            let key = (workdir.to_path_buf(), id.clone());
+            let detail = match details.remove(id) {
+                Some(detail) => {
+                    state.avatar(&detail.email, &key, now);
+                    DetailState::Ready {
                         email: detail.email,
                         body: detail_line(&detail.body),
-                    },
-                );
+                    }
+                }
+                None => DetailState::Unavailable {
+                    retry_after: now + DETAIL_RETRY,
+                },
+            };
+            state.commits.put(key, detail);
         }
     }
 
-    /// Asks each workdir's repositories in turn about the authors' commits;
-    /// an author none of them has a commit of stays without a picture.
-    fn look_up(
-        &self,
-        client: &Client,
-        lookups: HashMap<String, (PathBuf, String)>,
-        repos: &HashMap<PathBuf, Vec<RepoRef>>,
-    ) {
+    fn look_up(&self) -> bool {
         let mut by_workdir: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
-        for (email, (workdir, id)) in lookups {
-            by_workdir.entry(workdir).or_default().push((email, id));
-        }
-        let mut avatars = HashMap::new();
-        for (workdir, mut left) in by_workdir {
-            for repo in repos.get(&workdir).into_iter().flatten() {
+        let client = {
+            let mut state = self.lock();
+            let Some(client) = self.latest_client() else {
+                return false;
+            };
+            let now = Instant::now();
+            while let Some((email, (workdir, id))) = state.lookups.pop_lru() {
+                if state
+                    .avatars
+                    .peek(&email)
+                    .is_none_or(|avatar| avatar.retry_due(now))
+                {
+                    by_workdir.entry(workdir).or_default().push((email, id));
+                }
+            }
+            client
+        };
+        let mut changed = false;
+        for (workdir, requested) in by_workdir {
+            let mut left = requested.clone();
+            let repos = self
+                .lock()
+                .repos
+                .peek(&workdir)
+                .map(|repos| repos.candidates.clone());
+            let Some(repos) = repos.filter(|repos| !repos.is_empty()) else {
+                continue;
+            };
+            let mut avatars = HashMap::new();
+            let mut errors = HashSet::new();
+            for repo in repos.iter() {
                 if left.is_empty() {
                     break;
                 }
                 let mut missing = Vec::new();
                 for chunk in left.chunks(AVATAR_BATCH) {
-                    let Ok(found) = lookup_avatars(client, repo, chunk) else {
-                        missing.extend_from_slice(chunk);
-                        continue;
-                    };
-                    for (lookup, result) in chunk.iter().zip(found) {
-                        match result {
-                            Lookup::Found(avatar) => {
-                                avatars.insert(lookup.0.clone(), avatar);
+                    match lookup_avatars(&client, repo, chunk) {
+                        Ok(mut found) => {
+                            for (email, id) in chunk {
+                                if let Some(avatar) = found.remove(email) {
+                                    avatars.insert(email.clone(), avatar);
+                                } else {
+                                    missing.push((email.clone(), id.clone()));
+                                }
                             }
-                            Lookup::NotOnGitHub => missing.push(lookup.clone()),
+                        }
+                        Err(_) => {
+                            errors.extend(chunk.iter().map(|(email, _)| email.clone()));
+                            missing.extend_from_slice(chunk);
                         }
                     }
                 }
                 left = missing;
             }
+            let mut state = self.lock();
+            if self.latest_client().as_ref().map(Client::session) != Some(client.session())
+                || state
+                    .repos
+                    .peek(&workdir)
+                    .is_none_or(|cached| !Arc::ptr_eq(&cached.candidates, &repos))
+            {
+                let now = Instant::now();
+                for (email, id) in requested {
+                    state.avatar(&email, &(workdir.clone(), id), now);
+                }
+                continue;
+            }
+            let now = Instant::now();
             for (email, _) in left {
-                avatars.insert(email, None);
+                if errors.contains(&email) {
+                    let retry = AvatarState::transient(state.avatars.peek(&email), now);
+                    state.avatars.put(email, retry);
+                } else {
+                    state
+                        .avatars
+                        .put(email, AvatarState::NotOnGitHub { checked_at: now });
+                }
+                changed = true;
+            }
+            for (email, avatar) in avatars {
+                state.avatars.put(
+                    email,
+                    avatar.map_or(
+                        AvatarState::NotOnGitHub { checked_at: now },
+                        AvatarState::Found,
+                    ),
+                );
+                changed = true;
             }
         }
-        self.lock().avatars.extend(avatars);
+        changed
     }
 }
 
@@ -286,55 +472,72 @@ fn detail_line(body: &str) -> Option<SharedString> {
 /// The avatar of a GitHub noreply address, which names its account.
 fn noreply_avatar(email: &str) -> Option<String> {
     let local = email.strip_suffix("@users.noreply.github.com")?;
-    match local.split_once('+') {
-        Some((id, _)) if id.bytes().all(|byte| byte.is_ascii_digit()) => Some(format!(
-            "https://avatars.githubusercontent.com/u/{id}?s=80&v=4"
-        )),
-        Some((_, login)) => Some(format!("https://github.com/{login}.png?size=80")),
-        None => Some(format!("https://github.com/{local}.png?size=80")),
+    let (id, username) = match local.split_once('+') {
+        Some((id, login)) if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) => {
+            (Some(id), login)
+        }
+        Some(_) => return None,
+        None => (None, local),
+    };
+    if !valid_username(username) {
+        return None;
     }
+    Some(match id {
+        Some(id) => format!("https://avatars.githubusercontent.com/u/{id}?s=48&v=4"),
+        None => format!("https://github.com/{username}.png?size=48"),
+    })
 }
 
-enum Lookup {
-    /// The commit's author, as GitHub matched them: their picture, or
-    /// `None` when the email belongs to no account.
-    Found(Option<String>),
-    /// GitHub does not have the commit (not pushed there).
-    NotOnGitHub,
+fn valid_username(username: &str) -> bool {
+    (1..=39).contains(&username.len())
+        && username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !username.starts_with('-')
+        && !username.ends_with('-')
+        && !username.contains("--")
 }
 
-/// Each commit's author picture, by asking GitHub about the commits.
+/// An absent entry means this repository does not have the commit. An entry
+/// without a URL means GitHub found the commit but did not match its author.
 fn lookup_avatars(
     client: &Client,
     repo: &RepoRef,
     commits: &[(String, String)],
-) -> crate::api::Result<Vec<Lookup>> {
+) -> crate::api::Result<HashMap<String, Option<String>>> {
     let fields: String = commits
         .iter()
         .enumerate()
-        .filter(|(_, (_, id))| id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|(_, (_, id))| is_oid(id))
         .map(|(index, (_, id))| {
             format!(
-                "c{index}: object(oid: \"{id}\") {{ ... on Commit {{ author {{ user {{ avatarUrl(size: 80) }} }} }} }} "
+                "c{index}: object(oid: \"{id}\") {{ ... on Commit {{ author {{ user {{ avatarUrl(size: 48) }} }} }} }} "
             )
         })
         .collect();
+    if fields.is_empty() {
+        return Ok(HashMap::new());
+    }
     let query = format!(
         "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
     );
     let data = client.query(&query, json!({ "owner": repo.owner, "name": repo.name }))?;
-    let repository = data.get("repository").cloned().unwrap_or(Value::Null);
-    Ok((0..commits.len())
-        .map(|index| match repository.get(format!("c{index}")) {
-            Some(Value::Object(commit)) => Lookup::Found(
-                commit
-                    .get("author")
-                    .and_then(|author| author.get("user"))
-                    .and_then(|user| user.get("avatarUrl"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            ),
-            _ => Lookup::NotOnGitHub,
+    let repository = data
+        .get("repository")
+        .and_then(Value::as_object)
+        .ok_or_else(|| crate::api::ApiError("GitHub did not return the repository".into()))?;
+    Ok(commits
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (email, _))| {
+            let commit = repository.get(&format!("c{index}"))?.as_object()?;
+            let avatar = commit
+                .get("author")
+                .and_then(|author| author.get("user"))
+                .and_then(|user| user.get("avatarUrl"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some((email.clone(), avatar))
         })
         .collect())
 }
@@ -347,13 +550,56 @@ mod tests {
     fn noreply_addresses_name_their_account() {
         assert_eq!(
             noreply_avatar("12345+octo@users.noreply.github.com").as_deref(),
-            Some("https://avatars.githubusercontent.com/u/12345?s=80&v=4")
+            Some("https://avatars.githubusercontent.com/u/12345?s=48&v=4")
         );
         assert_eq!(
             noreply_avatar("octo@users.noreply.github.com").as_deref(),
-            Some("https://github.com/octo.png?size=80")
+            Some("https://github.com/octo.png?size=48")
         );
+        for account in [
+            "",
+            "+octo",
+            "hi+octo",
+            "123+",
+            "123+bad--name",
+            "-bad",
+            "bad-",
+            "a/b",
+            "a.b",
+            "abc_123",
+        ] {
+            assert!(noreply_avatar(&format!("{account}@users.noreply.github.com")).is_none());
+        }
+        assert!(valid_username(&"a".repeat(39)));
+        assert!(!valid_username(&"a".repeat(40)));
         assert_eq!(noreply_avatar("me@example.com"), None);
+    }
+
+    #[test]
+    fn retries_respect_commit_tombstones_and_avatar_backoff() {
+        let now = Instant::now();
+        let unavailable = DetailState::Unavailable {
+            retry_after: now + DETAIL_RETRY,
+        };
+        assert!(!unavailable.retry_due(now));
+        assert!(unavailable.retry_due(now + DETAIL_RETRY));
+        let missing = AvatarState::NotOnGitHub { checked_at: now };
+        assert!(!missing.retry_due(now + DETAIL_RETRY));
+        assert!(missing.retry_due(now + MISSING_AVATAR_TTL));
+        let first = AvatarState::transient(None, now);
+        assert!(!first.retry_due(now));
+        assert!(first.retry_due(now + Duration::from_secs(15)));
+        let second = AvatarState::transient(Some(&first), now);
+        assert!(!second.retry_due(now + Duration::from_secs(15)));
+        assert!(second.retry_due(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn invalid_avatar_ids_do_not_make_a_network_request() {
+        let client = Client::new(crate::auth::SecretToken::new("test".into()));
+        let repo = RepoRef::new("owner", "repo");
+        let commits = [("email".into(), "not an oid".into())];
+        assert!(lookup_avatars(&client, &repo, &commits).unwrap().is_empty());
     }
 
     #[test]

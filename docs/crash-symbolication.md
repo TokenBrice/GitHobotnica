@@ -13,7 +13,7 @@ produced it.
   fails the build if the result is empty.
 - [`scripts/symbolicate-minidump.sh`](../scripts/symbolicate-minidump.sh) resolves a
   minidump against the published store.
-- [`.github/workflows/build-release-artifacts.yml`](../.github/workflows/build-release-artifacts.yml)
+- Upstream [`.github/workflows/build-release-artifacts.yml`](https://github.com/Auto-Explore/GitComet/blob/dev/.github/workflows/build-release-artifacts.yml)
   runs all of it per release.
 
 ## The Two Kinds of Crash Report

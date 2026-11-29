@@ -779,8 +779,9 @@ pub(crate) fn open_settings_window(cx: &mut App) {
         cx,
     );
     let ui_scale_percent = ui_scale.percent;
-    cx.open_window(
-        settings_window_options_for_scale(bounds, ui_scale_percent),
+    let is_wayland = cfg!(target_os = "linux") && cx.compositor_name() == "Wayland";
+    if let Err(error) = cx.open_window(
+        settings_window_options_for_scale(bounds, ui_scale_percent, is_wayland),
         move |window, cx| {
             ui_scale::apply_to_window(window, ui_scale_percent);
             window.on_window_should_close(cx, |window, cx| {
@@ -789,8 +790,23 @@ pub(crate) fn open_settings_window(cx: &mut App) {
             });
             cx.new(|cx| SettingsWindowView::new(window, cx))
         },
-    )
-    .expect("failed to open settings window");
+    ) {
+        let message = format!("Could not open Settings: {error:#}");
+        log::error!("{message}");
+        let active_window = cx.active_window();
+        cx.defer(move |cx| {
+            if let Some(handle) = active_window
+                .into_iter()
+                .chain(cx.windows())
+                .find_map(|window| window.downcast::<GitCometView>())
+            {
+                let _ = handle.update(cx, |view, _window, cx| {
+                    view.push_toast(components::ToastKind::Error, message, cx);
+                });
+            }
+        });
+        return;
+    }
 
     cx.activate(true);
 }
@@ -883,14 +899,35 @@ fn settings_window_default_size_for_percent(percent: u32) -> gpui::Size<Pixels> 
 
 #[cfg(test)]
 fn settings_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
-    settings_window_options_for_scale(bounds, ui_scale::DEFAULT_UI_SCALE_PERCENT)
+    settings_window_options_for_scale(bounds, ui_scale::DEFAULT_UI_SCALE_PERCENT, false)
+}
+
+#[cfg(test)]
+#[test]
+fn settings_window_is_nonmodal_floating_on_wayland() {
+    let bounds = Bounds::default();
+    let scale = ui_scale::DEFAULT_UI_SCALE_PERCENT;
+    assert_eq!(
+        settings_window_options_for_scale(bounds, scale, true).kind,
+        gpui::WindowKind::Floating
+    );
+    assert_eq!(
+        settings_window_options(bounds).kind,
+        gpui::WindowKind::Normal
+    );
 }
 
 fn settings_window_options_for_scale(
     bounds: Bounds<Pixels>,
     ui_scale_percent: u32,
+    is_wayland: bool,
 ) -> WindowOptions {
     crate::app::with_main_window_background(WindowOptions {
+        kind: if is_wayland {
+            gpui::WindowKind::Floating
+        } else {
+            gpui::WindowKind::Normal
+        },
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(settings_window_min_size_for_percent(ui_scale_percent)),
         titlebar: Some(settings_window_titlebar_options()),

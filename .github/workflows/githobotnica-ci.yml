@@ -1,0 +1,50 @@
+name: GitHobotnica CI
+
+on:
+  push:
+    branches: [githobotnica]
+  pull_request:
+    branches: [githobotnica]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: githobotnica-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang jq pkg-config libfontconfig1-dev libfreetype6-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - uses: ./.github/actions/setup-mold
+      - name: Install the repository Rust toolchain
+        run: rustup show active-toolchain
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Check Rust source size
+        run: bash scripts/check-rust-source-size.sh
+      - name: Check product identity literals
+        run: python3 scripts/ci/identity_literals.py
+      - name: Check crate boundaries
+        run: python3 scripts/ci/boundaries.py
+      - name: Check documentation links
+        run: python3 scripts/ci/doc_links.py
+      - name: Check open-source licences
+        run: bash scripts/generate-open-source-licenses.sh --check
+      - name: Clippy
+        run: cargo clippy --locked -p githobotnica -p githobotnica-github --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked -p githobotnica -p githobotnica-github
+      - name: Build
+        run: cargo build --locked -p githobotnica

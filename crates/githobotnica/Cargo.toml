@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 gitcomet-app = { workspace = true, features = ["ui-gpui", "gix"] }
 gitcomet-core = { workspace = true }
-githobotnica-github = { path = "../githobotnica-github" }
+githobotnica-github = { workspace = true }
 rustfs-mimalloc = { workspace = true }
 
 [[bin]]

@@ -10,10 +10,23 @@ Copyright (C) 2026 the GitHobotnica contributors
 GitHobotnica is a modified version of GitComet. Modified in November 2026 to
 add GitHub pull requests, reviews, checks and issues: crates/githobotnica and
 crates/githobotnica-github, plus the workspace manifest entries that build
-them. Also modified in November 2026 so History rows can show an author's
-picture and more of a commit's message, supplied by extensions:
-crates/gitcomet-extension-api/src/annotations.rs,
-crates/gitcomet-ui-gpui/src/view/panes/history/annotations.rs and
-crates/gitcomet-ui-gpui/src/view/rows/history_canvas.rs.
+them. Also modified in November 2026 to:
+- Let extensions draw History author pictures and commit message details
+  without overwriting merge/stash nodes, with pixel-snapped discs and
+  author-run collapsing: crates/gitcomet-extension-api/src/annotations.rs,
+  crates/gitcomet-ui-gpui/src/view/panes/history/annotations.rs,
+  crates/gitcomet-ui-gpui/src/view/rows/history_canvas.rs and
+  crates/gitcomet-ui-gpui/src/view/rows/history_canvas/annotation_paint.rs.
+- Improve Linux/Wayland/Hyprland compatibility and reliability (compositor-native
+  tiling window chrome, ASCII HTTP User-Agent, non-panicking floating Settings
+  window, Wayland PRIMARY selection in the embedded terminal, off-thread external
+  opener checks, stale desktop-entry repair, and distinct repo_monitor watch
+  diagnostics): crates/gitcomet-ui-kit/src/linux_gui_env.rs,
+  crates/gitcomet-ui-kit/src/window_chrome/{mod.rs,controls.rs,tests.rs},
+  crates/gitcomet-ui-gpui/Cargo.toml,
+  crates/gitcomet-ui-gpui/src/http.rs,
+  crates/gitcomet-ui-gpui/src/view/{settings_window/mod.rs,platform_open.rs,linux_desktop_integration.rs},
+  crates/gitcomet-ui-terminal/src/viewport.rs, and
+  crates/gitcomet-state/src/store/repo_monitor{,.rs,/monitor.rs,/native_watcher.rs,/plan.rs}.
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

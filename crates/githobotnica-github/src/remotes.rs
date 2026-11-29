@@ -24,6 +24,9 @@ pub fn github_remotes(state: &AppState, repo_id: RepoId) -> Vec<GitHubRemote> {
     let mut found: Vec<GitHubRemote> = remotes
         .iter()
         .filter_map(|remote| {
+            if remote.name.starts_with('-') {
+                return None;
+            }
             let repo = parse_github_url(remote.url.as_deref()?)?;
             let default_branch = remote.default_branch.as_ref().map(|branch| {
                 branch
@@ -54,13 +57,27 @@ fn rank(remote: &str) -> u8 {
 /// The GitHub repository a remote URL names: HTTPS, SSH, scp-like
 /// (`git@github.com:owner/repo.git`) and `git://` forms.
 pub fn parse_github_url(url: &str) -> Option<RepoRef> {
-    let url = url.trim();
+    let url = url.trim().split(['?', '#']).next()?;
+    if url
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'\\')
+    {
+        return None;
+    }
     let path = match url.split_once("://") {
-        Some((_, rest)) => {
-            let (authority, path) = rest.split_once('/')?;
-            let host = authority.rsplit('@').next()?;
-            let host = host.split(':').next()?;
-            is_github_host(host).then_some(path)?
+        Some((scheme, rest)) => {
+            if !matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "https" | "http" | "ssh" | "git" | "git+ssh"
+            ) {
+                return None;
+            }
+            // Validate the authority without letting URL path normalization hide traversal.
+            let parsed = url::Url::parse(url).ok()?;
+            if !is_github_host(parsed.host_str()?) {
+                return None;
+            }
+            rest.split_once('/')?.1
         }
         None => {
             // scp-like: [user@]host:path
@@ -69,12 +86,21 @@ pub fn parse_github_url(url: &str) -> Option<RepoRef> {
             is_github_host(host).then_some(path)?
         }
     };
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = path.split('/');
-    let owner = parts.next()?;
-    let name = parts.next()?;
-    if parts.next().is_some() || owner.is_empty() || name.is_empty() {
+    let (owner, name) = path.trim_matches('/').split_once('/')?;
+    let name = match name.get(name.len().saturating_sub(4)..) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".git") => &name[..name.len() - 4],
+        _ => name,
+    };
+    if owner.is_empty()
+        || !owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        || name.is_empty()
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
         return None;
     }
     Some(RepoRef::new(owner, name))
@@ -107,6 +133,8 @@ mod tests {
             "ssh://git@github.com/octo/hello.git",
             "ssh://git@ssh.github.com:443/octo/hello.git",
             "git://github.com/octo/hello.git",
+            "git+ssh://git@github.com/octo/hello.GiT?query#fragment",
+            "git@github.com:octo/hello.GIT#fragment",
         ] {
             assert_eq!(parsed(url).as_deref(), Some("octo/hello"), "{url}");
         }
@@ -120,6 +148,15 @@ mod tests {
             "https://github.com/octo",
             "https://github.com/octo/hello/tree/main",
             "/home/me/src/hello",
+            "ftp://github.com/octo/hello",
+            "https://github.com:invalid/octo/hello",
+            "https://github.com/octo/..",
+            "git@github.com:octo/.git",
+            "git@github.com:octo/..git",
+            "https://github.com/octo/../hello",
+            "https://github.com/oct_o/hello",
+            "https://github.com/octo/hello%2Fworld",
+            "https://github.com/octo/hello\\world",
         ] {
             assert_eq!(parsed(url), None, "{url}");
         }

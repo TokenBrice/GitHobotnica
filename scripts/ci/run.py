@@ -44,16 +44,17 @@ PURE_BATCHES = {
     "gitcomet-core": ("conflict_session::", "text_search::", "text_format::", "word_diff::"),
     UI: ("view::history_graph::walk::tests::",),
 }
-# The example product builds alone, so it never relies on (or leaks) the
-# workspace's feature unification: it enables the application's GUI, which the
-# headless workspace context must not inherit.
+# Downstream products enable the application's GUI. Build them in separate
+# contexts so feature unification keeps the application headless in workspace.
 EXAMPLE_PACKAGES = ("gitcomet-extension-example", "gitcomet-extension-example-app")
+GITHOBOTNICA_PACKAGES = ("githobotnica", "githobotnica-github")
 CONTEXTS = {
     # `gitcomet-ui-gpui?/default` gives the UI host its own default features
     # back. The `?` keeps the application crates headless: without it the same
     # switch also turns on their optional UI host dependency, with no runtime
     # feature to use it.
-    "workspace": ["--workspace", *(arg for package in EXAMPLE_PACKAGES for arg in ("--exclude", package)),
+    "workspace": ["--workspace",
+                  *(arg for package in (*EXAMPLE_PACKAGES, *GITHOBOTNICA_PACKAGES) for arg in ("--exclude", package)),
                   "--no-default-features", "--features", "gix,gitcomet-ui-gpui?/default"],
     "core": ["-p", "gitcomet-core"],
     "diagrams": ["-p", "gitcomet-diagrams"],
@@ -64,6 +65,7 @@ CONTEXTS = {
     "app-gui": ["-p", "gitcomet", "-p", "gitcomet-app"],
     "ui": ["-p", UI],
     "example": [arg for package in EXAMPLE_PACKAGES for arg in ("-p", package)],
+    "githobotnica": [arg for package in GITHOBOTNICA_PACKAGES for arg in ("-p", package)],
 }
 DISPLAY_PROFILES = {
     "x11-gnome": (":99", "", "x11", "GNOME"),

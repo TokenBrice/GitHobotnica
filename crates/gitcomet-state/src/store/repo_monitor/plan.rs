@@ -21,10 +21,57 @@ pub(super) struct WatchPlan {
     pub worktree_dirs: FxHashSet<PathBuf>,
     pub boundaries: Vec<PathBuf>,
     pub skipped: Option<usize>,
-    pub git_dirs_skipped: bool,
+    pub git_dir_limit: Option<usize>,
     pub failures: usize,
+    pub first_failure: Option<(WatchFailureCause, notify::Error)>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WatchFailureCause {
+    DirectoryAccess,
+    NativeLimit,
+    Registration,
+}
+
+impl WatchFailureCause {
+    pub fn registration(error: &notify::Error) -> Self {
+        match &error.kind {
+            notify::ErrorKind::MaxFilesWatch => Self::NativeLimit,
+            notify::ErrorKind::Io(error) => {
+                if cfg!(target_os = "linux")
+                    && (error.kind() == std::io::ErrorKind::StorageFull
+                        || error.raw_os_error().is_some_and(|code| {
+                            gitcomet_core::error::Error::from(std::io::Error::from_raw_os_error(
+                                code,
+                            ))
+                            .is_file_descriptor_exhaustion()
+                        }))
+                {
+                    Self::NativeLimit
+                } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    Self::DirectoryAccess
+                } else {
+                    Self::Registration
+                }
+            }
+            _ => Self::Registration,
+        }
+    }
+}
+
 impl WatchPlan {
+    pub fn record_failure(&mut self, cause: WatchFailureCause, error: notify::Error) {
+        self.failures += 1;
+        self.first_failure.get_or_insert((cause, error));
+    }
+
+    fn record_directory_error(&mut self, path: &Path, error: std::io::Error) {
+        self.record_failure(
+            WatchFailureCause::DirectoryAccess,
+            notify::Error::io(error).add_path(path.to_path_buf()),
+        );
+    }
+
     #[cfg(test)]
     pub fn walk(
         &mut self,
@@ -96,7 +143,7 @@ impl WatchPlan {
                 if worktree {
                     self.skipped = Some(count + 1);
                 } else {
-                    self.git_dirs_skipped = true;
+                    self.git_dir_limit = Some(limit);
                 }
                 break;
             }
@@ -108,8 +155,11 @@ impl WatchPlan {
             } else {
                 self.discovery_work.metadata_visits += 1;
             }
-            if visit(&dir).is_err() {
-                self.failures += 1;
+            if let Err(error) = visit(&dir) {
+                self.record_failure(
+                    WatchFailureCause::registration(&error),
+                    error.add_path(dir.clone()),
+                );
             }
             self.dirs.insert(dir.clone());
             if worktree {
@@ -139,16 +189,16 @@ impl WatchPlan {
                                 match entry.file_type() {
                                     Ok(kind) if kind.is_dir() => children.push(entry.path()),
                                     Ok(_) => {}
-                                    Err(_) => self.failures += 1,
+                                    Err(error) => self.record_directory_error(&entry.path(), error),
                                 }
                             }
-                            Err(_) => self.failures += 1,
+                            Err(error) => self.record_directory_error(&dir, error),
                         }
                     }
                     children.sort(); // Stable BFS boundaries for native exclusion priority.
                     pending.extend(children);
                 }
-                Err(_) => self.failures += 1,
+                Err(error) => self.record_directory_error(&dir, error),
             }
         }
         keep_going()
@@ -162,17 +212,23 @@ impl WatchPlan {
     ) -> WatchSetupOutcome {
         if rules.failed {
             WatchSetupOutcome::PolicyFailed
+        } else if let Some((cause, _)) = &self.first_failure
+            && let Some(outcome) = WatchSetupOutcome::diagnosed_failure(*cause)
+        {
+            outcome
         } else if mode == WatchMode::Shallow
             && let Some(dir_count) = self.skipped
         {
             WatchSetupOutcome::WorktreeSubdirsSkipped { dir_count }
+        } else if mode == WatchMode::Shallow
+            && let Some(limit) = self.git_dir_limit
+        {
+            WatchSetupOutcome::MetadataBudgetReached { limit }
         } else {
             // Recursive root watches cover directories beyond the discovery
             // budget. Only per-directory watches lose coverage at that limit.
             WatchSetupOutcome::Watching {
-                failed_dirs: self.failures
-                    + usize::from(mode == WatchMode::Shallow && self.git_dirs_skipped)
-                    + usize::from(inputs.info.discovery_incomplete),
+                failed_dirs: self.failures + usize::from(inputs.info.discovery_incomplete),
             }
         }
     }

@@ -3,10 +3,11 @@
 //! gutter, or commenting on a selection, opens a comment box there: it posts
 //! a single comment or adds one to the pending review.
 
-use crate::api::{DraftComment, RepoRef, ReviewThread, login};
-use crate::git::PullCommits;
+use crate::api::{Client, DraftComment, ReviewThread, login};
+use crate::git::{PullCommits, PullRevision};
 use crate::github::{github, spawn_work};
 use crate::pull_detail::PullDetailView;
+use crate::remotes::GitHubRemote;
 use crate::ui;
 use crate::util::ago;
 use gitcomet_core::domain::{CommitId, DiffTarget};
@@ -77,11 +78,11 @@ enum Stage {
 
 pub struct FilesView {
     context: RepositoryViewContext,
-    repo: RepoRef,
+    remote: GitHubRemote,
     number: u64,
-    base: String,
-    /// Where the base was, for when its branch is gone.
-    base_oid: String,
+    revision: PullRevision,
+    request: u64,
+    session: Option<u64>,
     stage: Stage,
     list: Option<FileList>,
     pane: Option<DiffPane>,
@@ -100,20 +101,20 @@ pub struct FilesView {
 impl FilesView {
     pub fn new(
         context: RepositoryViewContext,
-        repo: RepoRef,
+        remote: GitHubRemote,
         number: u64,
-        base: String,
-        base_oid: String,
+        revision: PullRevision,
         threads: Vec<ReviewThread>,
         owner: WeakEntity<PullDetailView>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
             context,
-            repo,
+            remote,
             number,
-            base,
-            base_oid,
+            revision,
+            request: 0,
+            session: crate::util::auth_session(github(cx).read(cx)),
             stage: Stage::Fetching,
             list: None,
             pane: None,
@@ -139,36 +140,69 @@ impl FilesView {
         }
     }
 
-    pub fn pending_comments(&self) -> Vec<DraftComment> {
+    pub fn pending_comments(&self) -> Vec<(u64, DraftComment)> {
         self.pending
             .iter()
-            .map(|(_, comment, _)| comment.clone())
+            .map(|(id, comment, _)| (*id, comment.clone()))
             .collect()
     }
 
-    pub fn clear_pending(&mut self, cx: &mut Context<Self>) {
-        self.pending.clear();
+    pub fn clear_pending(&mut self, submitted: &[u64], cx: &mut Context<Self>) {
+        self.pending.retain(|(id, _, _)| !submitted.contains(id));
+        self.mark_files(cx);
         self.refresh_pane(cx);
         cx.notify();
     }
 
+    pub fn set_pull(
+        &mut self,
+        revision: PullRevision,
+        threads: Vec<ReviewThread>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.revision.head_oid != revision.head_oid
+            || self.revision.base_oid != revision.base_oid;
+        self.revision = revision;
+        if changed {
+            // Draft line numbers refer to the previous comparison.
+            self.drafts.clear();
+            self.pending.clear();
+            self.current_path = None;
+            self.list = None;
+            self.pane = None;
+            self.fetch(cx);
+        }
+        self.set_threads(threads, cx);
+    }
+
+    fn client(&self, cx: &mut App) -> Option<Client> {
+        github(cx)
+            .read(cx)
+            .client()
+            .filter(|client| Some(client.session()) == self.session)
+    }
+
     fn fetch(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = github(cx).read(cx).client() else {
+        self.request += 1;
+        let request = self.request;
+        let Some(client) = self.client(cx) else {
             self.stage = Stage::Failed("Not signed in to GitHub.".into());
+            cx.notify();
             return;
         };
         self.stage = Stage::Fetching;
         cx.notify();
         let workdir = self.context.repository.workdir().to_path_buf();
-        let repo = self.repo.clone();
+        let remote = self.remote.clone();
         let number = self.number;
-        let base = self.base.clone();
-        let base_oid = self.base_oid.clone();
-        let token = client.token().to_string();
+        let revision = self.revision.clone();
         spawn_work(
             cx,
-            move || crate::git::fetch_pull(&workdir, &repo, number, &base, &base_oid, &token),
-            |this, result, cx| {
+            move || crate::git::fetch_pull(&workdir, &remote, number, &revision, client.token()),
+            move |this, result, cx| {
+                if this.request != request || this.client(cx).is_none() {
+                    return;
+                }
                 match result {
                     Ok(commits) => this.fetched(commits, cx),
                     Err(error) => this.stage = Stage::Failed(error.into()),
@@ -464,6 +498,9 @@ impl FilesView {
 
     /// Adds a draft to the pending review.
     fn add_pending(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) {
+        if self.head().is_none() || !self.drafts.iter().any(|(draft, _, _)| *draft == id) {
+            return;
+        }
         self.drafts.retain(|(draft, _, _)| *draft != id);
         let owner = cx.weak_entity();
         let window = self.context.window.clone();
@@ -483,14 +520,14 @@ impl FilesView {
     }
 
     /// Posts a draft as a single comment, outside any review.
-    fn send_single(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) {
-        let (Some(client), Some(head)) = (
-            github(cx).read(cx).client(),
-            self.head().map(str::to_string),
-        ) else {
-            return;
+    fn send_single(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) -> bool {
+        if !self.drafts.iter().any(|(draft, _, _)| *draft == id) {
+            return false;
+        }
+        let (Some(client), Some(head)) = (self.client(cx), self.head().map(str::to_string)) else {
+            return false;
         };
-        let repo = self.repo.clone();
+        let repo = self.remote.repo.clone();
         let number = self.number;
         spawn_work(
             cx,
@@ -509,15 +546,14 @@ impl FilesView {
                 }
             },
         );
+        true
     }
 
-    fn reply(&mut self, thread: &ReviewThread, body: String, cx: &mut Context<Self>) {
-        let (Some(client), Some(comment_id)) =
-            (github(cx).read(cx).client(), thread.first_comment_id())
-        else {
-            return;
+    fn reply(&mut self, thread: &ReviewThread, body: String, cx: &mut Context<Self>) -> bool {
+        let (Some(client), Some(comment_id)) = (self.client(cx), thread.first_comment_id()) else {
+            return false;
         };
-        let repo = self.repo.clone();
+        let repo = self.remote.repo.clone();
         let number = self.number;
         let thread_id = thread.id.clone();
         spawn_work(
@@ -532,11 +568,12 @@ impl FilesView {
                 )
             },
         );
+        true
     }
 
-    fn resolve(&mut self, thread: &ReviewThread, resolved: bool, cx: &mut Context<Self>) {
-        let Some(client) = github(cx).read(cx).client() else {
-            return;
+    fn resolve(&mut self, thread: &ReviewThread, resolved: bool, cx: &mut Context<Self>) -> bool {
+        let Some(client) = self.client(cx) else {
+            return false;
         };
         let thread_id = thread.id.clone();
         let id = thread_id.clone();
@@ -552,6 +589,7 @@ impl FilesView {
                 )
             },
         );
+        true
     }
 
     fn thread_done(
@@ -570,7 +608,9 @@ impl FilesView {
     }
 
     fn reload_owner(&self, cx: &mut Context<Self>) {
-        let _ = self.owner.update(cx, |detail, cx| detail.reload(false, cx));
+        if self.client(cx).is_some() {
+            let _ = self.owner.update(cx, |detail, cx| detail.reload(false, cx));
+        }
     }
 
     fn outdated(&self) -> usize {
@@ -769,9 +809,17 @@ impl ThreadView {
         self.error = None;
         cx.notify();
         let thread = self.thread.clone();
-        let _ = self
+        if !self
             .owner
-            .update(cx, |files, cx| files.reply(&thread, body, cx));
+            .update(cx, |files, cx| files.reply(&thread, body, cx))
+            .unwrap_or(false)
+        {
+            self.finished(
+                Err("This thread is no longer available for replies.".into()),
+                false,
+                cx,
+            );
+        }
     }
 
     fn toggle_resolved(&mut self, cx: &mut Context<Self>) {
@@ -783,9 +831,13 @@ impl ThreadView {
         cx.notify();
         let thread = self.thread.clone();
         let resolved = !thread.is_resolved;
-        let _ = self
+        if !self
             .owner
-            .update(cx, |files, cx| files.resolve(&thread, resolved, cx));
+            .update(cx, |files, cx| files.resolve(&thread, resolved, cx))
+            .unwrap_or(false)
+        {
+            self.finished(Err("This thread is no longer available.".into()), false, cx);
+        }
     }
 }
 
@@ -960,6 +1012,9 @@ impl Render for DraftView {
                         )
                         .disabled(self.busy)
                         .on_click(theme, cx, |this, _, _, cx| {
+                            if this.busy {
+                                return;
+                            }
                             let Some(body) = this.body(cx) else {
                                 return;
                             };
@@ -967,9 +1022,16 @@ impl Render for DraftView {
                             this.error = None;
                             cx.notify();
                             let (id, comment) = (this.id, this.anchor.draft(body));
-                            let _ = this
+                            if !this
                                 .owner
-                                .update(cx, |files, cx| files.send_single(id, comment, cx));
+                                .update(cx, |files, cx| files.send_single(id, comment, cx))
+                                .unwrap_or(false)
+                            {
+                                this.failed(
+                                    "This comment's comparison is no longer available.".into(),
+                                    cx,
+                                );
+                            }
                         }),
                     )
                     .child(
@@ -980,6 +1042,9 @@ impl Render for DraftView {
                         .style(ButtonStyle::Filled)
                         .disabled(self.busy)
                         .on_click(theme, cx, |this, _, _, cx| {
+                            if this.busy {
+                                return;
+                            }
                             let Some(body) = this.body(cx) else {
                                 return;
                             };
