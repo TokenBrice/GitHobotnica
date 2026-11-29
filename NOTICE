@@ -32,5 +32,14 @@ performance across the following inherited crates and files:
 - crates/gitcomet-ui-kit/src/{appearance.rs,components/{mod.rs,picker_prompt.rs,repository_badge.rs},lib.rs,linux_gui_env.rs,text_input.rs,text_input/configuration.rs,text_input/state.rs,text_input/tests/focus_events.rs,theme.rs,theme/contrast.rs,theme/tests.rs,window_chrome/controls.rs,window_chrome/mod.rs,window_chrome/tests.rs}
 - crates/gitcomet-ui-terminal/src/viewport.rs
 
+Modified on November 29, 2026 to support bidirectional repository handoff and
+draft delivery with Hobotnica:
+
+- crates/gitcomet-app/src/{browser_instance.rs,browser_instance/tests.rs,cli.rs,cli/tests.rs,launch.rs,lib.rs}
+- crates/gitcomet-extension-api/src/{hobotnica.rs,lib.rs,lifecycle.rs}
+- crates/gitcomet-ui-gpui/src/{lib.rs,app/{launch.rs,routing.rs,tests.rs,windows.rs}}
+- crates/gitcomet-ui-gpui/src/view/{extension_host.rs,gitcomet_view.rs,mod_helpers/mod.rs,repo_open.rs,state_apply.rs}
+- crates/gitcomet-ui-gpui/src/view/panels/popover/{context_menu.rs,context_menu/{commit.rs,diff_hunk.rs,file_history_commit.rs,history_refs.rs}}
+
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

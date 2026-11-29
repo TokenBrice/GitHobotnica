@@ -204,16 +204,18 @@ pub(super) fn model(
     repo_id: RepoId,
     commit_id: &CommitId,
     refs: &CommitMenuRefs,
+    cx: &gpui::App,
 ) -> ContextMenuModel {
-    model_with_header(this, repo_id, commit_id, refs, true)
+    model_with_header(this, repo_id, commit_id, refs, cx, true)
 }
 
 pub(super) fn action_items(
     this: &PopoverHost,
     repo_id: RepoId,
     commit_id: &CommitId,
+    cx: &gpui::App,
 ) -> ContextMenuModel {
-    model_with_header(this, repo_id, commit_id, &CommitMenuRefs::All, false)
+    model_with_header(this, repo_id, commit_id, &CommitMenuRefs::All, cx, false)
 }
 
 fn model_with_header(
@@ -221,6 +223,7 @@ fn model_with_header(
     repo_id: RepoId,
     commit_id: &CommitId,
     refs: &CommitMenuRefs,
+    cx: &gpui::App,
     include_header: bool,
 ) -> ContextMenuModel {
     let sha = commit_id.as_ref().to_string();
@@ -435,6 +438,11 @@ fn model_with_header(
         comparison_mark
             .as_ref()
             .map(|mark| (&mark.commit_id, mark.label.as_str())),
+    ));
+    items.extend(this.review_context_entries(
+        repo_id,
+        gitcomet_extension_api::ReviewContext::Commit(commit_id.clone()),
+        cx,
     ));
     items.extend(super::ref_menu::entries(
         this,

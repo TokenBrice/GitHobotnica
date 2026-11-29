@@ -485,6 +485,7 @@ fn review_regression_startup_routing_does_not_depend_on_native_focus(
                 BrowserOpenRequest {
                     path: Some(path.clone()),
                     target: BrowserOpenTarget::ExistingWindow,
+                    ..Default::default()
                 },
                 Some(preferred.window_id()),
             );
@@ -498,6 +499,7 @@ fn review_regression_startup_routing_does_not_depend_on_native_focus(
                 BrowserOpenRequest {
                     path: Some(path.clone()),
                     target: BrowserOpenTarget::ExistingWindow,
+                    ..Default::default()
                 },
                 Some(fallback.window_id()),
             );
@@ -1188,6 +1190,7 @@ fn review_regression_forwarded_opens_activate_the_application_after_routing(
                 BrowserOpenRequest {
                     path: path.clone(),
                     target,
+                    ..Default::default()
                 },
                 preferred_window,
                 |app, ignoring_other_apps| {
@@ -1377,6 +1380,7 @@ fn check_provisional_drop_window_locality(cx: &mut gpui::TestAppContext, succeed
                     BrowserOpenRequest {
                         path: Some(dropped.clone()),
                         target: BrowserOpenTarget::ExistingWindow,
+                        ..Default::default()
                     },
                     Some(window),
                 );
@@ -1492,6 +1496,7 @@ fn review_regression_pending_new_window_opens_allow_the_same_repository(
                 BrowserOpenRequest {
                     path: Some(path.clone()),
                     target: BrowserOpenTarget::NewWindow,
+                    ..Default::default()
                 },
             );
         }
@@ -1529,6 +1534,7 @@ fn review_regression_confirmed_failed_open_releases_pending_path(cx: &mut gpui::
             BrowserOpenRequest {
                 path: Some(path.clone()),
                 target: BrowserOpenTarget::ExistingWindow,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -1603,6 +1609,7 @@ fn review_regression_confirmed_existing_window_open_waits_for_git_recovery(
             BrowserOpenRequest {
                 path: Some(path.clone()),
                 target: BrowserOpenTarget::ExistingWindow,
+                ..Default::default()
             },
         );
     });
@@ -1699,6 +1706,7 @@ fn review_regression_lifecycle_cold_start_activates_a_requested_inactive_saved_t
             BrowserOpenRequest {
                 path: Some(requested.clone()),
                 target: BrowserOpenTarget::ExistingWindow,
+                ..Default::default()
             },
         );
         (window, owner.view.upgrade().expect("restoring window view"))
@@ -4008,4 +4016,56 @@ fn zooming_a_plain_window_redraws_it(cx: &mut gpui::TestAppContext) {
         })
         .unwrap();
     assert!(renders.get() > before, "the zoomed window must redraw");
+}
+
+#[gpui::test]
+fn no_focus_forward_selects_the_existing_repository_window_without_raising_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let backend: Arc<dyn GitBackend> = Arc::new(TestBackend);
+    cx.update(|app| {
+        crate::workspaces::initialize_for_test(app, Vec::new());
+        let path = std::env::temp_dir().join("gitcomet-handoff-background");
+        let background = open_gitcomet_window(
+            app,
+            Arc::clone(&backend),
+            &normal_launch_config_with_initial_repository(path.clone(), None),
+        );
+        let foreground =
+            open_gitcomet_window(app, Arc::clone(&backend), &normal_empty_launch_config(None));
+        activate_gitcomet_window(app, foreground.into());
+        assert_ne!(background.window_id(), foreground.window_id());
+        assert_eq!(
+            app.active_window().unwrap().window_id(),
+            foreground.window_id()
+        );
+
+        handle_browser_open_request_and_activate(
+            app,
+            Arc::clone(&backend),
+            BrowserOpenRequest {
+                path: Some(path.clone()),
+                target: BrowserOpenTarget::NewWindow,
+                no_focus: true,
+                handoff: crate::RepositoryHandoff {
+                    thread_id: Some("thread-7".into()),
+                    ..Default::default()
+                },
+            },
+            None,
+            |_, _| panic!("no-focus request tried to activate the application"),
+        );
+        assert_eq!(live_normal_windows(app).len(), 2);
+        assert_eq!(
+            app.active_window().unwrap().window_id(),
+            foreground.window_id()
+        );
+        assert_eq!(
+            find_normal_gitcomet_window_for_repo(app, &path)
+                .unwrap()
+                .handle
+                .window_id(),
+            background.window_id()
+        );
+    });
 }

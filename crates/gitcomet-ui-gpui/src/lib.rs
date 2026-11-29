@@ -44,6 +44,7 @@ pub use app::{
 };
 pub use app::{FocusedDiffConfig, FocusedDiffInput, run_focused_diff};
 pub use assets::{BRAND_ASSETS, GitCometAssets};
+pub use gitcomet_extension_api::RepositoryHandoff;
 pub use launch_guard::UiLaunchError;
 pub use view::StartupCrashReport;
 

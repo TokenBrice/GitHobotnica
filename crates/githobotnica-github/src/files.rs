@@ -215,6 +215,7 @@ pub struct FilesView {
     number: u64,
     pull_id: String,
     revision: PullRevision,
+    head_branch: String,
     request: u64,
     session: Option<u64>,
     stage: Stage,
@@ -279,6 +280,7 @@ impl FilesView {
             number: pull.number,
             pull_id: pull.id.clone(),
             revision: PullRevision::from(pull),
+            head_branch: pull.head_ref_name.clone(),
             request: 0,
             session: crate::util::auth_session(github.read(cx)),
             stage: Stage::Fetching,
@@ -350,6 +352,7 @@ impl FilesView {
         let changed = self.revision.head_oid != revision.head_oid
             || self.revision.base_oid != revision.base_oid;
         self.revision = revision;
+        self.head_branch.clone_from(&pull.head_ref_name);
         self.pull_id = pull.id.clone();
         let mut viewed = viewed_files(pull);
         // Keep what the user just toggled until GitHub has it.
@@ -1560,6 +1563,29 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
+    fn comment_menu(&self, index: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let files = owner.read(cx);
+        let Some(comment) = self.comments.get(index) else {
+            return;
+        };
+        let context = files.context.clone();
+        let number = files.number;
+        let branch = files.head_branch.clone();
+        cx.stop_propagation();
+        crate::hobotnica::comment_menu(
+            &context,
+            event.position,
+            number,
+            Some(&branch),
+            (&comment.who, &comment.body),
+            Some(&self.thread),
+            cx,
+        );
+    }
+
     fn new(
         window: WindowHost,
         thread: ReviewThread,
@@ -1720,6 +1746,10 @@ impl Render for ThreadView {
             theme.colors.status.info.border
         };
         let header = div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, _, cx| this.comment_menu(0, event, cx)),
+            )
             .flex()
             .items_center()
             .gap_2()
@@ -1792,6 +1822,10 @@ impl Render for ThreadView {
             });
         let comments = self.comments.iter().enumerate().map(|(index, comment)| {
             div()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event, _, cx| this.comment_menu(index, event, cx)),
+                )
                 .flex()
                 .flex_col()
                 .gap_1()

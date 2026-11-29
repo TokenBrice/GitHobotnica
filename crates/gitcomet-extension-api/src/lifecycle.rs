@@ -96,11 +96,20 @@ impl HostNotifier {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RepositoryHandoff {
+    pub branch: Option<String>,
+    pub pr: Option<u64>,
+    pub thread_id: Option<String>,
+    pub hobotnica_state_dir: Option<String>,
+}
+
 /// An event delivered after the host's update, never while it mutates state.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ShellEvent {
     RepositoryOpened(RepositoryHandle),
+    RepositoryHandoff(RepositoryHandle, RepositoryHandoff),
     RepositoryClosed(RepositoryHandle),
     ActiveRepositoryChanged(Option<RepositoryHandle>),
     StateChanged,

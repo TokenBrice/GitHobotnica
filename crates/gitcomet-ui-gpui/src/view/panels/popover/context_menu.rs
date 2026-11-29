@@ -661,7 +661,7 @@ impl PopoverHost {
                 repo_id,
                 commit_id,
                 refs,
-            } => Some(history_refs::model(self, *repo_id, commit_id, refs)),
+            } => Some(history_refs::model(self, *repo_id, commit_id, refs, cx)),
             PopoverKind::ReflogEntryMenu {
                 repo_id,
                 target,
@@ -671,7 +671,9 @@ impl PopoverHost {
                 repo_id,
                 commit_id,
                 path,
-            } => Some(file_history_commit::model(self, *repo_id, commit_id, path)),
+            } => Some(file_history_commit::model(
+                self, *repo_id, commit_id, path, cx,
+            )),
             PopoverKind::TagMenu {
                 repo_id,
                 commit_id,
@@ -898,20 +900,40 @@ impl PopoverHost {
                 lines_count,
                 copy_text,
                 copy_target,
-            } => Some(diff_editor::model(
-                context_actions,
-                *repo_id,
-                *area,
-                path,
-                hunk_patch,
-                *hunks_count,
-                lines_patch,
-                discard_lines_patch,
-                *lines_count,
-                copy_text,
-                *copy_target,
-                self.external_editor_available(),
-            )),
+            } => {
+                let mut actions = context_actions.to_vec();
+                let pane = self.diff_renderer.read(cx);
+                if *hunks_count == 1
+                    && pane.active_repo_id() == *repo_id
+                    && let (Some(repo_id), Some(patch), Some(target)) =
+                        (repo_id, hunk_patch, pane.rendered_diff_target())
+                    && target.file_path() == path.as_deref()
+                {
+                    actions.extend(crate::view::extension_host::review_context_actions(
+                        &self.root_view,
+                        *repo_id,
+                        gitcomet_extension_api::ReviewContext::DiffHunk {
+                            target: target.clone(),
+                            patch: patch.clone(),
+                        },
+                        cx,
+                    ));
+                }
+                Some(diff_editor::model(
+                    &actions,
+                    *repo_id,
+                    *area,
+                    path,
+                    hunk_patch,
+                    *hunks_count,
+                    lines_patch,
+                    discard_lines_patch,
+                    *lines_count,
+                    copy_text,
+                    *copy_target,
+                    self.external_editor_available(),
+                ))
+            }
             PopoverKind::ConflictResolverInputRowMenu {
                 line_label,
                 line_target,
@@ -1302,6 +1324,23 @@ impl PopoverHost {
         };
 
         self.dispatch_open_file_change(Msg::DiscardWorktreeChangesPath { repo_id, path }, cx);
+    }
+
+    fn review_context_entries(
+        &self,
+        repo_id: RepoId,
+        selection: gitcomet_extension_api::ReviewContext,
+        cx: &gpui::App,
+    ) -> impl Iterator<Item = ContextMenuItem> {
+        crate::view::extension_host::review_context_actions(&self.root_view, repo_id, selection, cx)
+            .into_iter()
+            .map(|action| ContextMenuItem::Entry {
+                label: action.label().clone(),
+                icon: None,
+                shortcut: None,
+                disabled: false,
+                action: Box::new(ContextMenuAction::Hosted(action)),
+            })
     }
 
     pub(super) fn build_unified_patch_for_hunk_src_ix(

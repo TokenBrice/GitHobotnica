@@ -8,7 +8,7 @@
 //! - `uninstall`: remove gitcomet difftool/mergetool integration
 //! - `extract-merge-fixtures`: generate real-world merge fixtures
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use gitcomet_core::merge::{ConfigValueSource, ConflictStyle, DEFAULT_MARKER_SIZE, DiffAlgorithm};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -38,6 +38,46 @@ pub struct Cli {
     /// Path to a git repository to open (default mode only).
     #[arg(global = false)]
     pub path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, clap::Args)]
+pub(crate) struct BrowserHandoff {
+    /// Branch to select in the repository.
+    #[arg(long, value_parser = parse_branch)]
+    pub branch: Option<String>,
+    /// Pull request number to open.
+    #[arg(long, value_parser = parse_pr)]
+    pub pr: Option<u64>,
+    /// Hobotnica thread associated with the repository.
+    #[arg(long = "thread", value_parser = parse_thread)]
+    pub thread_id: Option<String>,
+    /// Select the repository in the running app without raising its window.
+    #[arg(long)]
+    pub no_focus: bool,
+}
+
+pub(crate) fn parse_branch(value: &str) -> Result<String, &'static str> {
+    gitcomet_core::branch_name::is_valid_branch_name(value)
+        .then(|| value.to_owned())
+        .ok_or("expected a valid Git branch name")
+}
+
+fn parse_pr(value: &str) -> Result<u64, &'static str> {
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value
+            .parse()
+            .map_err(|_| "expected an unsigned 64-bit PR number");
+    }
+    Err("expected an unsigned 64-bit PR number")
+}
+
+pub(crate) fn parse_thread(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(
+            "expected a nonempty thread ID of at most 256 bytes without control characters",
+        );
+    }
+    Ok(value.to_owned())
 }
 
 #[derive(Subcommand, Debug)]
@@ -245,6 +285,7 @@ pub enum CliOutcome {
 pub(crate) struct ParsedLaunch {
     pub(crate) outcome: CliOutcome,
     pub(crate) foreground: bool,
+    pub(crate) handoff: BrowserHandoff,
     pub(crate) startup_socket: Option<PathBuf>,
 }
 
@@ -294,7 +335,7 @@ pub(crate) const STARTUP_SOCKET_OPTION: &str = "__gitcomet-startup-socket";
 pub(crate) fn cli_command(about: &str) -> clap::Command {
     let identity = gitcomet_core::identity::current();
     let name = identity.executable_name().to_owned();
-    Cli::command()
+    BrowserHandoff::augment_args(Cli::command())
         .arg(
             clap::Arg::new("startup_socket")
                 .long(STARTUP_SOCKET_OPTION)
@@ -765,16 +806,15 @@ fn parse_launch_from_args_env_and_config(
     let parsed = cli_command(about)
         .try_get_matches_from(normalized_args.iter())
         .and_then(|matches| {
-            Cli::from_arg_matches(&matches).map(|cli| {
-                (
-                    cli,
-                    matches.get_flag("foreground"),
-                    matches.get_one::<PathBuf>("startup_socket").cloned(),
-                )
-            })
+            Ok((
+                Cli::from_arg_matches(&matches)?,
+                BrowserHandoff::from_arg_matches(&matches)?,
+                matches.get_flag("foreground"),
+                matches.get_one::<PathBuf>("startup_socket").cloned(),
+            ))
         });
     match parsed {
-        Ok((cli, foreground, startup_socket)) => match cli.command {
+        Ok((cli, handoff, foreground, startup_socket)) => match cli.command {
             None => Ok(AppMode::Browser { path: cli.path }),
             Some(Command::Difftool(args)) => {
                 resolve_difftool_with_env(args, env).map(AppMode::Difftool)
@@ -797,6 +837,7 @@ fn parse_launch_from_args_env_and_config(
         .map(|mode| ParsedLaunch {
             outcome: CliOutcome::Run(mode),
             foreground,
+            handoff,
             startup_socket,
         }),
         Err(clap_err) => {
@@ -810,6 +851,7 @@ fn parse_launch_from_args_env_and_config(
                 return Ok(ParsedLaunch {
                     outcome: CliOutcome::Inform(Informational(clap_err)),
                     foreground: false,
+                    handoff: BrowserHandoff::default(),
                     startup_socket: None,
                 });
             }
@@ -825,6 +867,7 @@ fn parse_launch_from_args_env_and_config(
                 return Ok(ParsedLaunch {
                     outcome: CliOutcome::Run(mode),
                     foreground: false,
+                    handoff: BrowserHandoff::default(),
                     startup_socket: None,
                 });
             }

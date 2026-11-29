@@ -830,6 +830,37 @@ pub(super) fn handle_browser_open_request_and_activate(
             }
         });
     match path {
+        None if request.no_focus => {}
+        Some(path)
+            if request.no_focus || request.handoff != crate::RepositoryHandoff::default() =>
+        {
+            let existing = if request.no_focus {
+                find_normal_gitcomet_window_for_repo(cx, &path)
+                    .or_else(|| find_normal_gitcomet_window(cx))
+            } else if request.target == BrowserOpenTarget::ExistingWindow {
+                preferred_window
+                    .and_then(|id| normal_gitcomet_window_by_id(cx, id))
+                    .or_else(|| find_normal_gitcomet_window(cx))
+            } else {
+                None
+            };
+            let handle = match existing {
+                Some(window) => window.handle,
+                None => {
+                    let mut launch = normal_empty_launch_config(None);
+                    launch.no_focus = request.no_focus;
+                    open_gitcomet_window(cx, backend, &launch).into()
+                }
+            };
+            if let Some(window) = handle.downcast::<GitCometView>() {
+                let _ = window.update(cx, |view, _, cx| {
+                    view.open_repository_handoff(path, request.handoff, cx);
+                });
+            }
+            if !request.no_focus {
+                activate_gitcomet_window(cx, handle);
+            }
+        }
         None => {
             if let Some(window) = find_normal_gitcomet_window(cx) {
                 activate_gitcomet_window(cx, window.handle);
@@ -866,7 +897,9 @@ pub(super) fn handle_browser_open_request_and_activate(
         });
     }
     // On macOS, making a window key does not unhide or foreground the app.
-    activate(cx, true);
+    if !request.no_focus {
+        activate(cx, true);
+    }
 }
 
 pub(super) fn prompt_open_repository(cx: &mut App, backend: Arc<dyn GitBackend>) {

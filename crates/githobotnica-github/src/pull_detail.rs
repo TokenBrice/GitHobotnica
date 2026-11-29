@@ -1572,7 +1572,14 @@ impl PullDetailView {
 
     /// A comment or review in a card, with a header band; a review without a
     /// body as a single line.
-    fn entry(&self, entry: &Entry, author: &str, theme: AppTheme, scale: UiScale) -> AnyElement {
+    fn entry(
+        &self,
+        entry: &Entry,
+        author: &str,
+        theme: AppTheme,
+        scale: UiScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let secondary = theme.colors.foreground.secondary;
         let review = entry
             .review
@@ -1596,7 +1603,35 @@ impl PullDetailView {
                 .child(format!("· {}", ago(&entry.when)))
                 .into_any_element();
         };
+        let key = entry.key.clone();
         div()
+            .on_mouse_down(
+                gitcomet_ui_kit::gpui::MouseButton::Right,
+                cx.listener(
+                    move |this, event: &gitcomet_ui_kit::gpui::MouseDownEvent, _, cx| {
+                        let Some(entry) = this.timeline.iter().find(|entry| entry.key == key)
+                        else {
+                            return;
+                        };
+                        let Some(body) = &entry.source else { return };
+                        let branch = this
+                            .page
+                            .ready()
+                            .and_then(|page| page.pull_request.as_ref())
+                            .map(|pull| pull.head_ref_name.as_str());
+                        cx.stop_propagation();
+                        crate::hobotnica::comment_menu(
+                            &this.context,
+                            event.position,
+                            this.number,
+                            branch,
+                            (&entry.who, body),
+                            None,
+                            cx,
+                        );
+                    },
+                ),
+            )
             .flex()
             .flex_col()
             .rounded(gitcomet_ui_kit::gpui::px(theme.radii.panel))
@@ -1629,6 +1664,38 @@ impl PullDetailView {
             .into_any_element()
     }
 
+    fn outdated_comment_menu(
+        &self,
+        id: &str,
+        index: usize,
+        event: &gitcomet_ui_kit::gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pull) = self
+            .page
+            .ready()
+            .and_then(|page| page.pull_request.as_ref())
+        else {
+            return;
+        };
+        let Some(thread) = pull.review_threads.iter().find(|thread| thread.id == id) else {
+            return;
+        };
+        let Some(comment) = thread.comments.iter().nth(index) else {
+            return;
+        };
+        cx.stop_propagation();
+        crate::hobotnica::comment_menu(
+            &self.context,
+            event.position,
+            self.number,
+            Some(&pull.head_ref_name),
+            (login(&comment.author), &comment.body),
+            Some(thread),
+            cx,
+        );
+    }
+
     fn outdated_card(
         &self,
         thread: &OutdatedThread,
@@ -1639,7 +1706,14 @@ impl PullDetailView {
         let target = id.clone();
         let resolving = self.resolving.contains(&thread.id);
         let secondary = theme.colors.foreground.secondary;
+        let header_id = id.clone();
         let header = div()
+            .on_mouse_down(
+                gitcomet_ui_kit::gpui::MouseButton::Right,
+                cx.listener(move |this, event, _, cx| {
+                    this.outdated_comment_menu(&header_id, 0, event, cx)
+                }),
+            )
             .flex()
             .items_center()
             .gap_2()
@@ -1701,7 +1775,14 @@ impl PullDetailView {
             .iter()
             .enumerate()
             .map(|(index, (who, when, body))| {
+                let id = thread.id.clone();
                 div()
+                    .on_mouse_down(
+                        gitcomet_ui_kit::gpui::MouseButton::Right,
+                        cx.listener(move |this, event, _, cx| {
+                            this.outdated_comment_menu(&id, index, event, cx)
+                        }),
+                    )
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -2035,7 +2116,7 @@ impl PullDetailView {
             .chain(
                 self.timeline[hidden..]
                     .iter()
-                    .map(|entry| self.entry(entry, &author, theme, scale)),
+                    .map(|entry| self.entry(entry, &author, theme, scale, cx)),
             )
             .collect();
         let outdated: Vec<AnyElement> = self

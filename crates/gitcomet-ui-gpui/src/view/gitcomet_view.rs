@@ -1253,6 +1253,7 @@ impl GitCometView {
             startup_repo_runtime_adoption,
             pending_repo_open_reservations,
             pending_repo_open_active,
+            pending_handoffs: Default::default(),
             startup_repo_bootstrap_pending,
             splash_backdrop_image: splash::load_splash_backdrop_image(initial_theme.is_dark),
             last_window_size: size(px(0.0), px(0.0)),

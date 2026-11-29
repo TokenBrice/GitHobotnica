@@ -49,6 +49,7 @@ pub struct PullsView {
     filter: PullFilter,
     rows: SearchList<PullSummary>,
     detail: Option<Entity<PullDetailView>>,
+    pending_open: Option<Open>,
     /// Pull requests shown before, by remote and number.
     recent: LruCache<(String, u64), Entity<PullDetailView>>,
     viewport_width: Pixels,
@@ -115,6 +116,7 @@ impl PullsView {
             filter: PullFilter::Open,
             rows,
             detail: None,
+            pending_open: None,
             recent: LruCache::new(RECENT),
             viewport_width: px(0.0),
             branch_search: None,
@@ -203,6 +205,11 @@ impl PullsView {
         {
             self.forget_details();
             self.reload(false, cx);
+        }
+        if !self.remotes.is_empty()
+            && let Some(open) = self.pending_open.take()
+        {
+            self.open(open, cx);
         }
         cx.notify();
     }
@@ -323,6 +330,10 @@ impl PullsView {
 
     /// Picks pull request `open.number`, on `open.remote` when given.
     pub fn open(&mut self, open: Open, cx: &mut Context<Self>) {
+        if self.remotes.is_empty() {
+            self.pending_open = Some(open);
+            return;
+        }
         if let Some(name) = &open.remote
             && let Some(index) = self
                 .remotes

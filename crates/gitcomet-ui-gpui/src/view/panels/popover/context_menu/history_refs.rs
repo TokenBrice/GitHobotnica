@@ -6,8 +6,9 @@ pub(super) fn model(
     repo_id: RepoId,
     commit_id: &CommitId,
     refs: &CommitMenuRefs,
+    cx: &gpui::App,
 ) -> ContextMenuModel {
-    let commit = commit::model(this, repo_id, commit_id, refs);
+    let commit = commit::model(this, repo_id, commit_id, refs, cx);
     let sha = commit_id.as_ref();
     let mut model = ContextMenuModel::new(vec![ContextMenuItem::Header(
         format!("Commit {}", sha.get(..8).unwrap_or(sha)).into(),

@@ -60,6 +60,17 @@ pub(super) fn model(
         action: Box::new(diff_hunk_primary_action(repo_id, src_ix, diff_target)),
     });
 
+    if let (Some(target), Some(patch)) = (diff_target, patch.as_ref()) {
+        items.extend(this.review_context_entries(
+            repo_id,
+            gitcomet_extension_api::ReviewContext::DiffHunk {
+                target: target.clone(),
+                patch: patch.clone(),
+            },
+            cx,
+        ));
+    }
+
     let is_unstaged = diff_target.is_some_and(|target| {
         matches!(
             target,

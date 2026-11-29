@@ -222,6 +222,7 @@ impl AppLaunch {
         let mut on_ready: Option<ReadyCallback> = None;
         let mut bundle_relaunch = launch::BundleRelaunch::Spawn;
         let mut browser_probed = false;
+        let mut handoff = cli::BrowserHandoff::default();
         let parsed = match parsed {
             Ok(parsed) => {
                 let is_cli_browser = matches!(entry, LaunchEntry::Cli | LaunchEntry::Executable)
@@ -257,7 +258,7 @@ impl AppLaunch {
                     && let CliOutcome::Run(AppMode::Browser { path }) = &parsed.outcome
                 {
                     match browser_instance::forward_if_running(|| {
-                        launch::browser_request(path.clone())
+                        launch::browser_request(path.clone(), parsed.handoff.clone())
                     }) {
                         Ok(true) => return launch::finish_browser_forward(on_ready.take()),
                         Ok(false) => {}
@@ -288,6 +289,7 @@ impl AppLaunch {
                     launch::bundle_relaunch(is_cli_browser, on_ready.is_some(), foreground);
                 // A CLI browser launch that got here found no browser above.
                 browser_probed = is_cli_browser;
+                handoff = parsed.handoff;
                 Ok(parsed.outcome)
             }
             Err(message) => Err(message),
@@ -307,6 +309,7 @@ impl AppLaunch {
                     on_ready: on_ready.take(),
                     bundle: bundle_relaunch,
                     browser_probed,
+                    handoff,
                     executable: matches!(entry, LaunchEntry::Executable),
                 },
             )

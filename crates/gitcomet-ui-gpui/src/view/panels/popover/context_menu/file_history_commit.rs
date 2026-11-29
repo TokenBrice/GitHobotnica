@@ -5,6 +5,7 @@ pub(in super::super) fn model(
     repo_id: RepoId,
     commit_id: &CommitId,
     path: &std::path::Path,
+    cx: &gpui::App,
 ) -> ContextMenuModel {
     let repo = this.state.repos.iter().find(|repo| repo.id == repo_id);
     let is_submodule = repo.is_some_and(|repo| {
@@ -109,7 +110,7 @@ pub(in super::super) fn model(
         ));
         items.push(ContextMenuItem::Separator);
     }
-    let actions = super::commit::action_items(this, repo_id, commit_id);
+    let actions = super::commit::action_items(this, repo_id, commit_id, cx);
     let offset = items.len();
     items.extend(actions.items);
     ContextMenuModel::new(items).with_entry_tooltips(

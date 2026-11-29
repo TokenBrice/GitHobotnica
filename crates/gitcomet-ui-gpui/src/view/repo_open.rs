@@ -254,6 +254,102 @@ impl GitCometView {
         }
     }
 
+    pub(crate) fn open_repository_handoff(
+        &mut self,
+        path: std::path::PathBuf,
+        handoff: crate::RepositoryHandoff,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.activate_or_open_repo_path(path.clone(), cx);
+        if handoff != crate::RepositoryHandoff::default() {
+            self.pending_handoffs.insert(path, handoff);
+            self.apply_pending_handoff(cx);
+        }
+    }
+
+    pub(super) fn apply_pending_handoff(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.pending_handoffs.is_empty() {
+            return;
+        }
+        self.pending_handoffs.retain(|path, _| {
+            !self.state.repo_open_failures.contains_key(path)
+                && !self.state.repos.iter().any(|repo| {
+                    repo.spec.workdir == *path && matches!(repo.open, Loadable::Error(_))
+                })
+        });
+        let Some(repo) = self
+            .active_repo()
+            .filter(|repo| matches!(repo.open, Loadable::Ready(())))
+        else {
+            return;
+        };
+        let Some(handoff) = self.pending_handoffs.get(&repo.spec.workdir) else {
+            return;
+        };
+        let branch = match handoff.branch.as_deref() {
+            Some(name) => {
+                match &repo.branches {
+                    Loadable::NotLoaded => {
+                        self.store
+                            .dispatch(Msg::RefreshBranches { repo_id: repo.id });
+                        return;
+                    }
+                    Loadable::Loading => return,
+                    _ => {}
+                }
+                let target = BranchMenuTarget::local(name);
+                let is_head = repo.head_branch.ready().is_some_and(|head| head == name);
+                super::rows::sidebar::branch_click_history_reveal_target(repo, &target, is_head)
+                    .map(|reveal| (target, reveal))
+            }
+            None => None,
+        };
+        let repo_id = repo.id;
+        let repository =
+            super::extension_host::repository_handle(self.window_handle.window_id(), repo);
+        let path = repo.spec.workdir.clone();
+        let Some(handoff) = self.pending_handoffs.remove(&path) else {
+            return;
+        };
+        if let Some((target, reveal)) = branch {
+            self.sidebar_pane.update(cx, |sidebar, cx| {
+                if handoff.pr.is_some() {
+                    sidebar.set_selected_branch(repo_id, target, None, cx);
+                } else {
+                    sidebar.select_branch_and_reveal_tip(
+                        repo_id,
+                        target,
+                        reveal.commit_id,
+                        reveal.fallback_scope,
+                        None,
+                        cx,
+                    );
+                }
+            });
+            if handoff.pr.is_none()
+                && let Some(extension) = &self.extension_window
+            {
+                let _ = extension.host().navigate(
+                    &repository,
+                    gitcomet_extension_api::ViewTarget::History,
+                    cx,
+                );
+            }
+        } else if let Some(name) = &handoff.branch {
+            self.push_toast(
+                components::ToastKind::Warning,
+                format!("Could not find branch {name}"),
+                cx,
+            );
+        }
+        if let Some(extension) = &self.extension_window {
+            extension.emit(
+                gitcomet_extension_api::ShellEvent::RepositoryHandoff(repository, handoff),
+                cx,
+            );
+        }
+    }
+
     pub(crate) fn close_active_repo_tab(&mut self, cx: &mut gpui::Context<Self>) -> bool {
         let Some(repo_id) = self.active_repo_id() else {
             return false;

@@ -69,6 +69,7 @@ fn an_early_probe_ignores_incompatible_and_disconnected_descriptors() {
         token: fixture_token(),
         pid: std::process::id(),
         product: this_product(),
+        capabilities: Vec::new(),
     };
     for foreign_product in [false, true] {
         if foreign_product {
@@ -104,7 +105,7 @@ fn an_early_probe_leaves_ownership_to_final_arbitration() {
     let published = fs::read(&path).unwrap();
     let receiver = primary.take_requests().unwrap();
     let fast = request("early".into(), BrowserOpenTarget::NewWindow);
-    assert!(forward_if_running_at(&path, || fast.clone()).unwrap());
+    assert!(forward_if_running_at(&path, || Ok(fast.clone())).unwrap());
     assert_eq!(receiver.try_recv().unwrap(), fast);
     let raced = request("raced".into(), BrowserOpenTarget::ExistingWindow);
     assert!(matches!(
@@ -127,6 +128,7 @@ fn a_lost_acknowledgement_never_retries_or_claims_a_new_primary() {
             token: fixture_token(),
             pid: std::process::id(),
             product: this_product(),
+            capabilities: Vec::new(),
         };
         write_descriptor(&path, &descriptor).unwrap();
         let published = fs::read(&path).unwrap();
@@ -145,7 +147,7 @@ fn a_lost_acknowledgement_never_retries_or_claims_a_new_primary() {
             start_or_forward_at(&path, request, CLAIM_WAIT_TIMEOUT)
                 .map(|result| matches!(result, StartResult::Forwarded))
         } else {
-            forward_if_running_at(&path, || request).map_err(StartError::Forward)
+            forward_if_running_at(&path, || Ok(request)).map_err(StartError::Forward)
         };
         assert!(matches!(result, Err(StartError::Forward(_))), "{result:?}");
         server.join().unwrap();
@@ -193,6 +195,7 @@ fn fake_descriptor(port: u16, token: &str, pid: u32) -> InstanceDescriptor {
         token: token.into(),
         pid,
         product: this_product(),
+        capabilities: Vec::new(),
     }
 }
 
@@ -216,10 +219,10 @@ fn a_listener_must_identify_itself_before_receiving_a_repository_path() {
     let mut built = false;
     let delivered = forward_if_running_at(&path, || {
         built = true;
-        request(
+        Ok(request(
             "example-repository".into(),
             BrowserOpenTarget::ExistingWindow,
-        )
+        ))
     })
     .unwrap();
     let received = peer.join().unwrap();
@@ -245,7 +248,7 @@ fn a_shutting_down_primary_rejects_without_blocking_the_next_launch() {
     };
     drop(primary.take_requests().unwrap());
     let next = request("next".into(), BrowserOpenTarget::ExistingWindow);
-    assert!(!forward_if_running_at(&path, || next.clone()).unwrap());
+    assert!(!forward_if_running_at(&path, || Ok(next.clone())).unwrap());
     match start_or_forward_at(&path, next.clone(), Duration::from_millis(50)) {
         Err(StartError::Broker(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
         Err(error) => panic!("a rejection must leave the claim to arbitration: {error:?}"),
@@ -434,6 +437,7 @@ fn request(path: PathBuf, target: BrowserOpenTarget) -> BrowserOpenRequest {
     BrowserOpenRequest {
         path: Some(path),
         target,
+        ..Default::default()
     }
 }
 
@@ -463,19 +467,32 @@ fn second_browser_process_forwards_to_the_primary_instance() {
         StartResult::Forwarded => panic!("first process unexpectedly forwarded"),
     };
 
+    let published: serde_json::Value =
+        serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+    assert_eq!(published["version"], 2);
+    assert_eq!(
+        published["capabilities"],
+        serde_json::json!(["handoff_v1", "no_focus"])
+    );
+
+    let forwarded = BrowserOpenRequest {
+        handoff: gitcomet_ui_gpui::RepositoryHandoff {
+            branch: Some("feature/next".into()),
+            pr: Some(42),
+            thread_id: Some("thread-7".into()),
+            hobotnica_state_dir: Some(dir.path().to_str().unwrap().into()),
+        },
+        no_focus: true,
+        ..request(path.clone(), BrowserOpenTarget::NewWindow)
+    };
     assert!(matches!(
-        start_or_forward_at(
-            &descriptor,
-            request(path.clone(), BrowserOpenTarget::NewWindow),
-            CLAIM_WAIT_TIMEOUT,
-        )
-        .expect("forward request"),
+        start_or_forward_at(&descriptor, forwarded.clone(), CLAIM_WAIT_TIMEOUT,)
+            .expect("forward request"),
         StartResult::Forwarded
     ));
     let received =
         smol::block_on(primary.take_requests().unwrap().recv()).expect("forwarded request");
-    assert_eq!(received.path.as_deref(), Some(path.as_path()));
-    assert_eq!(received.target, BrowserOpenTarget::NewWindow);
+    assert_eq!(received, forwarded);
 }
 
 #[cfg(unix)]
@@ -572,6 +589,7 @@ fn a_descriptor_of_another_product_is_never_forwarded_to() {
         token: token.clone(),
         pid: std::process::id(),
         product: "comet-pro".to_string(),
+        capabilities: Vec::new(),
     };
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
@@ -583,6 +601,7 @@ fn a_descriptor_of_another_product_is_never_forwarded_to() {
         token,
         pid: std::process::id(),
         product: this_product(),
+        capabilities: Vec::new(),
     };
     // The client refuses a foreign descriptor before connecting...
     let foreign_view = InstanceDescriptor {
@@ -592,6 +611,7 @@ fn a_descriptor_of_another_product_is_never_forwarded_to() {
     let request = BrowserOpenRequest {
         path: None,
         target: BrowserOpenTarget::NewWindow,
+        ..Default::default()
     };
     assert!(forward_request(&foreign_view, &request).is_err());
     // ...and the foreign server rejects a request that names our product.
@@ -607,6 +627,40 @@ fn descriptors_without_a_product_belong_to_gitcomet() {
 }
 
 #[test]
+fn version_two_descriptor_without_capabilities_declines_passive_forwarding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = reserve_candidate_ports(dir.path()).0;
+    let active = request(dir.path().to_path_buf(), BrowserOpenTarget::ExistingWindow);
+    let StartResult::Primary(mut primary) = start_after_reservation(&path, active.clone()).unwrap()
+    else {
+        panic!("first launch must own the broker");
+    };
+    let mut descriptor = read_descriptor(&path).unwrap();
+    descriptor.capabilities.clear();
+    write_descriptor(&path, &descriptor).unwrap();
+    let legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(legacy["version"], 2);
+    assert!(legacy.get("capabilities").is_none());
+    assert!(read_descriptor(&path).unwrap().capabilities.is_empty());
+
+    let receiver = primary.take_requests().unwrap();
+    let passive = BrowserOpenRequest {
+        no_focus: true,
+        ..active.clone()
+    };
+    let error = forward_if_running_at(&path, || Ok(passive.clone())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(matches!(
+        claim_or_forward_at(&path, passive, CLAIM_WAIT_TIMEOUT),
+        Err(StartError::Forward(error)) if error.kind() == io::ErrorKind::Unsupported
+    ));
+    assert!(receiver.try_recv().is_none());
+
+    assert!(forward_if_running_at(&path, || Ok(active.clone())).unwrap());
+    assert_eq!(receiver.try_recv().unwrap(), active);
+}
+
+#[test]
 fn stale_descriptor_is_replaced_by_a_new_primary() {
     let dir = tempfile::tempdir().expect("tempdir");
     let descriptor_path = reserve_candidate_ports(dir.path()).0;
@@ -619,6 +673,7 @@ fn stale_descriptor_is_replaced_by_a_new_primary() {
             token: stale_token.clone(),
             pid: u32::MAX,
             product: this_product(),
+            capabilities: Vec::new(),
         },
     )
     .expect("stale descriptor");
@@ -628,6 +683,7 @@ fn stale_descriptor_is_replaced_by_a_new_primary() {
         BrowserOpenRequest {
             path: None,
             target: BrowserOpenTarget::ExistingWindow,
+            ..Default::default()
         },
     )
     .expect("replace stale descriptor")
@@ -812,6 +868,7 @@ fn connection_handler_waits_for_a_request_split_across_writes() {
         token: fixture_token(),
         pid: std::process::id(),
         product: this_product(),
+        capabilities: Vec::new(),
     };
     let mut wire = serde_json::to_vec(&WireRequest {
         version: PROTOCOL_VERSION,
@@ -819,6 +876,11 @@ fn connection_handler_waits_for_a_request_split_across_writes() {
         product: descriptor.product.clone(),
         path: None,
         target: WireTarget::NewWindow,
+        branch: None,
+        pr: None,
+        thread_id: None,
+        hobotnica_state_dir: None,
+        no_focus: false,
     })
     .expect("serialize request");
     wire.push(b'\n');
@@ -861,6 +923,7 @@ fn occupied_candidate_ports_are_skipped_without_waiting() {
         BrowserOpenRequest {
             path: None,
             target: BrowserOpenTarget::ExistingWindow,
+            ..Default::default()
         },
     )
     .expect("start primary")
@@ -878,4 +941,54 @@ fn occupied_candidate_ports_are_skipped_without_waiting() {
         occupied.len()
     );
     drop(primary);
+}
+
+#[test]
+fn version_two_requests_decode_legacy_defaults_and_round_trip_handoff_fields() {
+    let legacy =
+        r#"{"version":2,"token":"test","product":"test","path":null,"target":"existing_window"}"#;
+    let mut wire: WireRequest = serde_json::from_str(legacy).unwrap();
+    assert_eq!(wire.version, PROTOCOL_VERSION);
+    assert_eq!(
+        (
+            wire.branch.as_deref(),
+            wire.pr,
+            wire.thread_id.as_deref(),
+            wire.no_focus
+        ),
+        (None, None, None, false)
+    );
+
+    assert!(wire.hobotnica_state_dir.is_none());
+    let encoded = serde_json::to_value(&wire).unwrap();
+    assert!(encoded.get("hobotnica_state_dir").is_none());
+
+    wire.branch = Some("feature/next".into());
+    wire.pr = Some(42);
+    wire.thread_id = Some("thread-7".into());
+    wire.hobotnica_state_dir = Some("/example/hobotnica/userdata".into());
+    wire.no_focus = true;
+    let json = serde_json::to_vec(&wire).unwrap();
+    let decoded: WireRequest = serde_json::from_slice(&json).unwrap();
+    assert_eq!(decoded.version, 2);
+    assert_eq!(decoded.branch, wire.branch);
+    assert_eq!(decoded.pr, wire.pr);
+    assert_eq!(decoded.thread_id, wire.thread_id);
+    assert_eq!(decoded.hobotnica_state_dir, wire.hobotnica_state_dir);
+    assert!(decoded.no_focus);
+
+    #[derive(Deserialize)]
+    struct LegacyRequest {
+        version: u32,
+        token: String,
+        product: String,
+        path: Option<WirePath>,
+        target: WireTarget,
+    }
+    let decoded: LegacyRequest = serde_json::from_slice(&json).unwrap();
+    assert_eq!(decoded.version, 2);
+    assert_eq!(decoded.token, "test");
+    assert_eq!(decoded.product, "test");
+    assert!(decoded.path.is_none());
+    assert!(matches!(decoded.target, WireTarget::ExistingWindow));
 }

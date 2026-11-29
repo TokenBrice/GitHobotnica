@@ -1,8 +1,6 @@
 //! Mode orchestration: runs the parsed mode and returns the process exit code.
 
-#[cfg(any(test, feature = "ui-gpui-runtime"))]
-use crate::cli;
-use crate::cli::{AppMode, exit_code};
+use crate::cli::{self, AppMode, exit_code};
 #[cfg(feature = "ui-gpui-runtime")]
 use crate::git_root::is_git_root_marker;
 #[cfg(all(target_os = "linux", feature = "ui-gpui-runtime"))]
@@ -130,6 +128,7 @@ pub(crate) struct LaunchOptions {
     pub on_ready: Option<crate::ReadyCallback>,
     pub bundle: BundleRelaunch,
     pub browser_probed: bool,
+    pub handoff: cli::BrowserHandoff,
     pub executable: bool,
 }
 
@@ -144,6 +143,7 @@ pub(crate) fn run_mode(
         on_ready,
         bundle,
         browser_probed,
+        handoff,
         executable,
     } = options;
     // Validated in every mode, so a broken product fails the same way
@@ -233,12 +233,19 @@ pub(crate) fn run_mode(
         AppMode::Browser { path } => {
             #[cfg(feature = "ui-gpui-runtime")]
             {
-                run_browser(path, ui(extensions), on_ready, browser_probed)
+                let request = match browser_request(path, handoff) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return exit_code::ERROR;
+                    }
+                };
+                run_browser(request, ui(extensions), on_ready, browser_probed)
             }
 
             #[cfg(not(feature = "ui-gpui-runtime"))]
             {
-                let _ = path;
+                let _ = (path, handoff);
                 eprintln!(
                     "{} UI is disabled in this build.",
                     gitcomet_core::identity::current().display_name()
@@ -286,8 +293,22 @@ pub(crate) fn run_mode(
 #[cfg(feature = "ui-gpui-runtime")]
 pub(crate) fn browser_request(
     path: Option<std::path::PathBuf>,
-) -> gitcomet_ui_gpui::BrowserOpenRequest {
+    handoff: cli::BrowserHandoff,
+) -> io::Result<gitcomet_ui_gpui::BrowserOpenRequest> {
+    let path = path.or_else(|| {
+        if handoff.branch.is_some() || handoff.pr.is_some() || handoff.thread_id.is_some() {
+            std::env::current_dir().ok()
+        } else {
+            None
+        }
+    });
     let path = browser_instance::normalize_browser_path(path);
+    let hobotnica_state_dir = if path.is_some() {
+        originating_state_dir(|key| std::env::var_os(key), std::env::home_dir().as_deref())
+            .map_err(io::Error::other)?
+    } else {
+        None
+    };
     let session = {
         let _stage = gitcomet_core::startup_trace::span("browser_session_load");
         gitcomet_state::session::load()
@@ -297,10 +318,40 @@ pub(crate) fn browser_request(
         .as_deref()
         .and_then(gitcomet_ui_gpui::BrowserOpenTarget::from_key)
         .unwrap_or_default();
-    gitcomet_ui_gpui::BrowserOpenRequest {
+    Ok(gitcomet_ui_gpui::BrowserOpenRequest {
         path,
         target: browser_open_target,
-    }
+        handoff: gitcomet_ui_gpui::RepositoryHandoff {
+            branch: handoff.branch,
+            pr: handoff.pr,
+            thread_id: handoff.thread_id,
+            hobotnica_state_dir,
+        },
+        no_focus: handoff.no_focus,
+    })
+}
+
+#[cfg(feature = "ui-gpui-runtime")]
+fn originating_state_dir(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    use gitcomet_extension_api::hobotnica::{configured_state_dir, resolve_path};
+
+    configured_state_dir(env)?
+        .map(|path| {
+            let path = resolve_path(&path, home)?;
+            if !path.is_dir() {
+                return Err(format!(
+                    "Hobotnica state path is not a directory: {}",
+                    path.display()
+                ));
+            }
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "The Hobotnica state directory needs a UTF-8 path.".into())
+        })
+        .transpose()
 }
 
 #[cfg(feature = "ui-gpui-runtime")]
@@ -316,13 +367,12 @@ pub(crate) fn finish_browser_forward(on_ready: Option<crate::ReadyCallback>) -> 
 
 #[cfg(feature = "ui-gpui-runtime")]
 fn run_browser(
-    path: Option<std::path::PathBuf>,
+    initial_browser_request: gitcomet_ui_gpui::BrowserOpenRequest,
     ui: gitcomet_ui_gpui::UiLaunch,
     on_ready: Option<crate::ReadyCallback>,
     probed: bool,
 ) -> i32 {
     let name = identity::current().display_name();
-    let initial_browser_request = browser_request(path);
     let instance_result = {
         let _stage = gitcomet_core::startup_trace::span("browser_instance_broker");
         browser_instance::start_or_forward(initial_browser_request.clone(), probed)
@@ -807,6 +857,52 @@ mod tests {
     #[cfg(feature = "ui-gpui-runtime")]
     use std::fs;
     use std::io::{self, Write};
+
+    #[cfg(feature = "ui-gpui-runtime")]
+    #[test]
+    fn captures_only_explicit_origin_state_and_refuses_stock_t3() {
+        let home = tempfile::tempdir().unwrap();
+        let explicit = home.path().join("explicit");
+        let userdata = home.path().join("app/userdata");
+        let stock = home.path().join(".t3");
+        for dir in [&explicit, &userdata, &stock] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let lookup = |key: &str| match key {
+            "HOBOTNICA_STATE_DIR" => Some(explicit.clone().into_os_string()),
+            "HOBOTNICA_HOME" => Some(home.path().join("app").into_os_string()),
+            _ => None,
+        };
+        let local_home = Some(home.path());
+        let expected = |path: &std::path::Path| {
+            Some(
+                gitcomet_core::path_utils::strip_windows_verbatim_prefix(
+                    path.canonicalize().unwrap(),
+                )
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            originating_state_dir(lookup, local_home).unwrap(),
+            expected(&explicit)
+        );
+        assert_eq!(
+            originating_state_dir(
+                |key| (key == "HOBOTNICA_HOME").then(|| lookup(key)).flatten(),
+                local_home,
+            )
+            .unwrap(),
+            expected(&userdata),
+        );
+        assert_eq!(originating_state_dir(|_| None, local_home).unwrap(), None);
+        assert!(
+            originating_state_dir(|_| Some(stock.clone().into_os_string()), local_home)
+                .unwrap_err()
+                .contains(".t3 directory")
+        );
+    }
 
     #[test]
     fn only_supervised_or_foreground_cli_launches_exec_into_the_bundle() {

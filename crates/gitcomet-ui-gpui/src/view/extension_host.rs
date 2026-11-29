@@ -264,6 +264,56 @@ pub(in crate::view) fn ref_menu_entries(cx: &App) -> Rc<[ExtensionRefMenuEntry]>
         .collect()
 }
 
+pub(in crate::view) fn review_context_actions(
+    root: &gpui::WeakEntity<GitCometView>,
+    repo_id: RepoId,
+    selection: gitcomet_extension_api::ReviewContext,
+    cx: &App,
+) -> Vec<gitcomet_extension_api::HostedAction> {
+    let Some(registry) = cx
+        .try_global::<ExtensionHost>()
+        .filter(|host| host.commands)
+        .map(|host| &host.registry)
+    else {
+        return Vec::new();
+    };
+    registry
+        .instances()
+        .iter()
+        .filter_map(|extension| {
+            let (label, run) = extension.review_context_action()?;
+            let root = root.clone();
+            let selection = selection.clone();
+            Some(gitcomet_extension_api::HostedAction::new(
+                label,
+                move |cx| {
+                    let root = root.clone();
+                    let selection = selection.clone();
+                    cx.defer(move |cx| {
+                        let Some(root) = root.upgrade() else { return };
+                        let view = root.read(cx);
+                        let Some(window) =
+                            view.extension_window.as_ref().map(ExtensionWindow::host)
+                        else {
+                            return;
+                        };
+                        let Some(repo) = view.state.repos.iter().find(|repo| repo.id == repo_id)
+                        else {
+                            return;
+                        };
+                        let repository = repository_handle(window.id(), repo);
+                        run(
+                            gitcomet_extension_api::RepositoryViewContext { window, repository },
+                            selection,
+                            cx,
+                        );
+                    });
+                },
+            ))
+        })
+        .collect()
+}
+
 /// The macOS menu-bar items for [`MenuLocation::Application`].
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_menu_items(bare: bool, cx: &App) -> Vec<gpui::MenuItem> {
@@ -1688,7 +1738,8 @@ impl ExtensionWindow {
     }
 
     pub(in crate::view) fn emit(&self, event: ShellEvent, cx: &mut App) {
-        if self.instances.borrow().is_empty() {
+        if self.instances.borrow().is_empty() && !matches!(event, ShellEvent::RepositoryHandoff(..))
+        {
             return;
         }
         let instances = Rc::downgrade(&self.instances);

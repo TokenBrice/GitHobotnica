@@ -749,7 +749,6 @@ pub(super) fn find_normal_gitcomet_window(cx: &mut App) -> Option<GitCometWindow
         .find(|entry| entry.view_mode == GitCometViewMode::Normal)
 }
 
-#[cfg(test)]
 pub(super) fn find_normal_gitcomet_window_for_repo(
     cx: &mut App,
     path: &Path,

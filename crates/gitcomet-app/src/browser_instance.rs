@@ -35,6 +35,8 @@ struct InstanceDescriptor {
     /// the field existed belong to GitComet.
     #[serde(default = "upstream_product_id")]
     product: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 fn upstream_product_id() -> String {
@@ -137,6 +139,16 @@ struct WireRequest {
     product: String,
     path: Option<WirePath>,
     target: WireTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hobotnica_state_dir: Option<String>,
+    #[serde(default)]
+    no_focus: bool,
 }
 
 pub(crate) enum StartResult {
@@ -224,17 +236,19 @@ fn descriptor_path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no per-user state directory is available"))
 }
 
-pub(crate) fn forward_if_running(request: impl FnOnce() -> BrowserOpenRequest) -> io::Result<bool> {
+pub(crate) fn forward_if_running(
+    request: impl FnOnce() -> io::Result<BrowserOpenRequest>,
+) -> io::Result<bool> {
     let Ok(path) = descriptor_path() else {
         return Ok(false);
     };
     forward_if_running_at(&path, request)
 }
 
-// Ok(false): nothing was delivered. Err: the request may have been delivered.
+// Ok(false) allows another launch attempt. Err stops forwarding or startup.
 fn forward_if_running_at(
     descriptor_path: &Path,
-    request: impl FnOnce() -> BrowserOpenRequest,
+    request: impl FnOnce() -> io::Result<BrowserOpenRequest>,
 ) -> io::Result<bool> {
     let Some(descriptor) = read_descriptor(descriptor_path) else {
         return Ok(false);
@@ -242,7 +256,19 @@ fn forward_if_running_at(
     let Ok(stream) = connect_to_descriptor(&descriptor) else {
         return Ok(false);
     };
-    match send_request(stream, &descriptor, &request()) {
+    let request = request()?;
+    if request.no_focus
+        && !descriptor
+            .capabilities
+            .iter()
+            .any(|capability| capability == "no_focus")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the running browser does not support --no-focus",
+        ));
+    }
+    match send_request(stream, &descriptor, &request) {
         Ok(delivered) => Ok(delivered),
         // No reply may mean a lost acknowledgement, so never resend unless
         // the descriptor's process is gone and the descriptor is stale.
@@ -272,7 +298,9 @@ fn start_or_forward_at(
     request: BrowserOpenRequest,
     claim_wait: Duration,
 ) -> Result<StartResult, StartError> {
-    if forward_if_running_at(descriptor_path, || request.clone()).map_err(StartError::Forward)? {
+    if forward_if_running_at(descriptor_path, || Ok(request.clone()))
+        .map_err(StartError::Forward)?
+    {
         return Ok(StartResult::Forwarded);
     }
     claim_or_forward_at(descriptor_path, request, claim_wait)
@@ -346,7 +374,7 @@ fn acquire_browser_instance_claim(
                 // for its descriptor while publication is in progress instead
                 // of waiting on the lock and missing the moment forwarding
                 // becomes possible.
-                if forward_if_running_at(descriptor_path, || request.clone())
+                if forward_if_running_at(descriptor_path, || Ok(request.clone()))
                     .map_err(StartError::Forward)?
                 {
                     return Ok(BrowserInstanceClaim::Forwarded);
@@ -379,6 +407,7 @@ fn start_primary(
         token: Uuid::new_v4().simple().to_string(),
         pid: std::process::id(),
         product: this_product(),
+        capabilities: vec!["handoff_v1".to_string(), "no_focus".to_string()],
     };
     write_descriptor(descriptor_path, &descriptor)?;
 
@@ -492,10 +521,30 @@ fn enqueue_request(
         })?),
         None => None,
     };
+    let validate = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let branch = request
+        .branch
+        .as_deref()
+        .map(crate::cli::parse_branch)
+        .transpose()
+        .map_err(validate)?;
+    let thread_id = request
+        .thread_id
+        .as_deref()
+        .map(crate::cli::parse_thread)
+        .transpose()
+        .map_err(validate)?;
     if requests
         .try_send(BrowserOpenRequest {
             path,
             target: request.target.into(),
+            handoff: gitcomet_ui_gpui::RepositoryHandoff {
+                branch,
+                pr: request.pr,
+                thread_id,
+                hobotnica_state_dir: request.hobotnica_state_dir,
+            },
+            no_focus: request.no_focus,
         })
         .is_err()
     {
@@ -580,6 +629,11 @@ fn send_request(
         product: descriptor.product.clone(),
         path: request.path.as_deref().map(WirePath::from_path),
         target: request.target.into(),
+        branch: request.handoff.branch.clone(),
+        pr: request.handoff.pr,
+        thread_id: request.handoff.thread_id.clone(),
+        hobotnica_state_dir: request.handoff.hobotnica_state_dir.clone(),
+        no_focus: request.no_focus,
     };
     let mut line = serde_json::to_vec(&wire)?;
     line.push(b'\n');

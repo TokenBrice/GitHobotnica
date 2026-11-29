@@ -2990,3 +2990,53 @@ fn difftool_args() -> DifftoolArgs {
         gui: false,
     }
 }
+
+#[test]
+fn browser_handoff_parses_with_the_repository_path() {
+    let parsed = parse_launch(
+        [
+            "gitcomet",
+            "/repo",
+            "--branch=feature/next",
+            "--pr=42",
+            "--thread=thread-7",
+            "--no-focus",
+        ]
+        .map(OsString::from)
+        .to_vec(),
+        DEFAULT_ABOUT,
+    )
+    .unwrap();
+    assert!(
+        matches!(parsed.outcome, CliOutcome::Run(AppMode::Browser { path: Some(path) }) if path == Path::new("/repo"))
+    );
+    assert_eq!(parsed.handoff.branch.as_deref(), Some("feature/next"));
+    assert_eq!(parsed.handoff.pr, Some(42));
+    assert_eq!(parsed.handoff.thread_id.as_deref(), Some("thread-7"));
+    assert!(parsed.handoff.no_focus);
+}
+
+#[test]
+fn browser_handoff_rejects_invalid_ref_pr_and_thread_values() {
+    for flag in [
+        "--branch=a..b",
+        "--branch=HEAD",
+        "--branch=refs/heads/.hidden",
+        "--pr=-1",
+        "--pr=+1",
+        "--pr=1.0",
+        "--pr=18446744073709551616",
+        "--thread=",
+        "--thread=bad\nthread",
+        &format!("--thread={}", "a".repeat(257)),
+    ] {
+        assert!(
+            parse_launch(
+                ["gitcomet", flag, "/repo"].map(OsString::from).to_vec(),
+                DEFAULT_ABOUT
+            )
+            .is_err(),
+            "{flag:?}"
+        );
+    }
+}

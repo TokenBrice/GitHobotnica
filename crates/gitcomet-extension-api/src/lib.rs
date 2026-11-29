@@ -28,6 +28,7 @@ pub mod files;
 pub use files::*;
 pub mod sidebar;
 pub use sidebar::*;
+pub mod hobotnica;
 pub mod host;
 pub use gitcomet_core::startup_exit::{StartupExitReason, StartupExitReport};
 pub mod id;
@@ -64,7 +65,9 @@ pub use host::{
     TerminalTab, WindowContent, WindowHost,
 };
 pub use id::{ContributionId, ExtensionId, IdError};
-pub use lifecycle::{HostNotifier, ShellEvent, Slot, SlotSignal, WindowExtension};
+pub use lifecycle::{
+    HostNotifier, RepositoryHandoff, ShellEvent, Slot, SlotSignal, WindowExtension,
+};
 pub use panes::{
     DiffAlign, DiffAnnotation, DiffAnnotations, DiffBar, DiffBarItem, DiffBarItemStyle, DiffBarRun,
     DiffChangeStops, DiffFileNavigation, DiffFilePosition, DiffGlyph, DiffGutterAction,
@@ -78,12 +81,30 @@ pub use registry::{
 };
 pub use storage::StorageError;
 
+/// The Git data selected in a context menu.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum ReviewContext {
+    Commit(gitcomet_core::domain::CommitId),
+    DiffHunk {
+        target: gitcomet_core::domain::DiffTarget,
+        patch: gitcomet_state::msg::ContentBytes,
+    },
+}
+
+pub type ReviewContextHandler =
+    fn(RepositoryViewContext, ReviewContext, &mut gitcomet_ui_kit::gpui::App);
+
 /// A compiled-in extension. The host calls [`Extension::register`] once, before
 /// any window opens.
 pub trait Extension: 'static {
     fn id(&self) -> ExtensionId;
 
     fn register(&self, registrar: &mut Registrar);
+
+    fn review_context_action(&self) -> Option<(&'static str, ReviewContextHandler)> {
+        None
+    }
 
     /// Called once per window after it opens; [`WindowHost::kind`] says which.
     /// The returned state receives that window's [`ShellEvent`]s and is

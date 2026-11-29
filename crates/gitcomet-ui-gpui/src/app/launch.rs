@@ -31,6 +31,8 @@ pub(super) struct WindowLaunchConfig {
     /// been restored. Constructors keep the historical existing-window
     /// behavior unless the executable explicitly carries a different choice.
     pub(super) browser_open_target: BrowserOpenTarget,
+    handoff: crate::RepositoryHandoff,
+    pub(super) no_focus: bool,
 }
 
 #[derive(Clone)]
@@ -98,10 +100,12 @@ impl BrowserOpenTarget {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserOpenRequest {
     pub path: Option<PathBuf>,
     pub target: BrowserOpenTarget,
+    pub handoff: crate::RepositoryHandoff,
+    pub no_focus: bool,
 }
 
 pub(crate) fn main_window_min_size_for_percent(percent: u32) -> Size<Pixels> {
@@ -169,7 +173,7 @@ impl UiLaunch {
             extensions: gitcomet_extension_api::Registry::default(),
             initial_request: BrowserOpenRequest {
                 path: None,
-                target: BrowserOpenTarget::ExistingWindow,
+                ..Default::default()
             },
             startup_crash_report: None,
             startup_exit: None,
@@ -253,6 +257,8 @@ impl UiLaunch {
         let window_readiness = readiness.clone();
         let mut launch = normal_launch_config(initial_request.path, startup_crash_report);
         launch.browser_open_target = initial_request.target;
+        launch.handoff = initial_request.handoff;
+        launch.no_focus = initial_request.no_focus;
         launch.startup_exit = startup_exit;
         {
             let _stage = gitcomet_core::startup_trace::span("graphics_device_precheck");
@@ -311,6 +317,8 @@ impl UiLaunch {
                 ..Default::default()
             },
             browser_open_target: BrowserOpenTarget::ExistingWindow,
+            handoff: Default::default(),
+            no_focus: false,
         };
         match run_with_panic_guard("focused diff GPUI launch", self.on_fatal_panic, move || {
             run_windowed_app(
@@ -416,6 +424,8 @@ pub(super) fn normal_launch_config(
         app_id: identity::current().window_app_id(WindowKind::Main),
         view_config,
         browser_open_target: BrowserOpenTarget::ExistingWindow,
+        handoff: Default::default(),
+        no_focus: false,
     }
 }
 
@@ -432,6 +442,8 @@ pub(super) fn normal_launch_config_with_initial_repository(
             startup_crash_report,
         ),
         browser_open_target: BrowserOpenTarget::ExistingWindow,
+        handoff: Default::default(),
+        no_focus: false,
     }
 }
 
@@ -488,6 +500,8 @@ pub(super) fn focused_mergetool_launch_config(
             workspace: WorkspaceBootstrap::LegacySession,
         },
         browser_open_target: BrowserOpenTarget::ExistingWindow,
+        handoff: Default::default(),
+        no_focus: false,
     }
 }
 
@@ -640,7 +654,9 @@ pub(super) fn run_windowed_app(
             let _stage = gitcomet_core::startup_trace::span("open_initial_windows");
             open_initial_gitcomet_windows(cx, Arc::clone(&backend), &launch);
             crate::view::scenario_driver::start_if_requested(cx);
-            cx.activate(true);
+            if !launch.no_focus {
+                cx.activate(true);
+            }
             readiness.observe(cx);
         };
         run_startup_workflows(cx, launch_is_normal, resume);
@@ -748,7 +764,7 @@ pub(super) fn open_initial_gitcomet_windows_after_workspace_initialization(
         }
         // Activation is asynchronous on Linux. Keep the last-activated
         // workspace's handle as the routing target until focus catches up.
-        if let Some(window) = startup_window {
+        if let Some(window) = startup_window.filter(|_| !launch.no_focus) {
             activate_gitcomet_window(cx, window.into());
         }
         startup_window
@@ -760,6 +776,8 @@ pub(super) fn open_initial_gitcomet_windows_after_workspace_initialization(
             backend,
             BrowserOpenRequest {
                 path: Some(path),
+                handoff: launch.handoff.clone(),
+                no_focus: launch.no_focus,
                 // With no restored repository, the startup window is the
                 // natural destination even when future forwarded opens are
                 // configured to create new windows.
@@ -910,6 +928,7 @@ pub(super) fn open_gitcomet_window(
                 display_id,
                 window_decorations: Some(WindowDecorations::Client),
                 icon: crate::assets::window_icon(),
+                focus: !launch.no_focus,
                 is_movable: true,
                 is_resizable: true,
                 ..Default::default()

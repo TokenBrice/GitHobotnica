@@ -695,6 +695,12 @@ impl GitCometView {
             self.finish_document_routing(cx);
         }
         if repos_closed {
+            for repo in previous_repos
+                .values()
+                .filter(|repo| !open_ids.contains(&repo.id))
+            {
+                self.pending_handoffs.remove(&repo.spec.workdir);
+            }
             // A closed repo's errors name what no longer exists.
             self.toast_host.update(cx, |host, cx| {
                 host.retain_errors_of_open_repos(|repo_id| open_ids.contains(&repo_id), cx)
@@ -743,6 +749,7 @@ impl GitCometView {
             }
             _ => {}
         }
+        self.apply_pending_handoff(cx);
         self.sync_terminal_sessions_with_state(cx);
         self.sync_reflog_panels_with_state();
         let bootstrap_adopted_runtime = git_runtime_changed

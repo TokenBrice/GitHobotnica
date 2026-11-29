@@ -9,6 +9,7 @@ mod dialogs;
 mod files;
 mod git;
 mod github;
+mod hobotnica;
 mod issues;
 mod pull_detail;
 mod pulls;
@@ -52,6 +53,12 @@ impl Extension for GitHubExtension {
         _: &mut App,
     ) -> Option<Box<dyn WindowExtension>> {
         Some(Box::new(GitHubWindow))
+    }
+
+    fn review_context_action(
+        &self,
+    ) -> Option<(&'static str, gitcomet_extension_api::ReviewContextHandler)> {
+        Some((hobotnica::SEND_LABEL, hobotnica::send_selection))
     }
 
     fn register(&self, registrar: &mut Registrar) {
@@ -288,15 +295,33 @@ impl WindowExtension for GitHubWindow {
     fn on_event(&mut self, event: &ShellEvent, host: &WindowHost, cx: &mut App) {
         match event {
             ShellEvent::WindowClosed => {
+                hobotnica::forget(host.id(), None, cx);
                 commit_details::CommitDetails::new().close_window(host.id());
                 router::close_window(host.id(), cx);
                 review_drafts::close_window(host.id(), cx);
                 status::close_window(host.id(), cx);
             }
             ShellEvent::RepositoryClosed(repository) => {
+                hobotnica::forget(host.id(), Some(repository), cx);
                 commit_details::CommitDetails::new()
                     .close_repository(host.id(), repository.workdir());
                 router::close_repository(repository, cx);
+            }
+            ShellEvent::RepositoryHandoff(repository, handoff) => {
+                cx.default_global::<hobotnica::Handoffs>()
+                    .0
+                    .insert(repository.clone(), handoff.clone());
+                if let Some(number) = handoff.pr {
+                    router::show_pull(
+                        host,
+                        repository,
+                        router::Open {
+                            remote: None,
+                            number,
+                        },
+                        cx,
+                    );
+                }
             }
             ShellEvent::ActiveRepositoryChanged(active) => {
                 router::suspend_reads(host.id(), active.as_ref(), cx)
