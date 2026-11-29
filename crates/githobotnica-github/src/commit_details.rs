@@ -380,12 +380,15 @@ impl CommitDetails {
         HistoryAnnotator::new(self.signal.clone(), move |context, commit, cx| {
             details.annotate(context, commit, cx)
         })
-        .with_mark_menu(move |context, commit, _, _| menu.mark_menu(context, commit))
+        .with_mark_menu(move |context, commit, _, cx| menu.mark_menu(context, commit, cx))
     }
 
-    /// The pull request chip's menu; both of a commit's marks stand for its
-    /// pull request.
-    fn mark_menu(&self, context: &RepositoryViewContext, commit: &Commit) -> Vec<HostedMenuItem> {
+    fn mark_menu(
+        &self,
+        context: &RepositoryViewContext,
+        commit: &Commit,
+        cx: &App,
+    ) -> Vec<HostedMenuItem> {
         let key = (
             context.repository.workdir().to_path_buf(),
             commit.id.as_ref().to_ascii_lowercase(),
@@ -395,7 +398,35 @@ impl CommitDetails {
             .pulls
             .peek(&key)
             .and_then(|lookup| lookup.pull.clone());
-        pull.map_or_else(Vec::new, |pull| pull_menu(context, &pull, &key.1))
+        let remote = pull.as_ref().map(|pull| pull.remote.clone()).or_else(|| {
+            let state = context.window.state(cx).ok()?;
+            github_remotes(&state, context.repository.repo_id())
+                .into_iter()
+                .next()
+                .map(|remote| remote.remote)
+        });
+        let mut items = pull.map_or_else(Vec::new, |pull| pull_menu(context, &pull, &key.1));
+        if let Some(remote) = remote {
+            let window = context.window.clone();
+            let repository = context.repository.clone();
+            let oid = key.1;
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    "View Actions runs for commit",
+                    move |cx| {
+                        router::show_commit_actions(
+                            &window,
+                            &repository,
+                            Some(remote.clone()),
+                            oid.clone(),
+                            cx,
+                        );
+                    },
+                ))
+                .with_icon(ui::ICON_ACTIONS),
+            );
+        }
+        items
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {

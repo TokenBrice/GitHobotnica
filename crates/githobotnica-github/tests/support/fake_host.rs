@@ -37,21 +37,24 @@ fn github_contributions_register_and_build_on_a_fake_host(cx: &mut TestAppContex
             .iter()
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>(),
-        [id("pulls"), id("issues")]
+        [id("pulls"), id("issues"), id("actions")]
     );
     for command in [
         "show-pulls",
         "show-issues",
+        "show-actions",
         "open-branch-pull",
         "go-to-pull",
         "refresh-pulls",
         "refresh-issues",
+        "refresh-actions",
+        "dispatch-workflow",
         "create-pull",
         "open-on-github",
     ] {
         assert!(registry.command(&id(command)).unwrap().requires_repository);
     }
-    assert_eq!(registry.commands().len(), 8);
+    assert_eq!(registry.commands().len(), 11);
     assert_eq!(
         registry
             .key_bindings()
@@ -60,7 +63,8 @@ fn github_contributions_register_and_build_on_a_fake_host(cx: &mut TestAppContex
             .collect::<Vec<_>>(),
         [
             ("secondary-alt-p", id("show-pulls")),
-            ("secondary-alt-i", id("show-issues"))
+            ("secondary-alt-i", id("show-issues")),
+            ("secondary-alt-a", id("show-actions")),
         ]
     );
     let [(guard_id, guard)] = registry.close_guards() else {

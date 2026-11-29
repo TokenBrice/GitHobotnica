@@ -1,9 +1,10 @@
 //! One pull request: its conversation, its changes with review threads in
 //! the diff, and its checks.
 
+use crate::actions::OpenActions;
 use crate::api::{
-    Actor, CheckOutcome, Client, Comment, Label, Nodes, PullDetail, PullPage, RepoRef,
-    ReviewThread, login,
+    Actor, CheckContext, CheckOutcome, Client, Comment, Label, Nodes, PullDetail, PullPage,
+    RepoRef, ReviewThread, login,
 };
 use crate::files::FilesView;
 use crate::git::PullRevision;
@@ -15,7 +16,7 @@ use crate::remotes::GitHubRemote;
 use crate::ui::{self, Load};
 use crate::util::{ago, auth_session};
 use gitcomet_core::services::WorktreeCheckout;
-use gitcomet_extension_api::{HostError, MarkdownView, NotificationKind, RepositoryViewContext};
+use gitcomet_extension_api::{MarkdownView, NotificationKind, RepositoryViewContext};
 use gitcomet_state::msg::Msg;
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
@@ -93,6 +94,7 @@ struct CheckRow {
     detail: SharedString,
     url: Option<String>,
     run_id: Option<u64>,
+    rerunnable: bool,
 }
 
 /// Failed first, then running, passed and skipped; by name within each.
@@ -118,6 +120,12 @@ fn check_rows(pull: &PullDetail) -> Vec<CheckRow> {
             detail: sentence_case(&check.detail()).into(),
             url: check.url().map(str::to_string),
             run_id: check.workflow_run_id(),
+            rerunnable: matches!(
+                check,
+                CheckContext::CheckRun { status, conclusion, .. }
+                    if status == "COMPLETED"
+                        && matches!(conclusion.as_deref(), Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE"))
+            ),
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -197,23 +205,37 @@ impl CheckCounts {
     }
 }
 
-/// The command that prints a workflow run's failed job logs.
-fn failed_log_command(repo: &RepoRef, run_id: u64) -> String {
-    let slug = if repo.host == "github.com" {
-        repo.slug()
-    } else {
-        format!("{}/{}", repo.host, repo.slug())
-    };
-    // Typed into the user's shell: name the repository only when it needs no quoting.
-    let plain = !slug.is_empty()
-        && slug
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
-    if plain {
-        format!("gh run view {run_id} --log-failed --repo {slug}")
-    } else {
-        format!("gh run view {run_id} --log-failed")
+fn extract_job_id_from_url(url: &str, expected_host: &str, expected_run_id: u64) -> Option<u64> {
+    let url = url::Url::parse(url).ok()?;
+    if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case(expected_host) {
+        return None;
     }
+    let parse_id = |id: &str| {
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        id.parse::<u64>().ok().filter(|id| *id > 0)
+    };
+    let segments: Vec<_> = url.path_segments()?.collect();
+    let id = match segments.as_slice() {
+        [_, _, "actions", "runs", run, "job", job, ..]
+        | ["actions", "runs", run, "job", job, ..]
+        | [_, _, "runs", run, "jobs", job, ..]
+        | ["runs", run, "jobs", job, ..] => {
+            if parse_id(run)? != expected_run_id {
+                return None;
+            }
+            *job
+        }
+        // With a workflowRun, the bare /runs/<id> is the check-run/job database ID.
+        [_, _, "runs", job, rest @ ..] | ["runs", job, rest @ ..]
+            if rest.first() != Some(&"jobs") =>
+        {
+            *job
+        }
+        _ => return None,
+    };
+    parse_id(id)
 }
 
 /// Where "Review in worktree" puts the pull request: beside the repository.
@@ -1198,24 +1220,17 @@ impl PullDetailView {
         cx.notify();
     }
 
-    /// Shows a run's failed job logs in the embedded terminal.
-    fn open_failed_log(&mut self, run_id: u64, url: Option<String>, cx: &mut Context<Self>) {
-        let command = failed_log_command(&self.remote.repo, run_id);
-        let workdir = self.context.repository.workdir().to_path_buf();
-        let window = self.context.window.clone();
-        match window.open_terminal_with_command(&self.context.repository, &workdir, &command, cx) {
-            Ok(()) => {}
-            Err(HostError::Unsupported) => {
-                // The user's terminal is an external one: show the log on GitHub.
-                if let Some(url) = url {
-                    crate::util::open_https_url(&window, &url, cx);
-                }
-            }
-            Err(error) => {
-                self.error = Some(error.to_string().into());
-                cx.notify();
-            }
-        }
+    fn open_action_run(&self, run_id: u64, job_id: Option<u64>, cx: &mut Context<Self>) {
+        crate::router::show_action_run(
+            &self.context.window,
+            &self.context.repository,
+            OpenActions::Run {
+                remote: Some(self.remote.remote.clone()),
+                run_id,
+                job_id,
+            },
+            cx,
+        );
     }
 
     fn rerun_failed(&mut self, run_id: u64, cx: &mut Context<Self>) {
@@ -2147,9 +2162,13 @@ impl PullDetailView {
                 theme.colors.foreground.secondary
             };
             let url = row.url.clone();
-            let run = row.run_id.filter(|_| failed);
-            let rerunning = run.is_some_and(|run| self.rerunning.contains(&run));
-            let log_url = row.url.clone();
+            let browser_url = url.clone();
+            let run_id = row.run_id;
+            let job_id = run_id.and_then(|run_id| {
+                extract_job_id_from_url(url.as_deref()?, &self.remote.repo.host, run_id)
+            });
+            let failed_run = run_id.filter(|_| row.rerunnable);
+            let rerunning = failed_run.is_some_and(|run| self.rerunning.contains(&run));
             let line = div()
                 .id(SharedString::from(format!("gh-check-{position}")))
                 .h(scale.px(CHECK_ROW_HEIGHT))
@@ -2162,13 +2181,17 @@ impl PullDetailView {
                 .px_3()
                 .border_b_1()
                 .border_color(theme.colors.stroke.subtle)
-                .when(url.is_some(), |line| line.cursor_pointer())
+                .when(run_id.is_some() || url.is_some(), |line| {
+                    line.cursor_pointer()
+                })
                 .interactive_row(
                     InteractiveRowStyle::new(theme, theme.colors.surface.canvas).flat(),
                     InteractiveRowState::default(),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(url) = &url {
+                    if let Some(run_id) = run_id {
+                        this.open_action_run(run_id, job_id, cx);
+                    } else if let Some(url) = &url {
                         crate::util::open_https_url(&this.context.window, url, cx);
                     }
                 }))
@@ -2188,7 +2211,7 @@ impl PullDetailView {
                         .text_color(detail_color)
                         .child(row.detail.clone()),
                 )
-                .children(run.map(|run_id| {
+                .children(failed_run.map(|run_id| {
                     Button::new(
                         SharedString::from(format!("gh-check-log-{position}")),
                         "Open failed log",
@@ -2201,10 +2224,10 @@ impl PullDetailView {
                     ))
                     .on_click(theme, cx, move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.open_failed_log(run_id, log_url.clone(), cx);
+                        this.open_action_run(run_id, job_id, cx);
                     })
                 }))
-                .children(run.filter(|_| can_write).map(|run_id| {
+                .children(failed_run.filter(|_| can_write).map(|run_id| {
                     Button::new(
                         SharedString::from(format!("gh-check-rerun-{position}")),
                         "Re-run failed",
@@ -2216,6 +2239,19 @@ impl PullDetailView {
                         cx.stop_propagation();
                         this.rerun_failed(run_id, cx);
                     })
+                }))
+                .children(browser_url.map(|url| {
+                    Button::new(format!("gh-check-web-{position}"), "")
+                        .start_slot(ui::icon(
+                            "icons/link.svg",
+                            theme.colors.foreground.secondary,
+                            scale.scale_f32(13.0),
+                        ))
+                        .on_click(theme, cx, move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            crate::util::open_https_url(&this.context.window, &url, cx);
+                        })
+                        .gitcomet_tooltip(theme, "Open on GitHub".into())
                 }));
             rows.push(line.into_any_element());
         }
@@ -2464,17 +2500,24 @@ mod tests {
                 { "__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "TIMED_OUT", "detailsUrl": null,
                   "checkSuite": { "workflowRun": { "databaseId": 42, "resourcePath": null } } },
                 { "__typename": "CheckRun", "name": "Audit", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": null, "checkSuite": null },
+                { "__typename": "CheckRun", "name": "Review", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED", "detailsUrl": null,
+                  "checkSuite": { "workflowRun": { "databaseId": 84 } } },
             ] } } } }] } }));
         let rows = check_rows(&pull);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
-        assert_eq!(names, ["Audit", "test", "build", "lint", "docs"]);
-        assert_eq!(rows[1].detail.as_ref(), "Timed out");
-        assert_eq!(rows[1].run_id, Some(42));
-        assert_eq!(rows[2].detail.as_ref(), "In progress");
+        assert_eq!(names, ["Audit", "Review", "test", "build", "lint", "docs"]);
+        assert_eq!(rows[1].detail.as_ref(), "Action required");
+        assert_eq!(rows[1].outcome, CheckOutcome::Failed);
+        assert_eq!(rows[1].run_id, Some(84));
+        assert!(!rows[1].rerunnable);
+        assert_eq!(rows[2].detail.as_ref(), "Timed out");
+        assert_eq!(rows[2].run_id, Some(42));
+        assert!(rows[2].rerunnable);
+        assert_eq!(rows[3].detail.as_ref(), "In progress");
         let counts = CheckCounts::of(&rows);
         assert_eq!(
             counts.summary(),
-            "2 failing · 1 running · 1 passed · 1 skipped"
+            "3 failing · 1 running · 1 passed · 1 skipped"
         );
         assert_eq!(counts.outcome(), Some(CheckOutcome::Failed));
         assert!(CheckFilter::Running.admits(CheckOutcome::Pending));
@@ -2519,23 +2562,41 @@ mod tests {
     }
 
     #[test]
-    fn failed_logs_open_with_gh_for_the_right_repository() {
-        assert_eq!(
-            failed_log_command(&RepoRef::new("octo", "repo"), 9),
-            "gh run view 9 --log-failed --repo octo/repo"
-        );
-        let enterprise = RepoRef {
-            host: "ghe.example.com".into(),
-            ..RepoRef::new("team", "app")
-        };
-        assert_eq!(
-            failed_log_command(&enterprise, 9),
-            "gh run view 9 --log-failed --repo ghe.example.com/team/app"
-        );
-        assert_eq!(
-            failed_log_command(&RepoRef::new("o;rm", "x"), 9),
-            "gh run view 9 --log-failed"
-        );
+    fn actions_check_urls_identify_jobs_without_confusing_them_with_runs() {
+        const RUN: u64 = 29_679_449;
+        const JOB: u64 = 399_444_496;
+        for url in [
+            "https://github.com/octo/repo/actions/runs/29679449/job/399444496#step:2:4",
+            "https://github.com/octo/repo/runs/29679449/jobs/399444496",
+            "https://github.com/octo/repo/runs/399444496?check_suite_focus=true",
+            "https://github.com/octo/actions/runs/399444496",
+            "https://github.com/octo/runs/runs/399444496",
+        ] {
+            assert_eq!(
+                extract_job_id_from_url(url, "GitHub.COM", RUN),
+                Some(JOB),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://github.com/octo/repo/actions/runs/29679450/job/399444496",
+            "https://github.com/octo/repo/runs/29679450/jobs/399444496",
+            "https://github.com/octo/repo/runs/29679449/jobs",
+            "https://github.com/octo/repo/runs/29679449/jobs/",
+            "https://github.com/octo/repo/actions/runs/29679449",
+            "https://github.com/octo/repo/actions/runs/29679449/job/nope",
+            "https://github.com/octo/repo/runs/0",
+            "https://github.com/octo/repo/runs/+399444496",
+            "https://example.com/octo/repo/runs/399444496",
+            "http://github.com/octo/repo/runs/399444496",
+            "/octo/repo/runs/399444496",
+        ] {
+            assert_eq!(
+                extract_job_id_from_url(url, "github.com", RUN),
+                None,
+                "{url}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Finding the GitHub views of a repository, to show a pull request or an
-//! issue from elsewhere (the status bar, a dialog, a command), and stepping
+//! issue or workflow run from elsewhere, and stepping
 //! Back and Forward through what they showed.
 
+use crate::actions::{OpenActions, view::ActionsView};
 use crate::api::{PullSummary, RepoRef};
 use crate::issues::IssuesView;
 use crate::pulls::PullsView;
@@ -27,6 +28,12 @@ pub fn issues_id() -> ContributionId {
         .expect("the view id is valid")
 }
 
+pub fn actions_id() -> ContributionId {
+    crate::extension_id()
+        .contribution("actions")
+        .expect("the view id is valid")
+}
+
 /// The GitHub settings page.
 pub fn settings_id() -> ContributionId {
     crate::extension_id()
@@ -46,8 +53,11 @@ pub struct Open {
 struct Router {
     pulls: Vec<(RepositoryHandle, WeakEntity<PullsView>)>,
     issues: Vec<(RepositoryHandle, WeakEntity<IssuesView>)>,
+    actions: Vec<(RepositoryHandle, WeakEntity<ActionsView>)>,
     pending_pulls: HashMap<RepositoryHandle, Open>,
     pending_issues: HashMap<RepositoryHandle, Open>,
+    pending_actions: HashMap<RepositoryHandle, OpenActions>,
+    pending_dispatch: HashSet<RepositoryHandle>,
     /// Pull requests views to open with their search field focused.
     pending_search: HashSet<RepositoryHandle>,
     /// Branches whose pull request a Pull requests view finds once built.
@@ -62,6 +72,10 @@ pub fn show_pulls(window: &WindowHost, repository: &RepositoryHandle, cx: &mut A
 
 pub fn show_issues(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
     let _ = window.navigate(repository, ViewTarget::Extension(issues_id()), cx);
+}
+
+pub fn show_actions(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    let _ = window.navigate(repository, ViewTarget::Extension(actions_id()), cx);
 }
 
 /// The repository's Pull requests view, if built.
@@ -80,6 +94,65 @@ pub fn issues_view(repository: &RepositoryHandle, cx: &App) -> Option<Entity<Iss
         .iter()
         .filter(|(handle, _)| handle == repository)
         .find_map(|(_, view)| view.upgrade())
+}
+
+pub fn actions_view(repository: &RepositoryHandle, cx: &App) -> Option<Entity<ActionsView>> {
+    cx.try_global::<Router>()?
+        .actions
+        .iter()
+        .filter(|(handle, _)| handle == repository)
+        .find_map(|(_, view)| view.upgrade())
+}
+
+pub fn show_action_run(
+    window: &WindowHost,
+    repository: &RepositoryHandle,
+    target: OpenActions,
+    cx: &mut App,
+) {
+    match actions_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.open(target, cx)),
+        None => {
+            cx.default_global::<Router>()
+                .pending_actions
+                .insert(repository.clone(), target);
+        }
+    }
+    show_actions(window, repository, cx);
+}
+
+pub fn show_commit_actions(
+    window: &WindowHost,
+    repository: &RepositoryHandle,
+    remote: Option<String>,
+    head_sha: String,
+    cx: &mut App,
+) {
+    show_action_run(
+        window,
+        repository,
+        OpenActions::Commit { remote, head_sha },
+        cx,
+    );
+}
+
+pub fn refresh_actions(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    match actions_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.load(cx)),
+        None => show_actions(window, repository, cx),
+    }
+}
+
+pub fn dispatch_workflow(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    match actions_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.open_dispatch(cx)),
+        None => {
+            cx.default_global::<Router>()
+                .pending_dispatch
+                .insert(repository.clone());
+        }
+    }
+    show_actions(window, repository, cx);
 }
 
 /// Shows the Pull requests view with pull request `open` picked.
@@ -307,6 +380,27 @@ pub fn issues_navigation() -> ViewNavigation {
     )
 }
 
+pub fn actions_navigation() -> ViewNavigation {
+    ViewNavigation::new(
+        |context, cx| {
+            actions_view(&context.repository, cx).is_some_and(|view| view.read(cx).can_back())
+        },
+        |context, cx| {
+            actions_view(&context.repository, cx).is_some_and(|view| view.read(cx).can_forward())
+        },
+        |context, cx| {
+            if let Some(view) = actions_view(&context.repository, cx) {
+                view.update(cx, |view, cx| view.go_back(cx));
+            }
+        },
+        |context, cx| {
+            if let Some(view) = actions_view(&context.repository, cx) {
+                view.update(cx, |view, cx| view.go_forward(cx));
+            }
+        },
+    )
+}
+
 /// Records a new Pull requests view and hands it what it should open.
 pub fn register_pulls(
     repository: &RepositoryHandle,
@@ -328,6 +422,20 @@ pub fn register_issues(
     router.issues.retain(|(_, view)| view.upgrade().is_some());
     router.issues.push((repository.clone(), view));
     router.pending_issues.remove(repository)
+}
+
+pub fn register_actions(
+    repository: &RepositoryHandle,
+    view: WeakEntity<ActionsView>,
+    cx: &mut App,
+) -> (Option<OpenActions>, bool) {
+    let router = cx.default_global::<Router>();
+    router.actions.retain(|(_, view)| view.upgrade().is_some());
+    router.actions.push((repository.clone(), view));
+    (
+        router.pending_actions.remove(repository),
+        router.pending_dispatch.remove(repository),
+    )
 }
 
 /// Whether a new Pull requests view should focus its search.
@@ -367,8 +475,13 @@ fn prune(cx: &mut App, closed: impl Fn(&RepositoryHandle) -> bool) {
     router
         .issues
         .retain(|(handle, view)| !closed(handle) && view.upgrade().is_some());
+    router
+        .actions
+        .retain(|(handle, view)| !closed(handle) && view.upgrade().is_some());
     router.pending_pulls.retain(|handle, _| !closed(handle));
     router.pending_issues.retain(|handle, _| !closed(handle));
+    router.pending_actions.retain(|handle, _| !closed(handle));
+    router.pending_dispatch.retain(|handle| !closed(handle));
     router.pending_search.retain(|handle| !closed(handle));
     router.pending_branch.retain(|handle, _| !closed(handle));
 }
@@ -396,10 +509,19 @@ fn suspend_matching_reads(hidden: impl Fn(&RepositoryHandle) -> bool, cx: &mut A
         .filter(|(handle, _)| hidden(handle))
         .filter_map(|(_, view)| view.upgrade())
         .collect();
+    let actions: Vec<_> = router
+        .actions
+        .iter()
+        .filter(|(handle, _)| hidden(handle))
+        .filter_map(|(_, view)| view.upgrade())
+        .collect();
     for view in pulls {
         view.update(cx, |view, cx| view.suspend_reads(cx));
     }
     for view in issues {
+        view.update(cx, |view, cx| view.suspend_reads(cx));
+    }
+    for view in actions {
         view.update(cx, |view, cx| view.suspend_reads(cx));
     }
 }
@@ -407,6 +529,49 @@ fn suspend_matching_reads(hidden: impl Fn(&RepositoryHandle) -> bool, cx: &mut A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitcomet_extension_api::fake_host::{FakeWindowHost, HostRequest};
+
+    #[gpui::test]
+    fn actions_delivers_pending_targets_once_to_the_right_repository(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = FakeWindowHost::new(WindowId::from(7));
+        let repository = fake.open_repository("/fixture/project");
+        let other = fake.open_repository("/fixture/other");
+        let target = OpenActions::Run {
+            remote: Some("origin".into()),
+            run_id: 42,
+            job_id: Some(63),
+        };
+        cx.update(|cx| {
+            let host = fake.host();
+            show_action_run(&host, &repository, target.clone(), cx);
+            dispatch_workflow(&host, &repository, cx);
+            assert_eq!(
+                register_actions(&other, WeakEntity::new_invalid(), cx),
+                (None, false)
+            );
+            assert_eq!(
+                register_actions(&repository, WeakEntity::new_invalid(), cx),
+                (Some(target), true)
+            );
+            assert_eq!(
+                register_actions(&repository, WeakEntity::new_invalid(), cx),
+                (None, false)
+            );
+            show_commit_actions(&host, &other, None, "abc1234".into(), cx);
+            close_repository(&other, cx);
+            assert_eq!(
+                register_actions(&other, WeakEntity::new_invalid(), cx),
+                (None, false)
+            );
+        });
+        assert!(fake.requests().iter().any(|request| matches!(
+            request,
+            HostRequest::Navigate { repository: destination, target: ViewTarget::Extension(id) }
+                if destination == &repository && id == &actions_id()
+        )));
+    }
 
     #[test]
     fn branch_lookup_matches_the_repository_even_when_the_owner_and_branch_match() {

@@ -86,6 +86,23 @@ impl Extension for GitHubExtension {
                         .into()
                 }),
             )
+            .repository_view(
+                "actions",
+                RepositoryViewDescriptor::new(
+                    "Actions",
+                    ui::ICON_ACTIONS,
+                    |context, window, cx| {
+                        cx.new(|cx| actions::view::ActionsView::new(context, window, cx))
+                            .into()
+                    },
+                )
+                .with_focus::<actions::view::ActionsView>()
+                .with_navigation(router::actions_navigation())
+                .with_action_bar(|context, _, cx| {
+                    cx.new(|cx| ListActions::<actions::view::ActionsView>::new(context, cx))
+                        .into()
+                }),
+            )
             .status_item(
                 "branch-pull",
                 StatusItemDescriptor::new(|host, window, cx| {
@@ -136,6 +153,16 @@ impl Extension for GitHubExtension {
                 .requiring_repository(),
             )
             .command(
+                "show-actions",
+                CommandDescriptor::new("Show Actions", "GitHub", |context, _, cx| {
+                    if let Some(repository) = &context.repository {
+                        router::show_actions(&context.window, repository, cx);
+                    }
+                })
+                .with_keywords("github actions ci workflows runs logs")
+                .requiring_repository(),
+            )
+            .command(
                 "go-to-pull",
                 CommandDescriptor::new("Go to Pull Request…", "GitHub", |context, window, cx| {
                     if let Some(repository) = &context.repository {
@@ -167,6 +194,26 @@ impl Extension for GitHubExtension {
             )
             .key_binding("secondary-alt-p", "show-pulls", None)
             .key_binding("secondary-alt-i", "show-issues", None)
+            .key_binding("secondary-alt-a", "show-actions", None)
+            .command(
+                "refresh-actions",
+                CommandDescriptor::new("Refresh Actions", "GitHub", |context, _, cx| {
+                    if let Some(repository) = &context.repository {
+                        router::refresh_actions(&context.window, repository, cx);
+                    }
+                })
+                .requiring_repository(),
+            )
+            .command(
+                "dispatch-workflow",
+                CommandDescriptor::new("Run GitHub Workflow…", "GitHub", |context, _, cx| {
+                    if let Some(repository) = &context.repository {
+                        router::dispatch_workflow(&context.window, repository, cx);
+                    }
+                })
+                .with_keywords("github actions workflow dispatch trigger run")
+                .requiring_repository(),
+            )
             .command(
                 "create-pull",
                 CommandDescriptor::new("Create Pull Request…", "GitHub", |context, _, cx| {

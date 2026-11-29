@@ -7,6 +7,7 @@ pub mod log_view;
 pub mod logs;
 pub mod run_detail;
 pub mod style;
+pub mod view;
 pub mod workflow_graph;
 
 /// A deep-link target inside the Actions view: either a specific workflow run
