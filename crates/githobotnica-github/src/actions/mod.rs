@@ -1,7 +1,10 @@
 //! GitHub Actions workflows, runs, DAG flow layout, jobs, and logs.
 
 pub mod api;
+pub mod flow_canvas;
+pub mod log_view;
 pub mod logs;
+pub mod style;
 pub mod workflow_graph;
 
 /// A deep-link target inside the Actions view: either a specific workflow run

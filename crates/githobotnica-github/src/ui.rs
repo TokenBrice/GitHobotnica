@@ -16,6 +16,8 @@ use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, restrict_scroll_to_vertical_axis
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+pub use crate::actions::style::ICON_ACTIONS;
+
 macro_rules! icon_path {
     ($name:literal) => {
         concat!("extensions/dev.githobotnica.github/icons/", $name, ".svg")
@@ -39,7 +41,7 @@ pub const ICON_SEARCH: &str = "icons/zoom.svg";
 const ICON_ALERT: &str = "icons/circle_alert.svg";
 
 /// The extension's icons, as the registrar serves them.
-pub const ASSETS: [(&str, &[u8]); 9] = [
+pub const ASSETS: [(&str, &[u8]); 10] = [
     ("icons/pull.svg", include_bytes!("../assets/icons/pull.svg")),
     (
         "icons/pull_closed.svg",
@@ -70,6 +72,10 @@ pub const ASSETS: [(&str, &[u8]); 9] = [
         include_bytes!("../assets/icons/check_skipped.svg"),
     ),
     ("icons/dot.svg", include_bytes!("../assets/icons/dot.svg")),
+    (
+        "icons/actions.svg",
+        include_bytes!("../assets/icons/actions.svg"),
+    ),
 ];
 
 /// Tallest a multiline field grows before it scrolls inside its border, so
@@ -588,6 +594,7 @@ mod tests {
             ICON_COMMENT,
             ICON_DOT,
             ICON_CHECK_SKIPPED,
+            ICON_ACTIONS,
         ] {
             let local = path
                 .strip_prefix(&format!("extensions/{}/", crate::EXTENSION_ID))
