@@ -12,9 +12,13 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ureq::Body;
+use ureq::http::Response;
 
 pub const MAX_PAGES: usize = 20;
 const DETAIL_TTL: Duration = Duration::from_secs(30);
+const DOWNLOAD_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes)
@@ -56,7 +60,7 @@ impl RepoRef {
     }
 
     pub fn api_root(&self) -> String {
-        if self.host == "github.com" || self.host.ends_with(".ghe.com") {
+        if self.is_cloud() {
             format!("https://api.{}", self.host)
         } else {
             format!("{}/api/v3", self.web_root())
@@ -64,7 +68,7 @@ impl RepoRef {
     }
 
     fn graphql_url(&self) -> String {
-        if self.host == "github.com" || self.host.ends_with(".ghe.com") {
+        if self.is_cloud() {
             format!("{}/graphql", self.api_root())
         } else {
             format!("{}/api/graphql", self.web_root())
@@ -73,6 +77,10 @@ impl RepoRef {
 
     pub fn web_url(&self) -> String {
         format!("{}/{}", self.web_root(), self.slug())
+    }
+
+    pub(crate) fn is_cloud(&self) -> bool {
+        self.host == "github.com" || self.host.ends_with(".ghe.com")
     }
 }
 
@@ -97,6 +105,7 @@ fn fail(message: impl Into<String>) -> ApiError {
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
+    download_agent: ureq::Agent,
     token: Arc<SecretToken>,
     session: u64,
     host: Arc<str>,
@@ -115,6 +124,9 @@ impl fmt::Debug for Client {
 #[derive(Clone, Copy)]
 enum Method {
     Get,
+    GetDownload,
+    GetRaw,
+    GetCommit,
     GraphQlRead,
     Post,
     Put,
@@ -256,7 +268,7 @@ impl Client {
 
     pub(crate) fn for_host(token: SecretToken, host: String) -> Self {
         static SESSION: AtomicU64 = AtomicU64::new(0);
-        let agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(10)))
             .https_only(true)
@@ -267,8 +279,20 @@ impl Client {
             .http_status_as_error(false)
             .build()
             .into();
+        let download_agent = ureq::Agent::config_builder()
+            .tls_config(agent.config().tls_config().clone())
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(DOWNLOAD_HEADER_TIMEOUT))
+            .timeout_recv_body(Some(DOWNLOAD_BODY_TIMEOUT))
+            .https_only(true)
+            .max_redirects(0)
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+            .http_status_as_error(false)
+            .build()
+            .into();
         Self {
             agent,
+            download_agent,
             token: Arc::new(token),
             host: Arc::from(host),
             session: SESSION.fetch_add(1, Ordering::Relaxed),
@@ -276,6 +300,13 @@ impl Client {
             rate_limit: Arc::default(),
             details: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_agent(mut self, agent: ureq::Agent) -> Self {
+        self.download_agent = agent.clone();
+        self.agent = agent;
+        self
     }
 
     pub fn token(&self) -> &str {
@@ -295,7 +326,7 @@ impl Client {
         self
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -317,10 +348,21 @@ impl Client {
         repo.host == *self.host
     }
 
-    fn decorate<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+    fn decorate<B>(
+        &self,
+        request: ureq::RequestBuilder<B>,
+        method: Method,
+    ) -> ureq::RequestBuilder<B> {
         request
             .header("Authorization", format!("Bearer {}", self.token()))
-            .header("Accept", "application/vnd.github+json")
+            .header(
+                "Accept",
+                if matches!(method, Method::GetRaw) {
+                    "application/vnd.github.raw+json"
+                } else {
+                    "application/vnd.github+json"
+                },
+            )
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", user_agent())
     }
@@ -333,6 +375,24 @@ impl Client {
         body: Option<&Value>,
         etag: Option<&str>,
     ) -> Result<(Vec<u8>, Option<String>, u16)> {
+        self.send_with(repo, method, path, body, etag, |mut response| {
+            if response.status().as_u16() == 304 {
+                Ok(Vec::new())
+            } else {
+                response.body_mut().read_to_vec()
+            }
+        })
+    }
+
+    fn send_with<T>(
+        &self,
+        repo: &RepoRef,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        etag: Option<&str>,
+        read_response: impl Fn(Response<Body>) -> std::result::Result<T, ureq::Error>,
+    ) -> Result<(T, Option<String>, u16)> {
         if !self.supports(repo) {
             return Err(fail(format!(
                 "Sign in to {} to access {}",
@@ -346,7 +406,14 @@ impl Client {
             format!("{}{path}", repo.api_root())
         };
         let payload = body.map(Value::to_string).unwrap_or_default();
-        let read = matches!(method, Method::Get | Method::GraphQlRead);
+        let read = matches!(
+            method,
+            Method::Get
+                | Method::GetDownload
+                | Method::GetRaw
+                | Method::GetCommit
+                | Method::GraphQlRead
+        );
         for attempt in 0..=2 {
             if self.cancelled() {
                 return Err(fail("GitHub request cancelled"));
@@ -370,23 +437,31 @@ impl Client {
                 return Err(rate_limit_error(until));
             }
             let response = match method {
-                Method::Get => {
-                    let mut request = self.decorate(self.agent.get(&url));
+                Method::Get | Method::GetDownload | Method::GetRaw | Method::GetCommit => {
+                    let mut request = self.decorate(self.agent.get(&url), method);
+                    if matches!(method, Method::GetDownload) {
+                        request = request
+                            .config()
+                            .timeout_global(None)
+                            .timeout_recv_response(Some(DOWNLOAD_HEADER_TIMEOUT))
+                            .timeout_recv_body(Some(DOWNLOAD_BODY_TIMEOUT))
+                            .build();
+                    }
                     if let Some(etag) = etag {
                         request = request.header("If-None-Match", etag);
                     }
                     request.call()
                 }
                 Method::Post | Method::GraphQlRead => self
-                    .decorate(self.agent.post(&url))
+                    .decorate(self.agent.post(&url), method)
                     .header("Content-Type", "application/json")
                     .send(payload.as_bytes()),
                 Method::Put => self
-                    .decorate(self.agent.put(&url))
+                    .decorate(self.agent.put(&url), method)
                     .header("Content-Type", "application/json")
                     .send(payload.as_bytes()),
                 Method::Patch => self
-                    .decorate(self.agent.patch(&url))
+                    .decorate(self.agent.patch(&url), method)
                     .header("Content-Type", "application/json")
                     .send(payload.as_bytes()),
             };
@@ -411,44 +486,113 @@ impl Client {
                 .get("etag")
                 .and_then(|etag| etag.to_str().ok())
                 .map(str::to_owned);
-            if status == 304 && etag.is_some() && matches!(method, Method::Get) {
-                return Ok((Vec::new(), response_etag, status));
-            }
             if retry && matches!(status, 502..=504) {
                 backoff(attempt);
                 continue;
             }
-            let bytes = match response.body_mut().read_to_vec() {
-                Ok(bytes) => bytes,
+            let accepted = response.status().is_success()
+                || (status == 304 && etag.is_some() && matches!(method, Method::Get))
+                || (matches!(method, Method::GetDownload)
+                    && matches!(status, 301 | 302 | 303 | 307 | 308 | 404 | 410))
+                || (matches!(method, Method::GetCommit) && matches!(status, 404 | 422));
+            let result = if accepted {
+                read_response(response)
+            } else {
+                match response.body_mut().read_to_vec() {
+                    Ok(bytes) => return Err(self.response_error(status, &bytes)),
+                    Err(error) => Err(error),
+                }
+            };
+            match result {
+                Ok(value) => return Ok((value, response_etag, status)),
                 Err(ureq::Error::Io(error))
                     if retry && error.kind() == std::io::ErrorKind::ConnectionReset =>
                 {
                     backoff(attempt);
-                    continue;
                 }
                 Err(error) => return Err(fail(format!("Could not read GitHub's answer: {error}"))),
-            };
-            if !(200..300).contains(&status) {
-                let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                if matches!(status, 403 | 429) {
-                    let mut rate = self.rate_limit.lock().unwrap();
-                    let now = unix_now();
-                    if rate.paused_until(now, false).is_none()
-                        && value["message"]
-                            .as_str()
-                            .is_some_and(|text| text.to_ascii_lowercase().contains("rate limit"))
-                    {
-                        rate.cooldown_until = Some(now + 60);
-                    }
-                    if let Some(until) = rate.paused_until(now, false) {
-                        return Err(rate_limit_error(until));
-                    }
-                }
-                return Err(fail(describe_failure(status, &value)));
             }
-            return Ok((bytes, response_etag, status));
         }
         unreachable!("the last request attempt returns a result")
+    }
+
+    fn response_error(&self, status: u16, bytes: &[u8]) -> ApiError {
+        let value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+        if matches!(status, 403 | 429) {
+            let mut rate = self.rate_limit.lock().unwrap();
+            let now = unix_now();
+            if rate.paused_until(now, false).is_none()
+                && value["message"]
+                    .as_str()
+                    .is_some_and(|text| text.to_ascii_lowercase().contains("rate limit"))
+            {
+                rate.cooldown_until = Some(now + 60);
+            }
+            if let Some(until) = rate.paused_until(now, false) {
+                return rate_limit_error(until);
+            }
+        }
+        fail(describe_failure(status, &value))
+    }
+
+    pub(crate) fn rest_get<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+    ) -> Result<(T, bool)> {
+        let ((bytes, has_more), _, _) =
+            self.send_with(repo, Method::Get, path, None, None, |mut response| {
+                let has_more = response.headers().get_all("link").iter().any(|header| {
+                    header.to_str().is_ok_and(|links| {
+                        links
+                            .split(',')
+                            .any(|link| link.trim_end().ends_with("; rel=\"next\""))
+                    })
+                });
+                Ok((response.body_mut().read_to_vec()?, has_more))
+            })?;
+        Ok((decode(&bytes)?, has_more))
+    }
+
+    pub(crate) fn rest_download(&self, repo: &RepoRef, path: &str) -> Result<Response<Body>> {
+        self.send_with(repo, Method::GetDownload, path, None, None, Ok)
+            .map(|(response, _, _)| response)
+    }
+
+    pub(crate) fn download_agent(&self) -> ureq::Agent {
+        self.download_agent.clone()
+    }
+
+    pub(crate) fn rest_raw(&self, repo: &RepoRef, path: &str) -> Result<Body> {
+        let (response, _, status) = self.send_with(repo, Method::GetRaw, path, None, None, Ok)?;
+        if status != 200 {
+            return Err(fail(format!(
+                "Unexpected GitHub content response ({status})"
+            )));
+        }
+        Ok(response.into_body())
+    }
+
+    pub(crate) fn rest_commit<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+    ) -> Result<Option<T>> {
+        let (bytes, _, status) =
+            self.send_with(repo, Method::GetCommit, path, None, None, |mut response| {
+                if response.status().as_u16() == 200 {
+                    response.body_mut().read_to_vec()
+                } else {
+                    Ok(Vec::new())
+                }
+            })?;
+        match status {
+            200 => decode(&bytes).map(Some),
+            404 | 422 => Ok(None),
+            _ => Err(fail(format!(
+                "Unexpected GitHub commit response ({status})"
+            ))),
+        }
     }
 
     fn mutate(&self, repo: &RepoRef, method: Method, path: &str, body: Value) -> Result<Vec<u8>> {
@@ -1227,20 +1371,37 @@ impl Client {
     }
 
     pub fn rerun_failed_jobs(&self, repo: &RepoRef, run_id: u64) -> Result<()> {
-        self.mutate(
+        self.post_actions_mutation(
             repo,
-            Method::Post,
             &format!(
                 "/repos/{}/actions/runs/{run_id}/rerun-failed-jobs",
                 repo.slug()
             ),
             json!({}),
-        )?;
+        )
+    }
+
+    pub(crate) fn post_actions_mutation(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+        body: Value,
+    ) -> Result<()> {
+        self.post_actions_response(repo, path, body).map(|_| ())
+    }
+
+    pub(crate) fn post_actions_response(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+        body: Value,
+    ) -> Result<(Vec<u8>, u16)> {
+        let (bytes, _, status) = self.send(repo, Method::Post, path, Some(&body), None)?;
         // A workflow run can provide checks for multiple cached pull requests.
         let mut cache = self.details.lock().unwrap();
         cache.pulls.clear();
         cache.generation = cache.generation.wrapping_add(1);
-        Ok(())
+        Ok((bytes, status))
     }
 
     /// Creates a pending review with its first thread, or adds a thread to an existing review.
@@ -1997,6 +2158,17 @@ pub struct WorkflowRun {
     pub resource_path: Option<String>,
 }
 
+impl CheckSuite {
+    pub(crate) fn workflow_run_id(&self) -> Option<u64> {
+        let run = self.workflow_run.as_ref()?;
+        // GitHub's Int field can overflow for newer run IDs.
+        run.database_id.or_else(|| {
+            let (_, path) = run.resource_path.as_deref()?.split_once("/actions/runs/")?;
+            path.split('/').next()?.parse().ok()
+        })
+    }
+}
+
 /// How a check looks, whatever kind it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
@@ -2022,12 +2194,7 @@ impl CheckContext {
         let Self::CheckRun { check_suite, .. } = self else {
             return None;
         };
-        let run = check_suite.as_ref()?.workflow_run.as_ref()?;
-        // GitHub's Int field can overflow for newer run IDs.
-        run.database_id.or_else(|| {
-            let (_, path) = run.resource_path.as_deref()?.split_once("/actions/runs/")?;
-            path.split('/').next()?.parse().ok()
-        })
+        check_suite.as_ref()?.workflow_run_id()
     }
 
     pub fn name(&self) -> &str {

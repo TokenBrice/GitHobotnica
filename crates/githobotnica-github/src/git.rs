@@ -6,7 +6,7 @@ use process_wrap::std::*;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -60,9 +60,18 @@ fn has_ssh_command(workdir: &Path) -> bool {
 }
 
 pub(crate) fn bounded_output(
+    command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<Output> {
+    bounded_output_with_limit(command, input, timeout, u64::MAX)
+}
+
+fn bounded_output_with_limit(
     mut command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
+    limit: u64,
 ) -> io::Result<Output> {
     command
         .stdin(if input.is_some() {
@@ -85,8 +94,8 @@ pub(crate) fn bounded_output(
     let deadline = Instant::now() + timeout;
     let mut child = command.spawn()?;
     drop(command);
-    let stdout = drain(child.stdout().take());
-    let stderr = drain(child.stderr().take());
+    let stdout = drain(child.stdout().take(), limit);
+    let stderr = drain(child.stderr().take(), limit);
     let result = (|| {
         if let Some(input) = input {
             child
@@ -131,11 +140,11 @@ pub(crate) fn bounded_output(
     }
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<io::Result<Vec<u8>>> {
+fn drain(pipe: Option<impl Read + Send + 'static>, limit: u64) -> JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut bytes)?;
+        if let Some(pipe) = pipe {
+            pipe.take(limit).read_to_end(&mut bytes)?;
         }
         Ok(bytes)
     })
@@ -196,6 +205,67 @@ fn validate_remote(name: &str) -> Result<(), String> {
 
 pub(crate) fn is_oid(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) const MAX_COMMIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub(crate) fn validate_commit_file(sha: &str, path: &str) -> Result<(), String> {
+    if !is_oid(sha) {
+        return Err("Invalid Git commit ID".into());
+    }
+    if path.is_empty()
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|component| component == ".")
+        || Path::new(path)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("Invalid Git file path: {path:?}"));
+    }
+    Ok(())
+}
+
+/// Reads a UTF-8 blob at a commit that is already available locally.
+pub fn file_at_commit(workdir: &Path, sha: &str, path: &str) -> Result<Option<String>, String> {
+    validate_commit_file(sha, path)?;
+    let expression = format!("{sha}:{path}");
+    let read = |args: &[&str], input: Option<&[u8]>, limit| {
+        let mut command = git(workdir);
+        command
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["--no-pager", "--no-replace-objects"])
+            .args(args);
+        bounded_output_with_limit(command, input, Duration::from_secs(15), limit)
+            .map_err(|error| format!("Could not read Git file: {error}"))
+    };
+    // Check the type and size before asking Git to materialize the object.
+    let object = read(
+        &["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+        Some(format!("{expression}\n").as_bytes()),
+        1024,
+    )?;
+    let blob_size = str::from_utf8(&object.stdout)
+        .ok()
+        .and_then(|info| info.strip_prefix("blob ")?.trim_end().parse::<u64>().ok());
+    if !object.status.success() || !blob_size.is_some_and(|size| size <= MAX_COMMIT_FILE_BYTES) {
+        return Ok(None);
+    }
+    let output = read(
+        &[
+            "show",
+            "--no-textconv",
+            "--end-of-options",
+            &expression,
+            "--",
+        ],
+        None,
+        MAX_COMMIT_FILE_BYTES + 1,
+    )?;
+    if !output.status.success() || output.stdout.len() as u64 > MAX_COMMIT_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(output.stdout).ok())
 }
 
 /// Passes the token only to the HTTPS fallback on github.com. Git needs an
@@ -695,6 +765,43 @@ mod tests {
         }
         assert!(!is_oid(&"1".repeat(39)));
         assert!(!is_oid(&"1".repeat(65)));
+    }
+
+    #[test]
+    fn reads_only_committed_blobs_within_the_file_limit() {
+        let repo = tempfile::tempdir().unwrap();
+        let workdir = repo.path();
+        run_git(workdir, &["init", "--initial-branch=main"]);
+        std::fs::create_dir(workdir.join("workflows")).unwrap();
+        let workflow = "workflows/ci..nightly.yml";
+        std::fs::write(workdir.join(workflow), "name: CI\n").unwrap();
+        std::fs::write(workdir.join("binary"), [0xff]).unwrap();
+        let at_limit = "x".repeat(MAX_COMMIT_FILE_BYTES as usize);
+        std::fs::write(workdir.join("at-limit"), &at_limit).unwrap();
+        std::fs::write(workdir.join("over-limit"), format!("{at_limit}x")).unwrap();
+        run_git(workdir, &["add", "."]);
+        run_git(workdir, &["commit", "-m", "workflows"]);
+        let sha = run_git(workdir, &["rev-parse", "HEAD"]);
+        std::fs::write(workdir.join(workflow), "name: uncommitted\n").unwrap();
+
+        assert_eq!(
+            file_at_commit(workdir, &sha, workflow).unwrap().as_deref(),
+            Some("name: CI\n")
+        );
+        assert_eq!(
+            file_at_commit(workdir, &sha, "at-limit").unwrap(),
+            Some(at_limit)
+        );
+        for path in ["missing.yml", "workflows", "over-limit", "binary"] {
+            assert_eq!(file_at_commit(workdir, &sha, path).unwrap(), None, "{path}");
+        }
+        for path in ["../secret", "/abs", "workflows\\ci..nightly.yml"] {
+            assert!(file_at_commit(workdir, &sha, path).is_err(), "{path:?}");
+        }
+        assert_eq!(
+            file_at_commit(workdir, &"1".repeat(sha.len()), workflow).unwrap(),
+            None
+        );
     }
 
     #[test]

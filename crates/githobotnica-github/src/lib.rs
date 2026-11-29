@@ -1,6 +1,7 @@
 //! GitHub in GitHobotnica: pull requests with review in the diff, checks,
 //! and issues, built on GitComet's public extension API only.
 
+pub mod actions;
 pub mod api;
 pub mod auth;
 mod commit_details;
