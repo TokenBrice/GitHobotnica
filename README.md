@@ -75,15 +75,20 @@ From the checkout, install the binary and open a repository from your
 Hyprland session:
 
 ```bash
-install -Dm755 target/release-local/githobotnica "$HOME/.local/bin/githobotnica"
+scripts/install-githobotnica-linux.sh
+scripts/install-githobotnica-linux.sh --check
 "$HOME/.local/bin/githobotnica" /path/to/repository
 ```
 
-On startup, GitHobotnica can register a per-user desktop entry and icon.
-Choose **Install desktop integration** in the app menu to register
-explicitly from the installed binary. Search for **GitHobotnica** in your
-application launcher. The native Wayland window uses the `githobotnica`
-app ID for Hyprland window rules.
+The [Linux installer](scripts/install-githobotnica-linux.sh) adds the desktop
+entry and icons. Search for **GitHobotnica** in your application launcher.
+The native Wayland window uses the `githobotnica` app ID for Hyprland rules.
+For a system package on Arch or EndeavourOS, run `makepkg -si` in the
+directory containing the [source PKGBUILD](packaging/githobotnica/PKGBUILD).
+
+On Caelestia, run [`scripts/caelestia-sync-theme.py`](scripts/caelestia-sync-theme.py)
+and choose **Caelestia** in **Settings → Appearance**. Use `--watch` to
+follow scheme changes, or run the script from Caelestia's `theme.postHook`.
 
 <details>
 <summary>Debian and Ubuntu</summary>

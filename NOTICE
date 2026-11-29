@@ -46,6 +46,6 @@ them. Also modified in November 2026 to:
   crates/gitcomet-extension-api/src/annotations.rs,
   crates/gitcomet-state/src/{model/operations.rs,store/reducer/actions_emit_effects.rs,store/reducer/external_and_history.rs,store/tests/actions_emit_effects/sequencers.rs},
   crates/gitcomet-syntax/src/prepared/drop_queue.rs, and
-  crates/gitcomet-ui-gpui/src/view/{mod.rs,toast_host.rs,panes/main.rs,panes/main/tests.rs,panes/diff/core_impl/live_syntax.rs,panes/history/annotations.rs,panes/history/history_panel.rs,panels/popover/tests/cherry_pick.rs,rows/history/mod.rs,rows/history_canvas.rs,rows/history_canvas/annotation_paint.rs}.
+  crates/gitcomet-ui-gpui/src/view/{mod.rs,toast_host.rs,panes/main.rs,panes/main/tests.rs,panes/diff/core_impl/live_syntax.rs,panes/history/annotations.rs,panes/history/history_panel.rs,panels/popover/tests/cherry_pick.rs,rows/history/mod.rs,rows/history_canvas.rs,rows/history_canvas/annotation_paint.rs,rows/benchmarks/extension_fixtures.rs}.
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

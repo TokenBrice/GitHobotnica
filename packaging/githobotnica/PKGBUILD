@@ -1,0 +1,58 @@
+pkgname=githobotnica-git
+pkgver=0.1.0.r803.gde262434
+pkgrel=1
+pkgdesc='Desktop Git client with GitHub pull requests, reviews, checks and issues'
+arch=('x86_64' 'aarch64')
+url='https://github.com/TokenBrice/GitHobotnica'
+license=('AGPL-3.0-only')
+depends=(
+  'git'
+  'glibc'
+  'libgcc'
+  'hicolor-icon-theme'
+  'fontconfig'
+  'freetype2'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'wayland'
+  'libglvnd'
+)
+makedepends=('rust>=1:1.100.0' 'clang' 'mold' 'pkgconf' 'jq')
+optdepends=(
+  'xdg-desktop-portal-gtk: native file chooser portal for Hyprland/Wayland'
+  'github-cli: sign in to GitHub via gh auth login'
+  'git-lfs: Git LFS support'
+  'gnupg: commit signature verification'
+  'openssh: SSH remotes'
+  'vulkan-icd-loader: preferred Vulkan renderer (otherwise uses EGL)'
+)
+options=('!debug')
+source=("githobotnica::git+${url}.git#branch=githobotnica")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/githobotnica"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/githobotnica/Cargo.toml)
+  printf '%s.r%s.g%s\n' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd "$srcdir/githobotnica"
+  CARGO_TARGET_DIR=target cargo build --locked --release -p githobotnica
+}
+
+package() {
+  cd "$srcdir/githobotnica"
+  local assets=crates/githobotnica/assets
+  local icons="$pkgdir/usr/share/icons/hicolor"
+  install -Dm755 target/release/githobotnica "$pkgdir/usr/bin/githobotnica"
+  install -Dm644 "$assets/linux/githobotnica.desktop" "$pkgdir/usr/share/applications/githobotnica.desktop"
+  install -Dm644 "$assets/window-icon.png" "$icons/32x32/apps/githobotnica.png"
+  install -Dm644 "$assets/app-icon-48.png" "$icons/48x48/apps/githobotnica.png"
+  install -Dm644 "$assets/app-icon.png" "$icons/512x512/apps/githobotnica.png"
+  install -Dm644 "$assets/logo.svg" "$icons/scalable/apps/githobotnica.svg"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/githobotnica" LICENSE-AGPL-3.0 NOTICE
+  install -Dm644 README.md "$pkgdir/usr/share/doc/githobotnica/README.md"
+}

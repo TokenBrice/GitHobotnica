@@ -351,16 +351,19 @@ pub struct EmptyExtensionFrameFixture {
 }
 impl Default for EmptyExtensionFrameFixture {
     fn default() -> Self {
-        Self::new(false, 0)
+        Self::new(None, 0)
     }
 }
 impl EmptyExtensionFrameFixture {
-    fn new(annotated: bool, commits: usize) -> Self {
+    fn new(annotation: Option<AnnotationExtension>, commits: usize) -> Self {
         let mut cx = gpui::TestAppContext::single();
-        if annotated {
+        if let Some(annotation) = annotation {
+            if annotation.avatar.is_some() {
+                cx.executor().allow_parking();
+            }
             cx.update(|cx| {
                 crate::view::extension_host::install(
-                    Registry::build(vec![Box::new(AnnotationExtension)]).unwrap(),
+                    Registry::build(vec![Box::new(annotation)]).unwrap(),
                     cx,
                 )
             });
@@ -417,23 +420,79 @@ impl EmptyExtensionFrameFixture {
     }
 }
 
-struct AnnotationExtension;
+struct AnnotationExtension {
+    avatar: Option<gpui::SharedString>,
+}
+
 impl Extension for AnnotationExtension {
     fn id(&self) -> ExtensionId {
         ExtensionId::new("com.example.annotation-benchmark").unwrap()
     }
     fn register(&self, r: &mut Registrar) {
+        let avatar = self.avatar.clone();
         r.history_annotator(
             "marks",
-            HistoryAnnotator::new(SlotSignal::default(), |_, _, _| {
-                HistoryRowAnnotation::default()
+            HistoryAnnotator::new(SlotSignal::default(), move |_, commit, _| {
+                let annotation = HistoryRowAnnotation::default()
                     .with_opacity(0.75)
                     .with_leading(RowMark::new(gpui::red()).with_glyph(RowGlyph::Text("●".into())))
-                    .with_trailing(RowMark::new(gpui::green()).with_label("Checked"))
-                    .with_range(HistoryRangeMark::new(gpui::blue(), false, false))
+                    .with_range(HistoryRangeMark::new(gpui::blue(), false, false));
+                match &avatar {
+                    Some(uri) => annotation
+                        .with_avatar(uri.clone())
+                        .with_avatar_on_every_row(true)
+                        .with_detail(format!(
+                            "Keep History responsive while loading changes for {}.",
+                            commit.summary
+                        ))
+                        .with_trailing(RowMark::new(gpui::blue()).with_label("#123"))
+                        .with_trailing(
+                            RowMark::new(gpui::green())
+                                .with_glyph(RowGlyph::Text("✓".into()))
+                                .with_label("Checks passed"),
+                        ),
+                    None => {
+                        annotation.with_trailing(RowMark::new(gpui::green()).with_label("Checked"))
+                    }
+                }
             }),
         );
     }
+}
+
+/// Warms the production avatar cache with a unique fixture image and removes its disk entry.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bench setup writes a temporary avatar cache entry"
+)]
+fn fixture_avatar() -> (gpui::SharedString, tempfile::TempPath) {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write as _;
+
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
+        .expect("an avatar cache directory");
+    let cache = cache
+        .join(gitcomet_core::identity::current().executable_name())
+        .join("avatars");
+    std::fs::create_dir_all(&cache).unwrap();
+    let mut pixels = tempfile::NamedTempFile::new_in(&cache).unwrap();
+    let uri = format!(
+        "benchmark-avatar:{}",
+        pixels.path().file_name().unwrap().to_string_lossy()
+    );
+    let entry = cache.join(gitcomet_core::hex::encode(&Sha256::digest(uri.as_bytes())));
+    // The production cache reads raw 48 × 48 BGRA pixels before resolving the URI.
+    pixels
+        .write_all(&[0xb0, 0x80, 0x50, 0xff].repeat(48 * 48))
+        .unwrap();
+    pixels.persist_noclobber(&entry).unwrap();
+    (
+        uri.into(),
+        tempfile::TempPath::try_from_path(entry).unwrap(),
+    )
 }
 
 /// Paints the same history viewport with and without a descriptor annotator.
@@ -444,10 +503,40 @@ pub struct HistoryAnnotationFrameFixture {
 impl HistoryAnnotationFrameFixture {
     pub fn new(annotated: bool) -> Self {
         Self {
-            shell: EmptyExtensionFrameFixture::new(annotated, 5_000),
+            shell: EmptyExtensionFrameFixture::new(
+                annotated.then_some(AnnotationExtension { avatar: None }),
+                5_000,
+            ),
             next: 0,
         }
     }
+
+    /// The `history_annotations/rich` case paints a loaded avatar, detail and two badges.
+    pub fn new_rich() -> Self {
+        let (uri, _cache_entry) = fixture_avatar();
+        let shell = EmptyExtensionFrameFixture::new(
+            Some(AnnotationExtension {
+                avatar: Some(uri.clone()),
+            }),
+            5_000,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while shell
+            .cx
+            .update(|cx| crate::avatar_cache::image(&uri, cx))
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture avatar did not load"
+            );
+            shell.cx.run_until_parked();
+            shell.cx.executor().advance_clock(Duration::from_millis(60));
+            std::thread::yield_now();
+        }
+        Self { shell, next: 0 }
+    }
+
     pub fn frame(&mut self) {
         self.next = (self.next + 24) % 4_800;
         self.shell
@@ -471,6 +560,15 @@ impl HistoryAnnotationFrameFixture {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+#[test]
+fn history_annotations_rich_paints_scrolled_frames() {
+    let mut fixture = HistoryAnnotationFrameFixture::new_rich();
+    fixture.frame();
+    fixture.frame();
+}
+
 impl EmptyExtensionFrameFixture {
     pub fn frame(&mut self) -> u64 {
         crate::view::perf::take_extension_dispatch_calls();

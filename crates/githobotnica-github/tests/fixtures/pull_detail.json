@@ -1,0 +1,110 @@
+{
+  "data": {
+    "repository": {
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": false,
+      "viewerPermission": "WRITE",
+      "pullRequest": {
+        "id": "PR_recorded",
+        "number": 123,
+        "title": "Keep the history visible during refresh",
+        "body": "Retain the existing rows until the next page arrives.",
+        "url": "https://github.com/fixture/project/pull/123",
+        "state": "OPEN",
+        "isDraft": false,
+        "merged": false,
+        "mergeable": "MERGEABLE",
+        "reviewDecision": null,
+        "createdAt": "2026-11-20T12:00:00Z",
+        "additions": 10,
+        "deletions": 2,
+        "changedFiles": 3,
+        "baseRefName": "main",
+        "baseRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headRefName": "history-refresh",
+        "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "isCrossRepository": false,
+        "author": { "login": "author" },
+        "headRepositoryOwner": { "login": "fixture" },
+        "commitCount": { "totalCount": 2 },
+        "reviewRequests": { "nodes": [] },
+        "comments": { "nodes": [] },
+        "reviews": { "nodes": [] },
+        "reviewThreads": {
+          "pageInfo": { "hasNextPage": true, "endCursor": "threads-2" },
+          "nodes": [
+            null,
+            {
+              "id": "PRRT_outdated",
+              "isResolved": false,
+              "isOutdated": true,
+              "path": "src/history.rs",
+              "line": null,
+              "originalLine": 17,
+              "startLine": null,
+              "diffSide": "RIGHT",
+              "comments": {
+                "pageInfo": { "hasNextPage": true, "endCursor": "comments-2" },
+                "nodes": [
+                  {
+                    "id": "PRRC_original",
+                    "fullDatabaseId": "3000000033",
+                    "author": { "login": "reviewer" },
+                    "body": "This range can change while loading.",
+                    "createdAt": "2026-11-20T15:01:00Z",
+                    "diffHunk": "@@ -12,2 +16,2 @@\n+let range = visible_range();"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "files": {
+          "pageInfo": { "hasNextPage": false, "endCursor": "files-end" },
+          "nodes": [
+            { "path": "src/history.rs", "viewerViewedState": "VIEWED" },
+            { "path": "src/cache.rs", "viewerViewedState": "UNVIEWED" },
+            { "path": "src/previous.rs", "viewerViewedState": "DISMISSED" }
+          ]
+        },
+        "lastCommit": {
+          "nodes": [{
+            "commit": {
+              "statusCheckRollup": {
+                "id": "SCR_recorded",
+                "state": "FAILURE",
+                "contexts": {
+                  "pageInfo": { "hasNextPage": true, "endCursor": "checks-2" },
+                  "nodes": [
+                    {
+                      "__typename": "CheckRun",
+                      "name": "Rust tests",
+                      "status": "COMPLETED",
+                      "conclusion": "SUCCESS",
+                      "detailsUrl": "https://github.com/fixture/project/actions/runs/5000000042",
+                      "checkSuite": {
+                        "workflowRun": {
+                          "databaseId": 5000000042,
+                          "resourcePath": "/fixture/project/actions/runs/5000000042"
+                        }
+                      }
+                    },
+                    {
+                      "__typename": "StatusContext",
+                      "context": "coverage",
+                      "state": "FAILURE",
+                      "targetUrl": "https://coverage.example/fixture/project/123",
+                      "description": "Coverage decreased"
+                    }
+                  ]
+                }
+              }
+            }
+          }]
+        }
+      }
+    }
+  },
+  "errors": [{ "message": "One review thread is no longer visible", "path": ["repository", "pullRequest", "reviewThreads", "nodes", 0] }]
+}

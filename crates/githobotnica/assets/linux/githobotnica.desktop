@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=GitHobotnica
+GenericName=Git Client
+Comment=Git client with GitHub pull requests, reviews, checks and issues
+Exec=githobotnica %f
+Icon=githobotnica
+Terminal=false
+Type=Application
+Categories=Development;RevisionControl;
+StartupNotify=true
+StartupWMClass=githobotnica

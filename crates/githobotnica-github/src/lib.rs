@@ -342,3 +342,11 @@ fn ref_url(context: &RefMenuContext, permalink: bool, cx: &App) -> Result<String
     }
     Ok(url.into())
 }
+
+#[cfg(test)]
+#[path = "../tests/support/bare_remote.rs"]
+mod bare_remote_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/fake_host.rs"]
+mod fake_host_tests;

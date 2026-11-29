@@ -25,6 +25,11 @@ order on odd pairs; pass --reverse in a second session.
 
 Each run gets its own headless mutter unless --display desktop (see
 scripts/profiling/README.md). Input is always dispatched inside the app.
+
+For history-scroll-240hz, use a githobotnica binary and a long indexed
+repository with GitHub author avatars. Run on a fixed-refresh 5120×1440
+desktop at 240 Hz with the app filling the output. The run starts with an
+empty avatar cache and repeats the initial sweep after a warm-up.
 """
 
 import argparse
@@ -62,6 +67,9 @@ ACTIVATION_TARGETS = {f"activate_{index:02}": "primary" if index % 2 == 0 else "
 IGNORED_DIR = "build"
 WINDOW_SIZE = (1400, 900)
 REFRESH_HZ = 60
+HISTORY_240HZ = "history-scroll-240hz"
+ULTRAWIDE_SIZE = (5120, 1440)
+ULTRAWIDE_HZ = 239.76
 # Runs share the drivers' pipeline cache, or every launch would be a first
 # launch; --cold-gpu-cache measures that one.
 GPU_SHADER_CACHE = ROOT / "target/profiling/gpu-shader-cache"
@@ -279,6 +287,19 @@ def history_scroll_steps():
              "interval_ms": 16, "flip_every": 150, "witness": {"kind": "history_scrolled"}}]
 
 
+def history_240hz_steps():
+    sweep = {"do": "scroll", "target": "history", "delta_px": -96, "repeat": 800,
+             "interval_ms": 4, "flip_every": 400, "witness": {"kind": "history_scrolled"}}
+    return [
+        {"do": "phase", "name": "cold_avatar_sweep"}, sweep,
+        {"do": "phase", "name": "avatar_warmup"}, {"do": "settle", "ms": 3000},
+        {"do": "phase", "name": "warm_avatar_sweep"}, sweep.copy(),
+        {"do": "phase", "name": "cold_range_crossings"},
+        {"do": "drag_history", "to_fraction": 0.75, "steps": 400, "interval_ms": 4,
+         "wait_for_rows": True},
+    ]
+
+
 def check_diff_navigation_fixture(repository):
     env = fixture_env()
     status = git(repository, "status", "--porcelain=v1", "-z", "--untracked-files=all", env=env)
@@ -299,6 +320,8 @@ def scenario(name, repository, save_file=SAVE_FILE, secondary=None, cycles=100):
         # massive timeline must wait for its published index and visible text.
         ready.append({"do": "wait_ready", "timeout_ms": 180_000, "indexed": True})
     ready.append({"do": "settle", "ms": 3000})
+    if name == HISTORY_240HZ:
+        return {"version": 1, "steps": ready + history_240hz_steps()}
     if name == "repo-picker":
         return picker_scenario(ready)
     others = list(secondary) if isinstance(secondary, (list, tuple)) else ([secondary] if secondary else [])
@@ -556,7 +579,7 @@ def scenario(name, repository, save_file=SAVE_FILE, secondary=None, cycles=100):
 SCENARIOS = ("startup", "idle", "idle-minimized", "idle-hidden-terminal", "two-windows-idle", "history-select",
              "history-hover", "history-hover-stationary", "history-drag", "history-jump", "history-reopen", "repo-picker",
              "pane-resize", "pane-resize-diff",
-             "history-select-burst", "history-scroll", "history-scroll-tabs", "window-activation", "diff-navigation", "status-save", "status-burst", "status-touch",
+             "history-select-burst", "history-scroll", HISTORY_240HZ, "history-scroll-tabs", "window-activation", "diff-navigation", "status-save", "status-burst", "status-touch",
              "ignored-churn", "repo-tabs", "repo-tabs-edit", "diff-open", "still",
              "diff-search", "terminal-output", "settings", "lifecycle")
 
@@ -793,12 +816,33 @@ class HeadlessCompositor:
         self.log.close()
 
 
+def ultrawide_monitor():
+    """Read the active physical mode when running under Hyprland."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    result = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, check=True, timeout=5)
+    monitor = next((m for m in json.loads(result.stdout) if m["focused"]), None)
+    if (not monitor or (monitor["width"], monitor["height"]) != ULTRAWIDE_SIZE
+            or abs(monitor["refreshRate"] - ULTRAWIDE_HZ) > 0.5
+            or monitor.get("vrr") or monitor.get("hardwareDetails", {}).get("backend") == "headless"):
+        raise ValueError(f"{HISTORY_240HZ} requires a fixed-refresh 5120×1440 desktop at 240 Hz")
+    return {key: monitor[key] for key in ("id", "name", "width", "height", "refreshRate", "scale")}
+
+
 def run_once(binary, repository, name, output, timeout, metadata=True, display="headless",
              ping_ms=None, save_file=SAVE_FILE, wrap=None, cold_gpu_cache=False, secondary=None,
              cycles=100, extra_env=None, scenario_steps=None, ui_scale=100, refresh_hz=None, gpu=False,
              window_size=WINDOW_SIZE, session_overrides=None):
     # Absolute: the app runs with its working directory in `output`.
     binary, repository, output = binary.resolve(), repository.resolve(), output.resolve()
+    monitor = None
+    if name == HISTORY_240HZ:
+        if display != "desktop":
+            raise ValueError(f"{HISTORY_240HZ} requires --display desktop")
+        monitor = ultrawide_monitor()
+        refresh_hz = monitor["refreshRate"] if monitor else ULTRAWIDE_HZ
+        scale = monitor["scale"] if monitor else 1
+        window_size = tuple(round(size / scale) for size in ULTRAWIDE_SIZE)
     if display == "headless" and platform.system() != "Linux":
         raise ValueError("Headless captures require Linux; use --display desktop on this platform")
     if wrap and platform.system() != "Linux":
@@ -857,6 +901,8 @@ def run_once(binary, repository, name, output, timeout, metadata=True, display="
                "load_before": perf_platform.load_average(), "outcome": "failed",
                "cycles": cycles if name == "lifecycle" else None, "extra_env": extra_env or {}}
     capture["gpu_capture"] = {"requested": gpu}
+    if name == HISTORY_240HZ:
+        capture["desktop_monitor"] = monitor
     if metadata:
         environment = perf_metadata.collect(
             binaries=[("gitcomet", binary)], fixtures=[("repository", repository)],
@@ -904,6 +950,12 @@ def run_once(binary, repository, name, output, timeout, metadata=True, display="
                 if platform.system() == "Windows" and not capture["window_geometries"]:
                     import perf_windows_environment
                     capture["window_geometries"] = perf_windows_environment.process_windows(app_pid)
+                if monitor and not capture["window_geometries"] and time.time() - started >= 3:
+                    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True,
+                                            check=True, timeout=5)
+                    capture["window_geometries"] = {client["address"]: {
+                        "size": client["size"], "monitor": client["monitor"],
+                    } for client in json.loads(result.stdout) if client["pid"] == app_pid}
                 time.sleep(0.25)
         except TimeoutError as error:
             timeout_problem = str(error)
@@ -929,6 +981,11 @@ def run_once(binary, repository, name, output, timeout, metadata=True, display="
     capture["crash_reports"] = sorted(p.name for p in crash_dir.glob("*")) if crash_dir.exists() else []
     capture["outcome"] = "passed" if process.returncode == 0 else "failed"
     capture["timeout"] = timeout_problem
+    if name == HISTORY_240HZ:
+        avatar_cache = output / "profile/cache" / "githobotnica/avatars"
+        capture["avatar_cache_writes_unix_ms"] = sorted(
+            entry.stat().st_mtime_ns / 1e6 for entry in avatar_cache.glob("*")
+            if entry.is_file() and len(entry.name) == 64)
     (output / "capture.json").write_text(json.dumps(capture, indent=2) + "\n", encoding="utf-8")
     return summarize(output)
 
@@ -953,6 +1010,14 @@ def first_at_or_after(times, t):
         else:
             hi = mid
     return times[lo] if lo < len(times) else None
+
+
+def refresh_gaps(timestamps, hz):
+    periods = [later - earlier for earlier, later in zip(timestamps, timestamps[1:])]
+    threshold = 2000 / hz
+    missed = sum(interval >= threshold for interval in periods)
+    return {"period_ms": 1000 / hz, "intervals": len(periods), "intervals_spanning_two_refreshes": missed,
+            "missed_refresh_percent": 100 * missed / len(periods) if periods else None}
 
 
 def load_records(directory):
@@ -1028,16 +1093,26 @@ def summarize(directory):
     phases = {}
     activation_times = {}
     focus_run = capture["scenario"] == "window-activation"
+    ultrawide_run = capture["scenario"] == HISTORY_240HZ
     window_targets = [r for r in records if r["event"] == "scenario_window_target"] if focus_run else []
     begins = {}
+    warm_cache_entries = 0
     for record in (r for r in records if r["event"] == "scenario_phase"):
         name = record["detail"]["name"]
         if record["detail"]["state"] == "begin":
             begins[name] = record
+            if ultrawide_run and name == "warm_avatar_sweep":
+                warm_cache_entries = sum(at <= start["unix_ms"] + record["at_ms"]
+                                         for at in capture.get("avatar_cache_writes_unix_ms", []))
         elif name in begins:
             begin = begins.pop(name)
             phases[name] = analyse_phase(begin, record, draws, submits, by_op, applied,
                                          records, threads, process, start)
+            if ultrawide_run:
+                submission_times = sorted(r["at_ms"] for _, r in submits
+                                          if begin["at_ms"] <= r["at_ms"] < record["at_ms"])
+                phases[name]["submission_refresh_gaps"] = refresh_gaps(
+                    submission_times, capture["refresh_hz"])
             if focus_run and name in ACTIVATION_TARGETS:
                 activation_times[name] = native_activation_ms(
                     ACTIVATION_TARGETS[name], begin["at_ms"], record["at_ms"], phases[name]["windows"], window_targets)
@@ -1051,6 +1126,17 @@ def summarize(directory):
         for name, target in ACTIVATION_TARGETS.items():
             if activation_times.get(name) is None:
                 problems.append(f"{name}: missing verified native activation of {target}")
+    if ultrawide_run:
+        monitor = capture.get("desktop_monitor")
+        if monitor and not any(window["monitor"] == monitor["id"]
+                               and tuple(window["size"]) == tuple(capture["window_size"])
+                               for window in capture.get("window_geometries", {}).values()):
+            problems.append("the measured window did not fill the 5120×1440 output")
+        if not warm_cache_entries:
+            problems.append("no avatars reached the isolated cache before the warm sweep")
+        for name in ("cold_avatar_sweep", "warm_avatar_sweep", "cold_range_crossings"):
+            if name not in phases or not phases[name]["inputs"]["input_to_submit_ms"]["count"]:
+                problems.append(f"{name}: no witnessed input reached a present call")
     for name, phase in phases.items():
         inputs = phase["inputs"]
         if inputs["witnessed"] + inputs["superseded"] != inputs["expected_witnesses"]:
@@ -1121,6 +1207,11 @@ def summarize(directory):
                "note": "Submission is CPU/platform work, not display completion; see README."}
     if focus_run:
         summary["window_activation_ms"] = distribution(activation_times.values())
+    if ultrawide_run:
+        summary.update(refresh_hz=capture["refresh_hz"], desktop_monitor=capture.get("desktop_monitor"),
+                       warm_cache_entries=warm_cache_entries,
+                       note="Input-to-submit ends at GPUI's present call. Refresh gaps are based on "
+                            "successive present calls. Display completion is unavailable from this probe.")
     (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -1313,6 +1404,7 @@ METRICS = [
     ("main_cpu_percent", "lower"), ("process_cpu_cores", "lower"), ("wakeups_per_second", "lower"),
     ("frames_per_second", "info"), ("pss_kib.max", "lower"), ("rss_kib.max", "lower"),
     ("slow_frames_16ms", "lower"), ("inputs.witnessed", "higher"), ("inputs.superseded", "lower"),
+    ("submission_refresh_gaps.missed_refresh_percent", "lower"),
     ("inputs.superseded_task_ms", "lower"),
     # GPU: the app's load (see app_gpu_load), NVIDIA board and Apple SoC GPU power.
     ("gpu.app_load", "lower"), ("gpu.devices.0.power_w.mean", "lower"), ("gpu.soc.gpu_power_mw", "lower"),
@@ -1519,7 +1611,8 @@ def main():
     single.add_argument("--scenario", choices=SCENARIOS, required=True)
     single.add_argument("--output", type=Path, required=True)
     single.add_argument("--timeout", type=int, default=600)
-    single.add_argument("--display", choices=("headless", "desktop"), default="headless")
+    single.add_argument("--display", choices=("headless", "desktop"),
+                        help="defaults to desktop for history-scroll-240hz and headless otherwise")
     single.add_argument("--ping-ms", type=int)
     single.add_argument("--gpu", action="store_true", help="sample process/device GPU usage (PDH on Windows, NVIDIA on Linux, IOKit on macOS)")
     single.add_argument("--window-size", type=positive_int, nargs=2, default=WINDOW_SIZE,
@@ -1542,7 +1635,8 @@ def main():
     paired.add_argument("--pairs", type=int, default=3)
     paired.add_argument("--reverse", action="store_true")
     paired.add_argument("--timeout", type=int, default=600)
-    paired.add_argument("--display", choices=("headless", "desktop"), default="headless")
+    paired.add_argument("--display", choices=("headless", "desktop"),
+                        help="defaults to desktop for history-scroll-240hz and headless otherwise")
     paired.add_argument("--gpu", action="store_true", help="sample GPU usage on both sides of each pair (PDH on Windows, NVIDIA on Linux, IOKit on macOS)")
     paired.add_argument("--save-file", default=SAVE_FILE, help="tracked file status-save and status-touch rewrite")
     paired.add_argument("--secondary-repository", type=Path, action="append",
@@ -1563,7 +1657,8 @@ def main():
         print(clone_fixture(args.source, args.directory, args.revision))
     elif args.command == "run":
         result = run_once(args.binary, args.repository, args.scenario, args.output, args.timeout,
-                          display=args.display, ping_ms=args.ping_ms, save_file=args.save_file,
+                          display=args.display or ("desktop" if args.scenario == HISTORY_240HZ else "headless"),
+                          ping_ms=args.ping_ms, save_file=args.save_file,
                           wrap=args.wrap, cold_gpu_cache=args.cold_gpu_cache,
                           secondary=args.secondary_repository, cycles=args.cycles,
                           extra_env=dict(item.split("=", 1) for item in args.env), gpu=args.gpu,
@@ -1576,6 +1671,7 @@ def main():
     elif args.command == "report":
         print(json.dumps(report(args.directories), indent=2))
     else:
+        args.display = args.display or ("desktop" if HISTORY_240HZ in args.scenarios else "headless")
         measure(args)
 
 
