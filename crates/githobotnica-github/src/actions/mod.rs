@@ -1,9 +1,11 @@
 //! GitHub Actions workflows, runs, DAG flow layout, jobs, and logs.
 
 pub mod api;
+pub mod dispatch;
 pub mod flow_canvas;
 pub mod log_view;
 pub mod logs;
+pub mod run_detail;
 pub mod style;
 pub mod workflow_graph;
 
