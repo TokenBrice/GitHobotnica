@@ -563,6 +563,19 @@ fn cherry_pick_setup_loads_full_messages_and_patches_entries() {
         .as_ref()
         .expect("setup opens in a loading state");
     assert!(matches!(setup.full_messages, Loadable::Loading));
+    let previous_state = state.clone();
+    let previous_setup = previous_state.repos[0]
+        .interactive_cherry_pick_setup
+        .as_ref()
+        .expect("snapshot retains setup");
+    assert!(std::sync::Arc::ptr_eq(
+        &setup.entries,
+        &previous_setup.entries
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &setup.source_colors,
+        &previous_setup.source_colors
+    ));
 
     // Only after every full message arrives does the setup become editable;
     // the full body replaces the subject-only seed while the summary stays.
@@ -585,6 +598,8 @@ fn cherry_pick_setup_loads_full_messages_and_patches_entries() {
     assert_eq!(setup.entries[0].message, "subject\n\nfull body");
     assert_eq!(setup.entries[0].summary, "subject");
     assert!(matches!(setup.full_messages, Loadable::Ready(())));
+    assert_eq!(previous_setup.entries[0].message, "subject");
+    assert!(matches!(previous_setup.full_messages, Loadable::Loading));
 }
 
 #[test]

@@ -1,29 +1,51 @@
 //! Merging, submitting a review, opening a pull request, and filing an issue.
+//!
+//! Every dialog draws one footer of its own, `[Cancel] … [Primary]`, under a
+//! body that scrolls, opens on its first field, and submits with Ctrl+Enter.
+//! Work it starts runs on the shared account, so dismissing the dialog while
+//! it runs still ends in a toast and a refresh.
 
-use crate::api::{Merge, MergeMethod, NewPull, PullDetail, RepoRef, ReviewEvent};
+use crate::api::{CheckOutcome, Merge, MergeMethod, NewPull, PullDetail, RepoRef, ReviewEvent};
 use crate::files::FilesView;
 use crate::github::{GitHub, github, spawn_git_then_api, spawn_git_work, spawn_work};
-use crate::pull_detail::PullDetailView;
+use crate::pull_detail::{PullDetailView, mono_chip};
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::{self, Open};
 use crate::ui;
 use crate::util::auth_session;
 use gitcomet_extension_api::{
-    DialogHandle, HostedAction, NotificationKind, RefMenuContext, RefMenuTarget, RepositoryHandle,
-    WindowHost,
+    DialogHandle, DialogOptions, HostedAction, NotificationKind, RefMenuContext, RefMenuTarget,
+    RepositoryHandle, WindowHost,
 };
 use gitcomet_state::model::AppState;
-use gitcomet_ui_kit::components::{Button, ButtonStyle, TextInput};
+use gitcomet_ui_kit::appearance::TypeScale;
+use gitcomet_ui_kit::components::{
+    Button, ButtonStyle, Scrollbar, Segment, SegmentedControl, TextInput, TextInputSecondarySubmit,
+};
 use gitcomet_ui_kit::gpui::prelude::*;
-use gitcomet_ui_kit::gpui::{App, Context, Entity, SharedString, WeakEntity, Window, div};
-use gitcomet_ui_kit::theme::AppTheme;
+use gitcomet_ui_kit::gpui::{
+    App, Context, Div, Entity, FocusHandle, FontWeight, ScrollHandle, SharedString, Subscription,
+    WeakEntity, Window, div, px,
+};
+use gitcomet_ui_kit::theme::{AppTheme, StatusColorSet};
+use gitcomet_ui_kit::ui_scale::UiScale;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Holds a dialog's handle so the dialog can close itself.
 type CloseSlot = Rc<RefCell<Option<DialogHandle>>>;
 
-fn open<V: Render>(
+/// The tallest a dialog's body grows before it scrolls, in design pixels.
+const BODY_MAX_HEIGHT: f32 = 520.0;
+/// The tallest a description field grows before it scrolls.
+const FIELD_MAX_HEIGHT: f32 = 180.0;
+
+trait Dialog: Render {
+    /// The field the dialog opens on.
+    fn initial_focus(&self, cx: &App) -> Option<FocusHandle>;
+}
+
+fn open<V: Dialog>(
     window: &WindowHost,
     title: &str,
     build: impl FnOnce(CloseSlot, &mut Context<V>) -> V + 'static,
@@ -31,9 +53,16 @@ fn open<V: Render>(
 ) {
     let slot: CloseSlot = Rc::default();
     let inner = slot.clone();
-    match window.open_dialog(
-        title.to_string(),
-        move |_, cx| cx.new(|cx| build(inner, cx)).into(),
+    match window.open_dialog_with_options(
+        DialogOptions::new(title.to_string()).with_custom_footer(true),
+        move |window, cx| {
+            let view = cx.new(|cx| build(inner, cx));
+            if let Some(focus) = view.read(cx).initial_focus(cx) {
+                // After the host has put the dialog up and taken focus for it.
+                window.defer(cx, move |window, cx| window.focus(&focus, cx));
+            }
+            view.into()
+        },
         cx,
     ) {
         Ok(handle) => *slot.borrow_mut() = Some(handle),
@@ -50,28 +79,159 @@ fn close(slot: &CloseSlot, cx: &mut App) {
     }
 }
 
-fn surface(theme: AppTheme) -> gitcomet_ui_kit::gpui::Div {
+/// A field that submits its dialog with Ctrl+Enter and, when it takes
+/// several lines, scrolls inside its border.
+fn submitting_input<V: 'static>(
+    placeholder: &str,
+    multiline: bool,
+    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
+    subscriptions: &mut Vec<Subscription>,
+    cx: &mut Context<V>,
+) -> Entity<TextInput> {
+    let input = ui::text_input(placeholder, multiline, cx);
+    input.update(cx, |input, cx| {
+        input.set_submit_on_secondary_enter(true, cx);
+        if multiline {
+            input.set_scrollable(ScrollHandle::new(), FIELD_MAX_HEIGHT, cx);
+        }
+    });
+    subscriptions.push(
+        cx.subscribe(&input, move |this, _, _: &TextInputSecondarySubmit, cx| {
+            submit(this, cx)
+        }),
+    );
+    input
+}
+
+/// Runs `work` on the shared account, so `done` runs even once the dialog
+/// that started it has been dismissed.
+fn spawn_detached<R: Send + 'static>(
+    github: &Entity<GitHub>,
+    cx: &mut App,
+    work: impl FnOnce() -> R + Send + 'static,
+    done: impl FnOnce(R, &mut App) + 'static,
+) {
+    github.update(cx, |_, cx| {
+        spawn_work(cx, work, move |_, result, cx| done(result, cx))
+    });
+}
+
+/// A dialog's scrolling body above its one footer.
+fn frame(
+    theme: AppTheme,
+    scale: UiScale,
+    scroll: &ScrollHandle,
+    body: Div,
+    footer: impl IntoElement,
+) -> Div {
     div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_3()
-        .py_2()
-        .text_size(theme.ui_text(13.0))
+        .text_size(theme.ui_text(TypeScale::BODY_SM))
         .text_color(theme.colors.foreground.primary)
+        .child(
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id("gh-dialog-body")
+                        .max_h(scale.px(BODY_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(body.flex().flex_col().gap_3().py_2().pr_2()),
+                )
+                .child(Scrollbar::new("gh-dialog-scrollbar", scroll.clone()).render(theme)),
+        )
+        .child(footer)
 }
 
-fn buttons_row() -> gitcomet_ui_kit::gpui::Div {
+/// `[Cancel] … [primary]`.
+fn footer(theme: AppTheme, cancel: impl IntoElement, primary: impl IntoElement) -> Div {
     div()
         .flex()
-        .flex_wrap()
         .items_center()
-        .justify_end()
-        .gap_1()
+        .gap_2()
+        .mt_1()
+        .pt_2()
+        .pb_1()
+        .border_t_1()
+        .border_color(theme.colors.stroke.subtle)
+        .child(cancel)
+        .child(div().flex_1())
+        .child(primary)
+}
+
+fn cancel_button<V: 'static>(
+    theme: AppTheme,
+    cx: &mut Context<V>,
+    slot: impl Fn(&V) -> &CloseSlot + 'static,
+) -> impl IntoElement {
+    Button::new("gh-dialog-cancel", "Cancel").on_click(theme, cx, move |this, _, _, cx| {
+        let slot = slot(this).clone();
+        close(&slot, cx);
+    })
+}
+
+/// A notice in a status colour: a blocker or a warning.
+fn banner(theme: AppTheme, tone: StatusColorSet, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(px(theme.radii.row))
+        .border_1()
+        .border_color(tone.border)
+        .bg(tone.background)
+        .text_color(tone.foreground)
+        .text_size(theme.ui_text(TypeScale::CAPTION))
+        .child(ui::icon("icons/warning.svg", tone.foreground, 13.0))
+        .child(div().flex_1().min_w_0().child(text.into()))
 }
 
 // Merge ----------------------------------------------------------------------
+
+/// What stands in the way of a merge, or should give pause before one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MergeChecks {
+    conflicting: bool,
+    failing: usize,
+    running: usize,
+    changes_requested: bool,
+    unresolved: usize,
+}
+
+impl MergeChecks {
+    fn of(pull: &PullDetail) -> Self {
+        let mut checks = Self {
+            conflicting: pull.mergeable == "CONFLICTING",
+            changes_requested: pull.review_decision.as_deref() == Some("CHANGES_REQUESTED"),
+            unresolved: pull
+                .review_threads
+                .iter()
+                .filter(|thread| !thread.is_resolved)
+                .count(),
+            ..Self::default()
+        };
+        if let Some(rollup) = pull.checks() {
+            for check in rollup.contexts.iter() {
+                match check.outcome() {
+                    CheckOutcome::Failed => checks.failing += 1,
+                    CheckOutcome::Pending => checks.running += 1,
+                    _ => {}
+                }
+            }
+        }
+        checks
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
 
 pub fn open_merge(
     window: &WindowHost,
@@ -89,32 +249,57 @@ pub fn open_merge(
     let number = pull.number;
     let head = pull.head_ref_oid.clone();
     let title = format!("{} (#{number})", pull.title);
+    let head_label = match (&pull.head_repository_owner, pull.is_cross_repository) {
+        (Some(owner), true) => format!("{}:{}", owner.login, pull.head_ref_name),
+        _ => pull.head_ref_name.clone(),
+    };
+    let base = pull.base_ref_name.clone();
+    let checks = MergeChecks::of(pull);
     open(
         window,
         &format!("Merge pull request #{number}"),
-        move |close, cx: &mut Context<MergeDialog>| MergeDialog {
-            method: if methods.contains(&MergeMethod::Squash) {
-                MergeMethod::Squash
-            } else {
-                methods[0]
-            },
-            methods,
-            title: {
-                let input = ui::text_input("Commit title", false, cx);
-                ui::set_input(&input, title, cx);
-                input
-            },
-            message: ui::text_input("Commit message (optional)", true, cx),
-            window: host,
-            session: auth_session(github(cx).read(cx)),
-            github: github(cx),
-            repo,
-            number,
-            head,
-            busy: false,
-            error: None,
-            owner,
-            close,
+        move |close, cx: &mut Context<MergeDialog>| {
+            let mut subscriptions = Vec::new();
+            let title_input = submitting_input(
+                "Commit title",
+                false,
+                MergeDialog::merge,
+                &mut subscriptions,
+                cx,
+            );
+            ui::set_input(&title_input, title, cx);
+            let message = submitting_input(
+                "Commit message (optional)",
+                true,
+                MergeDialog::merge,
+                &mut subscriptions,
+                cx,
+            );
+            MergeDialog {
+                method: if methods.contains(&MergeMethod::Squash) {
+                    MergeMethod::Squash
+                } else {
+                    methods[0]
+                },
+                methods,
+                title: title_input,
+                message,
+                _inputs: subscriptions,
+                window: host,
+                session: auth_session(github(cx).read(cx)),
+                github: github(cx),
+                repo,
+                number,
+                head,
+                head_label,
+                base,
+                checks,
+                scroll: ScrollHandle::new(),
+                busy: false,
+                error: None,
+                owner,
+                close,
+            }
         },
         cx,
     );
@@ -127,19 +312,30 @@ pub struct MergeDialog {
     repo: RepoRef,
     number: u64,
     head: String,
+    head_label: String,
+    base: String,
+    checks: MergeChecks,
     methods: Vec<MergeMethod>,
     method: MergeMethod,
     title: Entity<TextInput>,
     message: Entity<TextInput>,
+    _inputs: Vec<Subscription>,
+    scroll: ScrollHandle,
     busy: bool,
     error: Option<SharedString>,
     owner: WeakEntity<PullDetailView>,
     close: CloseSlot,
 }
 
+impl Dialog for MergeDialog {
+    fn initial_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.title.read(cx).focus_handle())
+    }
+}
+
 impl MergeDialog {
     fn merge(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.checks.conflicting {
             return;
         }
         if self.session != auth_session(self.github.read(cx)) {
@@ -161,29 +357,43 @@ impl MergeDialog {
         self.busy = true;
         self.error = None;
         cx.notify();
-        spawn_work(
+        let (window, owner, session) = (self.window.clone(), self.owner.clone(), self.session);
+        let (github, dialog) = (self.github.clone(), cx.weak_entity());
+        spawn_detached(
+            &self.github,
             cx,
             move || client.merge_pull(&repo, number, &merge),
-            move |this, result, cx| {
-                if this.session != auth_session(this.github.read(cx)) {
-                    close(&this.close, cx);
+            move |result, cx| {
+                if session != auth_session(github.read(cx)) {
+                    if let Some(dialog) = dialog.upgrade() {
+                        let slot = dialog.read(cx).close.clone();
+                        close(&slot, cx);
+                    }
                     return;
                 }
                 match result {
                     Ok(()) => {
-                        let _ = this.window.toast(
+                        let _ = window.toast(
                             NotificationKind::Success,
                             format!("Merged pull request #{number}"),
                             Vec::new(),
                             cx,
                         );
-                        let _ = this.owner.update(cx, |detail, cx| detail.reload(true, cx));
-                        close(&this.close, cx);
+                        let _ = owner.update(cx, |detail, cx| detail.reload(true, cx));
+                        if let Some(dialog) = dialog.upgrade() {
+                            let slot = dialog.read(cx).close.clone();
+                            close(&slot, cx);
+                        }
                     }
                     Err(error) => {
-                        this.busy = false;
-                        this.error = Some(error.to_string().into());
-                        cx.notify();
+                        let shown = dialog.update(cx, |this, cx| {
+                            this.busy = false;
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                        });
+                        if shown.is_err() {
+                            let _ = window.report_error(error.to_string(), Vec::new(), cx);
+                        }
                     }
                 }
             },
@@ -194,45 +404,134 @@ impl MergeDialog {
 impl Render for MergeDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
-        let methods =
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .children(self.methods.clone().into_iter().map(|method| {
-                    Button::new(
-                        SharedString::from(format!("gh-merge-method-{method:?}")),
-                        method.label(),
-                    )
-                    .selected(method == self.method)
-                    .on_click(theme, cx, move |this, _, _, cx| {
-                        if this.busy {
-                            return;
-                        }
-                        this.method = method;
-                        cx.notify();
-                    })
-                }));
-        surface(theme)
-            .child(methods)
+        let scale = UiScale::current(cx);
+        let status = theme.colors.status;
+        let checks = &self.checks;
+        let short = self.head.get(..7).unwrap_or(&self.head).to_string();
+        let target = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .text_color(theme.colors.foreground.secondary)
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.colors.foreground.primary)
+                    .child(self.repo.slug()),
+            )
+            .child(mono_chip(theme, self.head_label.clone()))
+            .child("→")
+            .child(mono_chip(theme, self.base.clone()))
+            .child("at")
+            .child(mono_chip(theme, short));
+        let mut banners = Vec::new();
+        if checks.conflicting {
+            banners.push(banner(
+                theme,
+                status.danger,
+                format!(
+                    "This branch has conflicts with {}. Resolve them before merging.",
+                    self.base
+                ),
+            ));
+        }
+        if checks.failing > 0 {
+            banners.push(banner(
+                theme,
+                status.danger,
+                format!(
+                    "{} failing.",
+                    plural(checks.failing, "check is", "checks are")
+                ),
+            ));
+        }
+        if checks.running > 0 {
+            banners.push(banner(
+                theme,
+                status.warning,
+                format!(
+                    "{} still running.",
+                    plural(checks.running, "check is", "checks are")
+                ),
+            ));
+        }
+        if checks.changes_requested {
+            banners.push(banner(
+                theme,
+                status.warning,
+                "A reviewer requested changes.",
+            ));
+        }
+        if checks.unresolved > 0 {
+            banners.push(banner(
+                theme,
+                status.warning,
+                format!(
+                    "{} unresolved.",
+                    plural(checks.unresolved, "review thread is", "review threads are")
+                ),
+            ));
+        }
+        let mut methods = SegmentedControl::new("gh-merge-method");
+        for method in &self.methods {
+            methods = methods.segment(
+                Segment::new(
+                    SharedString::from(format!("gh-merge-method-{method:?}")),
+                    method.label(),
+                )
+                .selected(*method == self.method)
+                .disabled(self.busy),
+            );
+        }
+        let methods = methods.render(theme, scale, cx, |this, index, _, cx| {
+            if this.busy {
+                return;
+            }
+            if let Some(method) = this.methods.get(index) {
+                this.method = *method;
+                cx.notify();
+            }
+        });
+        let body = div()
+            .child(target)
+            .children(banners)
+            .child(div().flex().child(methods))
             .when(self.method != MergeMethod::Rebase, |column| {
                 column
                     .child(ui::field(theme, "Commit title", &self.title))
                     .child(ui::field(theme, "Commit message", &self.message))
             })
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)))
-            .child(
-                buttons_row().child(
-                    Button::new("gh-merge-confirm", "Confirm merge")
-                        .style(ButtonStyle::Filled)
-                        .disabled(self.busy)
-                        .on_click(theme, cx, |this, _, _, cx| this.merge(cx)),
-                ),
-            )
+            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
+        let confirm = Button::new("gh-merge-confirm", "Confirm merge")
+            .style(ButtonStyle::Filled)
+            .disabled(self.busy || checks.conflicting)
+            .busy(self.busy)
+            .on_click(theme, cx, |this, _, _, cx| this.merge(cx));
+        let cancel = cancel_button(theme, cx, |this: &Self| &this.close);
+        frame(
+            theme,
+            scale,
+            &self.scroll,
+            body,
+            footer(theme, cancel, confirm),
+        )
     }
 }
 
 // Review ---------------------------------------------------------------------
+
+const VERDICTS: [(ReviewEvent, &str); 3] = [
+    (ReviewEvent::Comment, "Comment"),
+    (ReviewEvent::Approve, "Approve"),
+    (ReviewEvent::RequestChanges, "Request changes"),
+];
+
+/// GitHub takes an approval on its own; a comment or a change request needs
+/// words, in the body or on lines.
+fn review_needs_words(event: ReviewEvent, body: &str, pending: usize) -> bool {
+    event != ReviewEvent::Approve && body.trim().is_empty() && pending == 0
+}
 
 pub fn open_review(
     window: &WindowHost,
@@ -247,19 +546,37 @@ pub fn open_review(
     open(
         window,
         &format!("Review pull request #{number}"),
-        move |close, cx: &mut Context<ReviewDialog>| ReviewDialog {
-            body: ui::text_input("Leave a comment", true, cx),
-            window: host,
-            session: auth_session(github(cx).read(cx)),
-            github: github(cx),
-            repo,
-            number,
-            head,
-            files,
-            busy: false,
-            error: None,
-            owner,
-            close,
+        move |close, cx: &mut Context<ReviewDialog>| {
+            let mut subscriptions = Vec::new();
+            let body = submitting_input(
+                "Leave a comment",
+                true,
+                ReviewDialog::submit,
+                &mut subscriptions,
+                cx,
+            );
+            subscriptions.push(
+                cx.subscribe(&body, |_, _, _: &gitcomet_ui_kit::TextInputChanged, cx| {
+                    cx.notify()
+                }),
+            );
+            ReviewDialog {
+                body,
+                _inputs: subscriptions,
+                verdict: ReviewEvent::Comment,
+                window: host,
+                session: auth_session(github(cx).read(cx)),
+                github: github(cx),
+                repo,
+                number,
+                head,
+                files,
+                scroll: ScrollHandle::new(),
+                busy: false,
+                error: None,
+                owner,
+                close,
+            }
         },
         cx,
     );
@@ -274,10 +591,19 @@ pub struct ReviewDialog {
     head: String,
     files: Option<WeakEntity<FilesView>>,
     body: Entity<TextInput>,
+    _inputs: Vec<Subscription>,
+    verdict: ReviewEvent,
+    scroll: ScrollHandle,
     busy: bool,
     error: Option<SharedString>,
     owner: WeakEntity<PullDetailView>,
     close: CloseSlot,
+}
+
+impl Dialog for ReviewDialog {
+    fn initial_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.body.read(cx).focus_handle())
+    }
 }
 
 impl ReviewDialog {
@@ -289,7 +615,14 @@ impl ReviewDialog {
             .unwrap_or_default()
     }
 
-    fn submit(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
+    fn pending_count(&self, cx: &App) -> usize {
+        self.files
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map_or(0, |files| files.read(cx).pending_count())
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -310,9 +643,10 @@ impl ReviewDialog {
             cx.notify();
             return;
         }
+        let event = self.verdict;
         let body = ui::input_text(&self.body, cx);
         let comments = self.pending(cx);
-        if event == ReviewEvent::Comment && body.is_empty() && comments.is_empty() {
+        if review_needs_words(event, &body, comments.len()) {
             self.error = Some("Write a comment, or add comments in Files changed first.".into());
             cx.notify();
             return;
@@ -323,26 +657,44 @@ impl ReviewDialog {
         self.busy = true;
         self.error = None;
         cx.notify();
-        spawn_work(
+        let (window, owner, files, session) = (
+            self.window.clone(),
+            self.owner.clone(),
+            self.files.clone(),
+            self.session,
+        );
+        let (github, dialog) = (self.github.clone(), cx.weak_entity());
+        spawn_detached(
+            &self.github,
             cx,
             move || client.submit_review(&repo, number, &head, event, &body, &comments),
-            move |this, result, cx| {
-                if this.session != auth_session(this.github.read(cx)) {
-                    close(&this.close, cx);
+            move |result, cx| {
+                let slot = dialog.upgrade().map(|dialog| dialog.read(cx).close.clone());
+                if session != auth_session(github.read(cx)) {
+                    if let Some(slot) = slot {
+                        close(&slot, cx);
+                    }
                     return;
                 }
                 match result {
                     Ok(()) => {
-                        if let Some(files) = this.files.as_ref().and_then(WeakEntity::upgrade) {
+                        if let Some(files) = files.as_ref().and_then(WeakEntity::upgrade) {
                             files.update(cx, |files, cx| files.clear_pending(&submitted, cx));
                         }
-                        let _ = this.owner.update(cx, |detail, cx| detail.reviewed(cx));
-                        close(&this.close, cx);
+                        let _ = owner.update(cx, |detail, cx| detail.reviewed(cx));
+                        if let Some(slot) = slot {
+                            close(&slot, cx);
+                        }
                     }
                     Err(error) => {
-                        this.busy = false;
-                        this.error = Some(error.to_string().into());
-                        cx.notify();
+                        let shown = dialog.update(cx, |this, cx| {
+                            this.busy = false;
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                        });
+                        if shown.is_err() {
+                            let _ = window.report_error(error.to_string(), Vec::new(), cx);
+                        }
                     }
                 }
             },
@@ -353,45 +705,55 @@ impl ReviewDialog {
 impl Render for ReviewDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
-        let pending = self.pending(cx).len();
+        let scale = UiScale::current(cx);
+        let pending = self.pending_count(cx);
         let note = match pending {
             0 => "No line comments yet: add them from Files changed.".to_string(),
             1 => "1 line comment will be submitted with this review.".to_string(),
             n => format!("{n} line comments will be submitted with this review."),
         };
-        let button = |id: &'static str, label: &'static str, filled: bool| {
-            Button::new(id, label)
-                .style(if filled {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Outlined
-                })
-                .disabled(self.busy)
-        };
-        surface(theme)
+        let mut verdicts = SegmentedControl::new("gh-review-verdict");
+        for (index, (event, label)) in VERDICTS.into_iter().enumerate() {
+            verdicts = verdicts.segment(
+                Segment::new(
+                    SharedString::from(format!("gh-review-verdict-{index}")),
+                    label,
+                )
+                .selected(event == self.verdict)
+                .disabled(self.busy),
+            );
+        }
+        let verdicts = verdicts.render(theme, scale, cx, |this, index, _, cx| {
+            if this.busy {
+                return;
+            }
+            this.verdict = VERDICTS[index].0;
+            this.error = None;
+            cx.notify();
+        });
+        let blocked = review_needs_words(self.verdict, self.body.read(cx).text(), pending);
+        let body = div()
+            .child(div().flex().child(verdicts))
             .child(self.body.clone())
             .child(ui::muted(theme, note))
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)))
-            .child(
-                buttons_row()
-                    .child(
-                        button("gh-review-changes", "Request changes", false).on_click(
-                            theme,
-                            cx,
-                            |this, _, _, cx| this.submit(ReviewEvent::RequestChanges, cx),
-                        ),
-                    )
-                    .child(button("gh-review-comment", "Comment", false).on_click(
-                        theme,
-                        cx,
-                        |this, _, _, cx| this.submit(ReviewEvent::Comment, cx),
-                    ))
-                    .child(button("gh-review-approve", "Approve", true).on_click(
-                        theme,
-                        cx,
-                        |this, _, _, cx| this.submit(ReviewEvent::Approve, cx),
-                    )),
-            )
+            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
+        let submit = Button::new("gh-review-submit", "Submit review")
+            .style(if self.verdict == ReviewEvent::RequestChanges {
+                ButtonStyle::Danger
+            } else {
+                ButtonStyle::Filled
+            })
+            .disabled(self.busy || blocked)
+            .busy(self.busy)
+            .on_click(theme, cx, |this, _, _, cx| this.submit(cx));
+        let cancel = cancel_button(theme, cx, |this: &Self| &this.close);
+        frame(
+            theme,
+            scale,
+            &self.scroll,
+            body,
+            footer(theme, cancel, submit),
+        )
     }
 }
 
@@ -523,10 +885,33 @@ fn create_pull(
         window,
         "Open a pull request",
         move |close, cx: &mut Context<CreatePullDialog>| {
+            let mut subscriptions = Vec::new();
+            let base = submitting_input(
+                "Base branch",
+                false,
+                CreatePullDialog::create,
+                &mut subscriptions,
+                cx,
+            );
+            let title = submitting_input(
+                "Title",
+                false,
+                CreatePullDialog::create,
+                &mut subscriptions,
+                cx,
+            );
+            let body = submitting_input(
+                "Description",
+                true,
+                CreatePullDialog::create,
+                &mut subscriptions,
+                cx,
+            );
             let mut dialog = CreatePullDialog {
-                base: ui::text_input("Base branch", false, cx),
-                title: ui::text_input("Title", false, cx),
-                body: ui::text_input("Description", true, cx),
+                base,
+                title,
+                body,
+                _inputs: subscriptions,
                 window: host,
                 session: auth_session(github(cx).read(cx)),
                 github: github(cx),
@@ -536,12 +921,14 @@ fn create_pull(
                 targets,
                 target,
                 draft: false,
+                prefill_generation: 0,
+                prefilled: None,
+                scroll: ScrollHandle::new(),
                 busy: None,
                 error: None,
                 close,
             };
             dialog.set_target(target, cx);
-            dialog.prefill(cx);
             dialog
         },
         cx,
@@ -560,10 +947,23 @@ pub struct CreatePullDialog {
     base: Entity<TextInput>,
     title: Entity<TextInput>,
     body: Entity<TextInput>,
+    _inputs: Vec<Subscription>,
     draft: bool,
+    /// Bumped per prefill, so only the latest one fills the fields.
+    prefill_generation: u64,
+    /// The title and description the last prefill wrote, replaced by the
+    /// next one unless the user has edited them.
+    prefilled: Option<(String, String)>,
+    scroll: ScrollHandle,
     busy: Option<SharedString>,
     error: Option<SharedString>,
     close: CloseSlot,
+}
+
+impl Dialog for CreatePullDialog {
+    fn initial_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.title.read(cx).focus_handle())
+    }
 }
 
 impl CreatePullDialog {
@@ -577,6 +977,7 @@ impl CreatePullDialog {
             .clone()
             .unwrap_or_else(|| "main".to_string());
         ui::set_input(&self.base, base, cx);
+        self.prefill(cx);
         cx.notify();
     }
 
@@ -585,6 +986,8 @@ impl CreatePullDialog {
         if self.busy.is_some() {
             return;
         }
+        self.prefill_generation += 1;
+        let generation = self.prefill_generation;
         let workdir = self.repository.workdir().to_path_buf();
         let target = &self.targets[self.target];
         let base = format!("{}/{}", target.remote, ui::input_text(&self.base, cx));
@@ -598,7 +1001,7 @@ impl CreatePullDialog {
             cx,
             move || crate::git::commits_between(&workdir, &base, &tip),
             move |this, commits, cx| {
-                if this.busy.is_some() {
+                if this.busy.is_some() || this.prefill_generation != generation {
                     return;
                 }
                 let (title, body) = match commits.as_slice() {
@@ -612,12 +1015,16 @@ impl CreatePullDialog {
                             .join("\n"),
                     ),
                 };
-                if ui::input_text(&this.title, cx).is_empty() {
-                    ui::set_input(&this.title, title, cx);
+                let (old_title, old_body) = this.prefilled.clone().unwrap_or_default();
+                let current_title = ui::input_text(&this.title, cx);
+                if current_title.is_empty() || current_title == old_title.trim() {
+                    ui::set_input(&this.title, title.clone(), cx);
                 }
-                if ui::input_text(&this.body, cx).is_empty() {
-                    ui::set_input(&this.body, body, cx);
+                let current_body = ui::input_text(&this.body, cx);
+                if current_body.is_empty() || current_body == old_body.trim() {
+                    ui::set_input(&this.body, body.clone(), cx);
                 }
+                this.prefilled = Some((title, body));
             },
         );
     }
@@ -684,55 +1091,85 @@ impl CreatePullDialog {
         });
         self.error = None;
         cx.notify();
-        spawn_git_then_api(
-            cx,
-            move || {
-                if let Some((remote, local, branch)) = push {
-                    crate::git::push_branch(&workdir, &remote, &local, &branch)?;
-                }
-                Ok(())
-            },
-            move |()| {
-                client
-                    .create_pull(&target.repo, &pull)
-                    .map_err(|error| error.to_string())
-            },
-            move |this, result, cx| {
-                if this.session != auth_session(this.github.read(cx)) {
-                    close(&this.close, cx);
-                    return;
-                }
-                match result {
-                    Ok(created) => {
-                        let url = created.html_url.clone();
-                        let window = this.window.clone();
-                        let _ = this.window.toast(
-                            NotificationKind::Success,
-                            format!("Opened pull request #{}", created.number),
-                            vec![HostedAction::new("Open on GitHub", move |cx| {
-                                crate::util::open_https_url(&window, &url, cx);
-                            })],
-                            cx,
-                        );
-                        router::show_pull(
-                            &this.window,
-                            &this.repository,
-                            Open {
-                                remote: Some(this.targets[this.target].remote.clone()),
-                                number: created.number,
-                            },
-                            cx,
-                        );
-                        close(&this.close, cx);
+        let (window, repository, session) =
+            (self.window.clone(), self.repository.clone(), self.session);
+        let (github, dialog) = (self.github.clone(), cx.weak_entity());
+        let target_remote = target.remote.clone();
+        self.github.update(cx, |_, cx| {
+            spawn_git_then_api(
+                cx,
+                move || match push {
+                    Some((remote, local, branch)) => {
+                        crate::git::push_branch(&workdir, &remote, &local, &branch)
+                            .map(|()| true)
+                            .map_err(|error| (false, error))
                     }
-                    Err(error) => {
-                        this.busy = None;
-                        this.error = Some(error.into());
-                        cx.notify();
+                    None => Ok(false),
+                },
+                move |pushed| {
+                    client
+                        .create_pull(&target.repo, &pull)
+                        .map(|created| (pushed, created))
+                        .map_err(|error| (pushed, error.to_string()))
+                },
+                move |_, result, cx| {
+                    let pushed = match &result {
+                        Ok((pushed, _)) | Err((pushed, _)) => *pushed,
+                    };
+                    let slot = dialog.upgrade().map(|dialog| {
+                        dialog.update(cx, |this, _| {
+                            // Pushed already: a retry only opens the pull request.
+                            if pushed {
+                                this.head.needs_push = false;
+                            }
+                            this.close.clone()
+                        })
+                    });
+                    if session != auth_session(github.read(cx)) {
+                        if let Some(slot) = slot {
+                            close(&slot, cx);
+                        }
+                        return;
                     }
-                }
-            },
-        );
+                    match result {
+                        Ok((_, created)) => {
+                            let url = created.html_url.clone();
+                            let link = window.clone();
+                            let _ = window.toast(
+                                NotificationKind::Success,
+                                format!("Opened pull request #{}", created.number),
+                                vec![HostedAction::new("Open on GitHub", move |cx| {
+                                    crate::util::open_https_url(&link, &url, cx);
+                                })],
+                                cx,
+                            );
+                            router::show_pull(
+                                &window,
+                                &repository,
+                                Open {
+                                    remote: Some(target_remote),
+                                    number: created.number,
+                                },
+                                cx,
+                            );
+                            if let Some(slot) = slot {
+                                close(&slot, cx);
+                            }
+                        }
+                        Err((_, error)) => {
+                            let shown = dialog.update(cx, |this, cx| {
+                                this.busy = None;
+                                this.error = Some(error.clone().into());
+                                cx.notify();
+                            });
+                            if shown.is_err() {
+                                let _ = window.report_error(error, Vec::new(), cx);
+                            }
+                        }
+                    }
+                },
+            );
+        });
     }
 }
 
@@ -750,69 +1187,132 @@ fn humanize(branch: &str) -> String {
     }
 }
 
+/// A labelled on/off box.
+fn checkbox<V: 'static>(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    theme: AppTheme,
+    scale: UiScale,
+    cx: &mut Context<V>,
+    toggle: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let size = scale.px(14.0);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(size)
+                .rounded(px(theme.radii.row))
+                .border_1()
+                .border_color(if checked {
+                    theme.colors.accent.solid
+                } else {
+                    theme.colors.stroke.control
+                })
+                .when(checked, |box_| {
+                    box_.bg(theme.colors.accent.solid).child(ui::icon(
+                        "icons/check.svg",
+                        theme.colors.accent.on_solid,
+                        11.0,
+                    ))
+                }),
+        )
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+}
+
 impl Render for CreatePullDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
-        let from = if self.head.needs_push && self.head.local.is_some() {
-            format!(
-                "From {} — pushed to {} first",
-                self.head_label(),
-                self.head_remote.remote
+        let scale = UiScale::current(cx);
+        let target = &self.targets[self.target];
+        let route = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .text_color(theme.colors.foreground.secondary)
+            .child(mono_chip(theme, self.head_label()))
+            .child("→")
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.colors.foreground.primary)
+                    .child(target.repo.slug()),
             )
-        } else {
-            format!("From {}", self.head_label())
-        };
+            .when(self.head.needs_push && self.head.local.is_some(), |row| {
+                row.child(format!("· pushed to {} first", self.head_remote.remote))
+            });
         let targets = (self.targets.len() > 1).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .children(self.targets.iter().enumerate().map(|(index, target)| {
-                    Button::new(
+            let mut control = SegmentedControl::new("gh-create-target");
+            for (index, target) in self.targets.iter().enumerate() {
+                control = control.segment(
+                    Segment::new(
                         SharedString::from(format!("gh-create-target-{index}")),
                         target.repo.slug(),
                     )
                     .selected(index == self.target)
-                    .on_click(theme, cx, move |this, _, _, cx| this.set_target(index, cx))
+                    .disabled(self.busy.is_some()),
+                );
+            }
+            div()
+                .flex()
+                .child(control.render(theme, scale, cx, |this, index, _, cx| {
+                    this.set_target(index, cx)
                 }))
         });
-        surface(theme)
-            .child(ui::muted(theme, from))
-            .child(ui::muted(
-                theme,
-                format!("Into {}", self.targets[self.target].repo.slug()),
-            ))
+        let draft = checkbox(
+            "gh-create-draft",
+            "Create as draft",
+            self.draft,
+            theme,
+            scale,
+            cx,
+            |this, cx| {
+                if this.busy.is_none() {
+                    this.draft = !this.draft;
+                    cx.notify();
+                }
+            },
+        );
+        let body = div()
+            .child(route)
             .children(targets)
             .child(ui::field(theme, "Base branch", &self.base))
             .child(ui::field(theme, "Title", &self.title))
             .child(ui::field(theme, "Description", &self.body))
+            .child(draft)
             .children(self.busy.clone().map(|busy| ui::muted(theme, busy)))
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("gh-create-draft", "Draft")
-                            .selected(self.draft)
-                            .on_click(theme, cx, |this, _, _, cx| {
-                                if this.busy.is_some() {
-                                    return;
-                                }
-                                this.draft = !this.draft;
-                                cx.notify();
-                            }),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("gh-create-confirm", "Create pull request")
-                            .style(ButtonStyle::Filled)
-                            .disabled(self.busy.is_some())
-                            .on_click(theme, cx, |this, _, _, cx| this.create(cx)),
-                    ),
-            )
+            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
+        let create = Button::new(
+            "gh-create-confirm",
+            if self.draft {
+                "Create draft pull request"
+            } else {
+                "Create pull request"
+            },
+        )
+        .style(ButtonStyle::Filled)
+        .disabled(self.busy.is_some())
+        .busy(self.busy.is_some())
+        .on_click(theme, cx, |this, _, _, cx| this.create(cx));
+        let cancel = cancel_button(theme, cx, |this: &Self| &this.close);
+        frame(
+            theme,
+            scale,
+            &self.scroll,
+            body,
+            footer(theme, cancel, create),
+        )
     }
 }
 
@@ -829,17 +1329,36 @@ pub fn new_issue(
     open(
         window,
         &format!("New issue in {}", remote.repo.slug()),
-        move |close, cx: &mut Context<NewIssueDialog>| NewIssueDialog {
-            title: ui::text_input("Title", false, cx),
-            body: ui::text_input("Description", true, cx),
-            window: host,
-            session: auth_session(github(cx).read(cx)),
-            github: github(cx),
-            repository,
-            remote,
-            busy: false,
-            error: None,
-            close,
+        move |close, cx: &mut Context<NewIssueDialog>| {
+            let mut subscriptions = Vec::new();
+            let title = submitting_input(
+                "Title",
+                false,
+                NewIssueDialog::create,
+                &mut subscriptions,
+                cx,
+            );
+            let body = submitting_input(
+                "Description",
+                true,
+                NewIssueDialog::create,
+                &mut subscriptions,
+                cx,
+            );
+            NewIssueDialog {
+                title,
+                body,
+                _inputs: subscriptions,
+                window: host,
+                session: auth_session(github(cx).read(cx)),
+                github: github(cx),
+                repository,
+                remote,
+                scroll: ScrollHandle::new(),
+                busy: false,
+                error: None,
+                close,
+            }
         },
         cx,
     );
@@ -853,9 +1372,17 @@ pub struct NewIssueDialog {
     remote: GitHubRemote,
     title: Entity<TextInput>,
     body: Entity<TextInput>,
+    _inputs: Vec<Subscription>,
+    scroll: ScrollHandle,
     busy: bool,
     error: Option<SharedString>,
     close: CloseSlot,
+}
+
+impl Dialog for NewIssueDialog {
+    fn initial_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.title.read(cx).focus_handle())
+    }
 }
 
 impl NewIssueDialog {
@@ -882,37 +1409,52 @@ impl NewIssueDialog {
         self.busy = true;
         self.error = None;
         cx.notify();
-        spawn_work(
+        let (window, repository, session) =
+            (self.window.clone(), self.repository.clone(), self.session);
+        let remote = self.remote.remote.clone();
+        let (github, dialog) = (self.github.clone(), cx.weak_entity());
+        spawn_detached(
+            &self.github,
             cx,
             move || client.create_issue(&repo, &title, &body),
-            |this, result, cx| {
-                if this.session != auth_session(this.github.read(cx)) {
-                    close(&this.close, cx);
+            move |result, cx| {
+                let slot = dialog.upgrade().map(|dialog| dialog.read(cx).close.clone());
+                if session != auth_session(github.read(cx)) {
+                    if let Some(slot) = slot {
+                        close(&slot, cx);
+                    }
                     return;
                 }
                 match result {
                     Ok(created) => {
-                        let _ = this.window.toast(
+                        let _ = window.toast(
                             NotificationKind::Success,
                             format!("Opened issue #{}", created.number),
                             Vec::new(),
                             cx,
                         );
                         router::show_issue(
-                            &this.window,
-                            &this.repository,
+                            &window,
+                            &repository,
                             Open {
-                                remote: Some(this.remote.remote.clone()),
+                                remote: Some(remote),
                                 number: created.number,
                             },
                             cx,
                         );
-                        close(&this.close, cx);
+                        if let Some(slot) = slot {
+                            close(&slot, cx);
+                        }
                     }
                     Err(error) => {
-                        this.busy = false;
-                        this.error = Some(error.to_string().into());
-                        cx.notify();
+                        let shown = dialog.update(cx, |this, cx| {
+                            this.busy = false;
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                        });
+                        if shown.is_err() {
+                            let _ = window.report_error(error.to_string(), Vec::new(), cx);
+                        }
                     }
                 }
             },
@@ -923,26 +1465,53 @@ impl NewIssueDialog {
 impl Render for NewIssueDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
-        surface(theme)
+        let scale = UiScale::current(cx);
+        let body = div()
             .child(ui::field(theme, "Title", &self.title))
             .child(ui::field(theme, "Description", &self.body))
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)))
-            .child(
-                buttons_row().child(
-                    Button::new("gh-issue-create", "Create issue")
-                        .style(ButtonStyle::Filled)
-                        .disabled(self.busy)
-                        .on_click(theme, cx, |this, _, _, cx| this.create(cx)),
-                ),
-            )
+            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
+        let create = Button::new("gh-issue-create", "Create issue")
+            .style(ButtonStyle::Filled)
+            .disabled(self.busy)
+            .busy(self.busy)
+            .on_click(theme, cx, |this, _, _, cx| this.create(cx));
+        let cancel = cancel_button(theme, cx, |this: &Self| &this.close);
+        frame(
+            theme,
+            scale,
+            &self.scroll,
+            body,
+            footer(theme, cancel, create),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn branch_names_become_titles() {
         assert_eq!(super::humanize("fix/login-timeout"), "Login timeout");
         assert_eq!(super::humanize("add_github_reviews"), "Add github reviews");
+    }
+
+    #[test]
+    fn comments_and_change_requests_need_words() {
+        assert!(review_needs_words(ReviewEvent::Comment, " ", 0));
+        assert!(review_needs_words(ReviewEvent::RequestChanges, "", 0));
+        assert!(!review_needs_words(ReviewEvent::RequestChanges, "", 2));
+        assert!(!review_needs_words(
+            ReviewEvent::RequestChanges,
+            "Fix it",
+            0
+        ));
+        assert!(!review_needs_words(ReviewEvent::Approve, "", 0));
+    }
+
+    #[test]
+    fn counts_read_as_sentences() {
+        assert_eq!(plural(1, "check is", "checks are"), "1 check is");
+        assert_eq!(plural(3, "check is", "checks are"), "3 checks are");
     }
 }

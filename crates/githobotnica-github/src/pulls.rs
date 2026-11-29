@@ -1,43 +1,80 @@
 //! The Pull requests view: the repository's pull requests, and the one picked.
 
-use crate::api::{CheckOutcome, Page, PullFilter, PullSummary, login};
-use crate::github::{Account, CancellableTask, GitHub, github, spawn_work_cancellable};
+use crate::api::{CheckOutcome, PullFilter, PullSummary, login};
+use crate::github::{Account, GitHub, github};
 use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::router::Open;
-use crate::ui::{self, Load};
+use crate::search_list::{
+    self, Fetch, ListHost, ListKey, ListStatus, SavedList, SearchAction, SearchList,
+};
+use crate::ui;
 use crate::util::{ago, auth_session};
-use gitcomet_extension_api::{RepositoryViewContext, StateSubscription};
-use gitcomet_ui_kit::components::{Button, ButtonStyle};
+use gitcomet_extension_api::{
+    NotificationKind, RepositoryHandle, RepositoryViewContext, StateSubscription,
+};
+use gitcomet_ui_kit::appearance::TypeScale;
+use gitcomet_ui_kit::components::{
+    InteractiveRowExt, InteractiveRowState, InteractiveRowStyle, ROW_HIGHLIGHT_INSET_PX, Segment,
+    SegmentedControl,
+};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels,
+    SharedString, Subscription, Window, div, px,
 };
+use gitcomet_ui_kit::interaction::focus_outline;
+use gitcomet_ui_kit::search_keys::{SearchKey, on_search_keys};
 use gitcomet_ui_kit::theme::AppTheme;
+use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
+use gitcomet_ui_kit::ui_scale::UiScale;
+use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
+use lru::LruCache;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+
+/// Pull requests shown recently, kept with their tab and scroll position.
+const RECENT: NonZeroUsize = NonZeroUsize::new(6).expect("six is not zero");
+/// From this window width the list stays beside a pull request's files.
+const WIDE_VIEWPORT: f32 = 1600.0;
+/// The view's key in the workspace's saved state.
+const SAVED: &str = "pulls";
 
 pub struct PullsView {
     context: RepositoryViewContext,
     github: Entity<GitHub>,
+    focus: FocusHandle,
     remotes: Vec<GitHubRemote>,
     remote: usize,
     filter: PullFilter,
-    list: Load<Page<PullSummary>>,
-    loading_more: bool,
-    load_more_error: Option<SharedString>,
-    request: u64,
-    read_task: Option<CancellableTask>,
-    resume_read: bool,
-    session: Option<u64>,
-    selected: Option<u64>,
+    rows: SearchList<PullSummary>,
     detail: Option<Entity<PullDetailView>>,
-    /// The list steps aside while a pull request's files are shown.
-    list_hidden: bool,
+    /// Pull requests shown before, by remote and number.
+    recent: LruCache<(String, u64), Entity<PullDetailView>>,
+    viewport_width: Pixels,
+    /// The branch searched for: its pull request opens once found.
+    branch_search: Option<String>,
     _github: Subscription,
     _remotes: Option<StateSubscription>,
+    _search: Subscription,
+    _activation: Subscription,
+}
+
+/// How a row is drawn this frame.
+#[derive(Clone, Copy)]
+struct RowLook {
+    theme: AppTheme,
+    scale: UiScale,
+    height: Pixels,
+    focused: bool,
 }
 
 impl PullsView {
-    pub fn new(context: RepositoryViewContext, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        context: RepositoryViewContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let github = github(cx);
         let observe = cx.observe(&github, |this, _, cx| this.account_changed(cx));
         let repo_id = context.repository.repo_id();
@@ -58,29 +95,46 @@ impl PullsView {
                 cx,
             )
             .ok();
+        let rows = SearchList::new("Filter PRs (Enter to search GitHub)…", cx);
+        let search = cx.observe_in(&rows.search, window, |this, _, window, cx| {
+            this.search_changed(window, cx)
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.rows.check_stale = true;
+                cx.notify();
+            }
+        });
+        let saved = search_list::saved(&context, SAVED, cx);
         let mut this = Self {
             context,
             github,
+            focus: cx.focus_handle(),
             remotes,
             remote: 0,
             filter: PullFilter::Open,
-            list: Load::Idle,
-            request: 0,
-            read_task: None,
-            resume_read: false,
-            session: None,
-            loading_more: false,
-            load_more_error: None,
-            selected: None,
+            rows,
             detail: None,
-            list_hidden: false,
+            recent: LruCache::new(RECENT),
+            viewport_width: px(0.0),
+            branch_search: None,
             _github: observe,
             _remotes: watch,
+            _search: search,
+            _activation: activation,
         };
-        let pending = crate::router::register_pulls(&this.context.repository, cx.weak_entity(), cx);
-        this.load(cx);
-        if let Some(open) = pending {
-            this.open(open, cx);
+        this.restore(&saved);
+        let repository = this.context.repository.clone();
+        let pending = crate::router::register_pulls(&repository, cx.weak_entity(), cx);
+        this.rows.focus_search = crate::router::take_pending_search(&repository, cx);
+        match crate::router::take_pending_branch(&repository, cx) {
+            Some(branch) => this.find_branch_pull(branch, cx),
+            None => this.reload(false, cx),
+        }
+        match (pending, saved.selected) {
+            (Some(open), _) => this.open(open, cx),
+            (None, Some(number)) if this.branch_search.is_none() => this.show(number, false, cx),
+            _ => {}
         }
         this
     }
@@ -89,10 +143,44 @@ impl PullsView {
         self.remotes.get(self.remote)
     }
 
+    fn rows_of(this: &mut Self) -> &mut SearchList<PullSummary> {
+        &mut this.rows
+    }
+
+    fn restore(&mut self, saved: &SavedList) {
+        if let Some(filter) = PullFilter::ALL
+            .into_iter()
+            .find(|filter| saved.filter.as_deref() == Some(format!("{filter:?}").as_str()))
+        {
+            self.filter = filter;
+        }
+        if let Some(index) = saved.remote.as_ref().and_then(|name| {
+            self.remotes
+                .iter()
+                .position(|remote| &remote.remote == name)
+        }) {
+            self.remote = index;
+        }
+        if let Some(width) = saved.width {
+            self.rows.set_width(width);
+        }
+    }
+
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        let saved = SavedList {
+            filter: Some(format!("{:?}", self.filter)),
+            remote: self.remote().map(|remote| remote.remote.clone()),
+            selected: self.rows.selected,
+            width: Some(self.rows.design_width()),
+        };
+        search_list::save(&self.context, SAVED, &saved, cx);
+    }
+
     fn account_changed(&mut self, cx: &mut Context<Self>) {
-        if self.session != auth_session(self.github.read(cx)) {
-            self.list_hidden = false;
-            self.load(cx);
+        if self.rows.session != auth_session(self.github.read(cx)) {
+            self.rows.hidden = false;
+            self.recent.clear();
+            self.reload(false, cx);
         }
         cx.notify();
     }
@@ -113,115 +201,101 @@ impl PullsView {
                 .as_ref()
                 .map(|remote| (&remote.remote, &remote.repo))
         {
-            self.detail = None;
-            self.selected = None;
-            self.list_hidden = false;
-            self.load(cx);
+            self.forget_details();
+            self.reload(false, cx);
         }
         cx.notify();
     }
 
-    /// Reloads the list.
-    pub fn load(&mut self, cx: &mut Context<Self>) {
-        let account = self.github.read(cx);
-        self.session = auth_session(account);
-        self.read_task = None;
-        self.resume_read = false;
-        self.request += 1;
-        self.loading_more = false;
-        self.load_more_error = None;
-        let client = account.client();
-        let (Some(client), Some(remote)) = (client, self.remote().cloned()) else {
-            self.list = Load::Idle;
-            cx.notify();
-            return;
-        };
-        let request = self.request;
+    fn forget_details(&mut self) {
+        self.detail = None;
+        self.recent.clear();
+        self.rows.deselect();
+        self.rows.hidden = false;
+    }
+
+    fn fetcher(&self, cx: &App) -> Option<Fetch<PullSummary>> {
+        let client = self.github.read(cx).client()?;
+        let repo = self.remote()?.repo.clone();
         let filter = self.filter;
-        self.list = Load::Loading;
-        cx.notify();
-        self.read_task = Some(spawn_work_cancellable(
-            cx,
-            move |cancel| {
-                client
-                    .with_cancel(cancel)
-                    .list_pulls(&remote.repo, filter, None, None)
-            },
-            move |this, result, cx| {
-                this.read_task = None;
-                if this.request != request || this.session != auth_session(this.github.read(cx)) {
-                    return;
-                }
-                this.list = match result {
-                    Ok(pulls) => Load::Ready(pulls),
-                    Err(error) => Load::Failed(error.to_string().into()),
-                };
-                cx.notify();
-            },
-        ));
+        Some(Box::new(move |cancel, query, after| {
+            client
+                .with_cancel(cancel)
+                .list_pulls(&repo, filter, query.as_deref(), after.as_deref())
+        }))
     }
 
-    pub(crate) fn suspend_reads(&mut self, cx: &mut Context<Self>) {
-        if self.read_task.take().is_some() {
-            self.resume_read = matches!(self.list, Load::Loading);
-            self.loading_more = false;
-        }
-        if let Some(detail) = &self.detail {
-            detail.update(cx, |detail, _| detail.suspend_read());
-        }
+    fn reload(&mut self, keep_rows: bool, cx: &mut Context<Self>) {
+        let session = auth_session(self.github.read(cx));
+        let fetch = self.fetcher(cx);
+        self.rows
+            .reload(keep_rows, session, fetch, Self::rows_of, Self::loaded, cx);
+    }
+
+    /// Reloads the list, keeping its rows up until the new ones land.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        self.reload(true, cx);
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        self.reload(true, cx);
     }
 
     /// Appends the next page of the list.
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.loading_more || self.session != auth_session(self.github.read(cx)) {
+        let session = auth_session(self.github.read(cx));
+        let fetch = self.fetcher(cx);
+        self.rows.load_more(session, fetch, Self::rows_of, cx);
+    }
+
+    fn loaded(&mut self, cx: &mut Context<Self>) {
+        if self.rows.list.ready().is_none() {
             return;
         }
-        let client = self.github.read(cx).client();
-        let next = self.list.ready().and_then(|page| page.next.clone());
-        let (Some(client), Some(remote), Some(next)) = (client, self.remote().cloned(), next)
-        else {
+        let Some(branch) = self.branch_search.take() else {
             return;
         };
-        self.loading_more = true;
-        self.load_more_error = None;
-        let request = self.request;
-        let filter = self.filter;
-        cx.notify();
-        self.read_task = Some(spawn_work_cancellable(
-            cx,
-            move |cancel| {
-                client
-                    .with_cancel(cancel)
-                    .list_pulls(&remote.repo, filter, None, Some(&next))
-            },
-            move |this, result, cx| {
-                this.read_task = None;
-                if this.request != request || this.session != auth_session(this.github.read(cx)) {
-                    return;
-                }
-                this.loading_more = false;
-                match (result, &mut this.list) {
-                    (Ok(more), Load::Ready(page)) => page.append(more),
-                    (Err(error), _) => this.load_more_error = Some(error.to_string().into()),
-                    _ => {}
-                }
-                cx.notify();
-            },
-        ));
+        match self.rows.items().first().map(|pull| pull.number) {
+            Some(number) => self.show(number, true, cx),
+            None => {
+                let _ = self.context.window.toast(
+                    NotificationKind::Warning,
+                    format!("No open pull request for {branch}."),
+                    Vec::new(),
+                    cx,
+                );
+            }
+        }
     }
+
+    pub(crate) fn suspend_reads(&mut self, cx: &mut Context<Self>) {
+        self.rows.suspend();
+        let details: Vec<_> = self
+            .detail
+            .iter()
+            .chain(self.recent.iter().map(|(_, detail)| detail))
+            .cloned()
+            .collect();
+        for detail in details {
+            detail.update(cx, |detail, _| detail.suspend_read());
+        }
+    }
+
     fn set_filter(&mut self, filter: PullFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
-            self.load(cx);
+            self.branch_search = None;
+            self.reload(false, cx);
+            self.persist(cx);
         }
     }
 
     fn set_remote(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.remote != index && index < self.remotes.len() {
             self.remote = index;
-            self.selected = None;
-            self.detail = None;
-            self.load(cx);
+            self.forget_details();
+            self.reload(false, cx);
+            self.persist(cx);
         }
     }
 
@@ -235,237 +309,258 @@ impl PullsView {
         {
             self.set_remote(index, cx);
         }
+        self.show(open.number, true, cx);
+    }
+
+    /// Shows pull request `number`, restoring it as it was left when it was
+    /// shown recently. With `record`, Back returns to the one it replaces.
+    fn show(&mut self, number: u64, record: bool, cx: &mut Context<Self>) {
         let Some(remote) = self.remote().cloned() else {
             return;
         };
-        if self.selected == Some(open.number) && self.detail.is_some() {
+        // One just created is newer than the list.
+        let newer = self.rows.is_newer(number);
+        let previous = self.rows.selected;
+        if !self.rows.select(number, record) && self.detail.is_some() {
+            cx.notify();
             return;
         }
-        self.selected = Some(open.number);
-        let context = self.context.clone();
-        let owner = cx.weak_entity();
-        self.detail =
-            Some(cx.new(|cx| PullDetailView::new(context, remote, open.number, owner, cx)));
+        if let (Some(previous), Some(detail)) = (previous, self.detail.take()) {
+            detail.update(cx, |detail, _| detail.suspend_read());
+            self.recent.put((remote.remote.clone(), previous), detail);
+        }
+        let detail = match self.recent.pop(&(remote.remote.clone(), number)) {
+            Some(detail) => detail,
+            None => {
+                let context = self.context.clone();
+                let owner = cx.weak_entity();
+                cx.new(|cx| PullDetailView::new(context, remote, number, owner, cx))
+            }
+        };
+        self.detail = Some(detail);
+        if newer {
+            self.reload(true, cx);
+        }
+        self.persist(cx);
         cx.notify();
     }
 
+    pub fn can_back(&self) -> bool {
+        self.rows.can_back()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.rows.can_forward()
+    }
+
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(number) = self.rows.back() {
+            self.show(number, false, cx);
+        }
+    }
+
+    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(number) = self.rows.forward() {
+            self.show(number, false, cx);
+        }
+    }
+
+    /// Hides the list beside a pull request's files, unless the window is
+    /// wide enough for both.
     pub fn set_list_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.list_hidden != hidden {
-            self.list_hidden = hidden;
+        if hidden && self.viewport_width >= px(WIDE_VIEWPORT) {
+            return;
+        }
+        if self.rows.hidden != hidden {
+            self.rows.hidden = hidden;
             cx.notify();
         }
     }
 
-    fn header(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn toggle_pane(&mut self, cx: &mut Context<Self>) {
+        if self.detail.is_some() || self.rows.hidden {
+            self.rows.hidden = !self.rows.hidden;
+            cx.notify();
+        }
+    }
+
+    /// Shows the list and puts the keyboard in its search field.
+    pub fn request_search_focus(&mut self, cx: &mut Context<Self>) {
+        self.rows.hidden = false;
+        self.rows.focus_search = true;
+        cx.notify();
+    }
+
+    /// Searches GitHub for the open pull request from `branch`, and shows
+    /// the first found.
+    pub fn find_branch_pull(&mut self, branch: String, cx: &mut Context<Self>) {
+        self.filter = PullFilter::Open;
+        self.rows.set_query(format!("head:{branch}"), cx);
+        self.rows.hidden = false;
+        self.branch_search = Some(branch);
+        self.reload(false, cx);
+        self.persist(cx);
+    }
+
+    /// The first `limit` open pull requests loaded, for a quick switcher.
+    pub fn open_pulls(&self, limit: usize) -> Vec<(u64, String)> {
+        self.rows
+            .items()
+            .iter()
+            .filter(|pull| pull.state == "OPEN")
+            .take(limit)
+            .map(|pull| (pull.number, pull.title.clone()))
+            .collect()
+    }
+
+    fn search_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.rows.search_event(cx) {
+            SearchAction::None => {}
+            SearchAction::Reload => {
+                self.branch_search = None;
+                self.reload(false, cx);
+            }
+            SearchAction::Open(number) => {
+                self.show(number, true, cx);
+                window.focus(&self.focus, cx);
+            }
+            SearchAction::Leave => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed in a field, the comment box among them, are its own.
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let Some(key) = search_list::list_key(&event.keystroke) else {
+            return;
+        };
+        match key {
+            ListKey::Step(step) => {
+                self.rows.move_cursor(step);
+            }
+            ListKey::Open => {
+                if let Some(number) = self.rows.cursor_or_first() {
+                    self.show(number, true, cx);
+                }
+            }
+            ListKey::Escape => {
+                if self.rows.has_text() {
+                    if self.rows.clear_search(cx) {
+                        self.reload(false, cx);
+                    }
+                } else if self.rows.can_back() {
+                    self.go_back(cx);
+                } else {
+                    return;
+                }
+            }
+            ListKey::Search => self.request_search_focus(cx),
+            ListKey::Refresh => self.reload(true, cx),
+            ListKey::TogglePane => self.toggle_pane(cx),
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn header(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
         let remotes = (self.remotes.len() > 1).then(|| {
+            let control = self.remotes.iter().enumerate().fold(
+                SegmentedControl::new("gh-pulls-remotes").adaptive(),
+                |control, (index, remote)| {
+                    control.segment(
+                        Segment::new(format!("gh-pulls-remote-{index}"), remote.remote.clone())
+                            .selected(index == self.remote)
+                            .tooltip(remote.repo.slug(), Vec::new()),
+                    )
+                },
+            );
             div()
                 .flex()
-                .flex_wrap()
-                .gap_1()
-                .children(self.remotes.iter().enumerate().map(|(index, remote)| {
-                    Button::new(
-                        SharedString::from(format!("gh-pulls-remote-{index}")),
-                        format!("{} · {}", remote.remote, remote.repo.slug()),
-                    )
-                    .selected(index == self.remote)
-                    .on_click(theme, cx, move |this, _, _, cx| this.set_remote(index, cx))
+                .w_full()
+                .child(control.render(theme, scale, cx, |this, index, _, cx| {
+                    this.set_remote(index, cx)
                 }))
         });
-        let filters = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(PullFilter::ALL.into_iter().map(|filter| {
-                Button::new(
-                    SharedString::from(format!("gh-pulls-filter-{filter:?}")),
-                    filter.label(),
+        let filters = PullFilter::ALL.into_iter().fold(
+            SegmentedControl::new("gh-pulls-filters").adaptive(),
+            |control, filter| {
+                control.segment(
+                    Segment::new(format!("gh-pulls-filter-{filter:?}"), filter.label())
+                        .selected(filter == self.filter),
                 )
-                .selected(filter == self.filter)
-                .on_click(theme, cx, move |this, _, _, cx| this.set_filter(filter, cx))
-            }));
-        let window = self.context.window.clone();
-        let repository = self.context.repository.clone();
+            },
+        );
         div()
             .flex()
+            .flex_none()
             .flex_col()
             .gap_2()
             .p_2()
             .border_b_1()
-            .border_color(theme.colors.stroke.subtle)
+            .border_color(theme.colors.stroke.default)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(
-                        match self.remote() {
-                            Some(remote) => remote.repo.slug(),
-                            None => "Pull requests".to_string(),
-                        },
-                    ))
+                    .min_w(px(0.0))
                     .child(
-                        Button::new("gh-pulls-new", "New")
-                            .style(ButtonStyle::Filled)
-                            .disabled(self.remote().is_none())
-                            .on_click(theme, cx, move |_, _, _, cx| {
-                                crate::dialogs::create_pull_for_head(&window, &repository, cx);
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(theme.ui_text(TypeScale::BODY))
+                            .child(match self.remote() {
+                                Some(remote) => remote.repo.slug(),
+                                None => "Pull requests".to_string(),
                             }),
                     )
-                    .child(Button::new("gh-pulls-refresh", "Refresh").on_click(
-                        theme,
-                        cx,
-                        |this, _, _, cx| this.load(cx),
-                    ))
-                    .when(self.detail.is_some(), |row| {
-                        row.child(Button::new("gh-pulls-hide", "Hide").on_click(
-                            theme,
-                            cx,
-                            |this, _, _, cx| this.set_list_hidden(true, cx),
-                        ))
-                    }),
+                    .children(self.rows.busy_indicator("gh-pulls-busy", theme, scale)),
             )
             .children(remotes)
-            .child(filters)
+            .child(div().flex().w_full().child(filters.render(
+                theme,
+                scale,
+                cx,
+                |this, index, _, cx| this.set_filter(PullFilter::ALL[index], cx),
+            )))
+            .child(self.rows.search.clone())
             .into_any_element()
     }
 
-    fn row(&self, pull: &PullSummary, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
-        let number = pull.number;
-        let selected = self.selected == Some(number);
-        let (state_icon, state_color, _) = ui::pull_state(theme, &pull.state, pull.is_draft);
-        let hover = theme.colors.interaction.hover_background;
-        let selected_background = theme.colors.interaction.selected_background;
-        let secondary = theme.colors.foreground.secondary;
-        let meta = format!(
-            "#{number} · {} · {}",
-            login(&pull.author),
-            ago(&pull.updated_at)
-        );
-        let comments = pull.comments.total_count;
-        div()
-            .id(SharedString::from(format!("gh-pull-{number}")))
-            .flex()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.colors.stroke.subtle)
-            .cursor_pointer()
-            .when(selected, |row| row.bg(selected_background))
-            .hover_style(move |style| style.bg(hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open(
-                    Open {
-                        remote: None,
-                        number,
-                    },
-                    cx,
-                )
-            }))
-            .child(
-                div()
-                    .pt(px(2.0))
-                    .child(ui::icon(state_icon, state_color, 14.0)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(theme.colors.foreground.primary)
-                            .child(pull.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(theme.ui_text(11.0))
-                            .text_color(secondary)
-                            .child(meta)
-                            .children(
-                                pull.review_decision
-                                    .as_deref()
-                                    .and_then(|decision| ui::review_decision(theme, decision)),
-                            )
-                            .when(comments > 0, |meta| {
-                                meta.child(ui::icon(ui::ICON_COMMENT, secondary, 11.0))
-                                    .child(comments.to_string())
-                            }),
-                    ),
-            )
-            .children(
-                pull.checks()
-                    .map(|state| ui::checks_icon(theme, CheckOutcome::of_rollup(state), 14.0)),
-            )
-            .into_any_element()
-    }
-
-    /// How much of the list is shown, and a way to show more.
-    fn footer(
-        &self,
-        page: &Page<PullSummary>,
-        theme: AppTheme,
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let shown = page.items.len();
-        let row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .text_size(theme.ui_text(11.0))
-            .text_color(theme.colors.foreground.secondary)
-            .child(format!("{shown} of {} pull requests", page.total));
-        let row = if page.next.is_some() {
-            row.child(
-                Button::new(
-                    "gh-pull-requests-more",
-                    if self.loading_more {
-                        "Loading…"
-                    } else {
-                        "Load more"
-                    },
-                )
-                .disabled(self.loading_more)
-                .on_click(theme, cx, |this, _, _, cx| this.load_more(cx)),
-            )
-        } else if (shown as u64) < page.total {
-            row.child("GitHub lists the first 1000 only")
-        } else {
-            row
+    ) -> Vec<AnyElement> {
+        let scale = UiScale::current(cx);
+        let look = RowLook {
+            theme: self.context.window.theme(cx),
+            scale,
+            height: row_height(scale),
+            // The keyboard's row is ringed only while the keyboard drives.
+            focused: self.focus.is_focused(window) && keyboard_focus_shown(),
         };
-        row.into_any_element()
+        range
+            .filter_map(|index| {
+                let pull = self.rows.row(index)?;
+                Some(pull_row(&self.rows, pull, look, cx))
+            })
+            .collect()
     }
 
-    fn list(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
-        let account = self.github.read(cx).account.clone();
-        match account {
+    fn list(&mut self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
+        match self.github.read(cx).account.clone() {
             Account::Checking => {
                 return ui::empty(theme, "Connecting to GitHub…").into_any_element();
             }
             Account::SignedOut(reason) => {
-                return div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .child(ui::muted(theme, reason))
-                    .child(Button::new("gh-pulls-sign-in", "Check again").on_click(
-                        theme,
-                        cx,
-                        |this, _, _, cx| {
-                            this.github.update(cx, |github, cx| github.check(cx));
-                        },
-                    ))
-                    .into_any_element();
+                return search_list::signed_out(&self.context, reason, theme, scale, cx);
             }
             Account::SignedIn { .. } => {}
         }
@@ -473,88 +568,247 @@ impl PullsView {
             return ui::empty(theme, "This repository has no remote on github.com.")
                 .into_any_element();
         }
-        if self.session != auth_session(self.github.read(cx)) {
+        if self.rows.session != auth_session(self.github.read(cx)) {
             return ui::empty(theme, "Loading…").into_any_element();
         }
-        match &self.list {
-            Load::Idle | Load::Loading => {
-                ui::empty(theme, "Loading pull requests…").into_any_element()
-            }
-            Load::Failed(error) => div()
-                .p_3()
-                .child(ui::error_text(theme, error.clone()))
-                .into_any_element(),
-            Load::Ready(pulls) if pulls.items.is_empty() => {
-                ui::empty(theme, "No pull requests here.").into_any_element()
-            }
-            Load::Ready(pulls) => {
-                let footer = self.footer(pulls, theme, cx);
-                let rows: Vec<AnyElement> = pulls
-                    .items
-                    .iter()
-                    .map(|pull| self.row(pull, theme, cx))
-                    .collect();
-                div()
-                    .id("gh-pulls-list")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .children(
-                        self.load_more_error
-                            .clone()
-                            .map(|error| div().px_3().pt_2().child(ui::error_text(theme, error))),
-                    )
-                    .child(footer)
-                    .into_any_element()
-            }
+        self.rows.content(
+            "gh-pulls-list",
+            "pull requests",
+            row_height(scale),
+            theme,
+            scale,
+            cx,
+            Self::render_rows,
+            Self::load_more,
+            Self::retry,
+        )
+    }
+}
+
+fn row_height(scale: UiScale) -> Pixels {
+    scale.row_height(50.0, 58.0)
+}
+
+/// Two lines: state, title and checks; then number, author and age, with
+/// the review decision and comment count at the end.
+fn pull_row(
+    rows: &SearchList<PullSummary>,
+    pull: &PullSummary,
+    look: RowLook,
+    cx: &mut Context<PullsView>,
+) -> AnyElement {
+    let RowLook {
+        theme,
+        scale,
+        height,
+        focused,
+    } = look;
+    let number = pull.number;
+    let selected = rows.selected == Some(number);
+    let (state_icon, state_color, state_label) = ui::pull_state(theme, &pull.state, pull.is_draft);
+    let secondary = theme.colors.foreground.secondary;
+    let title: SharedString = pull.title.clone().into();
+    let checks = pull.checks().map(CheckOutcome::of_rollup);
+    let comments = pull.comments.total_count;
+    let meta = format!(
+        "#{number} · {} · {}",
+        login(&pull.author),
+        ago(&pull.updated_at)
+    );
+    let row = div()
+        .id(("gh-pull", number))
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(scale.px(2.0))
+        .px_2()
+        .interactive_row(
+            InteractiveRowStyle::new(theme, theme.colors.surface.canvas),
+            InteractiveRowState::default()
+                .selected(selected, theme.colors.interaction.selected_background),
+        )
+        .when(focused && rows.cursor == Some(number), |row| {
+            row.shadow(vec![focus_outline(theme.colors.interaction.focus_ring)])
+        })
+        .on_click(cx.listener(move |this, _, _, cx| this.show(number, true, cx)))
+        .when(selected, |row| {
+            row.child(search_list::selection_bar(theme, scale))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .id(("gh-pull-state", number))
+                        .flex_none()
+                        .child(ui::icon(state_icon, state_color, scale.scale_f32(14.0)))
+                        .gitcomet_tooltip(theme, state_label.into()),
+                )
+                .child(
+                    div()
+                        .id(("gh-pull-title", number))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(theme.ui_text(TypeScale::BODY_SM))
+                        .text_color(theme.colors.foreground.primary)
+                        .when(selected, |title| title.font_weight(FontWeight::MEDIUM))
+                        .child(title.clone())
+                        .gitcomet_tooltip(theme, title),
+                )
+                .children(checks.map(|outcome| {
+                    let (_, _, label) = ui::check_look(theme, outcome);
+                    div()
+                        .id(("gh-pull-checks", number))
+                        .flex_none()
+                        .child(ui::checks_indicator(
+                            ("gh-pull-checks-spinner", number),
+                            theme,
+                            outcome,
+                            scale.scale_f32(14.0),
+                        ))
+                        .gitcomet_tooltip(theme, label.into())
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.0))
+                .text_size(theme.ui_text(TypeScale::CAPTION))
+                .text_color(secondary)
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(meta))
+                .children(
+                    pull.review_decision
+                        .as_deref()
+                        .and_then(|decision| ui::review_badge(theme, decision)),
+                )
+                .when(comments > 0, |line| {
+                    line.child(search_list::comment_chip(theme, scale, comments))
+                }),
+        );
+    div()
+        .h(height)
+        .flex_none()
+        .px(scale.px(ROW_HIGHLIGHT_INSET_PX))
+        .py(scale.px(1.0))
+        .child(row)
+        .into_any_element()
+}
+
+impl Focusable for PullsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ListHost for PullsView {
+    const ID: &'static str = "gh-pulls-actions";
+    const NEW_LABEL: &'static str = "New pull request";
+    const REFRESH_TOOLTIP: &'static str = "Refresh pull requests (R)";
+
+    fn find(repository: &RepositoryHandle, cx: &App) -> Option<Entity<Self>> {
+        crate::router::pulls_view(repository, cx)
+    }
+
+    fn status(&self) -> ListStatus {
+        ListStatus {
+            busy: self.rows.busy(),
+            can_create: self.remote().is_some(),
+            list_hidden: (self.detail.is_some() || self.rows.hidden).then_some(self.rows.hidden),
+            web_url: self
+                .remote()
+                .map(|remote| format!("{}/pulls", remote.repo.web_url())),
         }
+    }
+
+    fn create(&mut self, cx: &mut Context<Self>) {
+        crate::dialogs::create_pull_for_head(&self.context.window, &self.context.repository, cx);
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload(true, cx);
+    }
+
+    fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        self.toggle_pane(cx);
     }
 }
 
 impl Render for PullsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.resume_read {
-            self.resume_read = false;
-            cx.defer_in(window, |this, _, cx| this.load(cx));
+        let resume = self.rows.take_resume();
+        let stale = self.rows.take_stale();
+        if resume || stale {
+            cx.defer_in(window, |this, _, cx| this.reload(true, cx));
         }
+        if std::mem::take(&mut self.rows.focus_search) {
+            cx.defer_in(window, |this, window, cx| {
+                this.rows.focus_search_now(window, cx)
+            });
+        }
+        self.viewport_width = window.viewport_size().width;
         let theme = self.context.window.theme(cx);
+        let scale = UiScale::current(cx);
         let detail = match &self.detail {
             Some(detail) => div().size_full().child(detail.clone()).into_any_element(),
             None => ui::empty(theme, "Pick a pull request").into_any_element(),
         };
-        let shown_list = if self.list_hidden && self.detail.is_some() {
+        let shown = !(self.rows.hidden && self.detail.is_some());
+        let list_pane = if shown {
             div()
-                .flex_none()
-                .h_full()
-                .p_1()
-                .border_r_1()
-                .border_color(theme.colors.stroke.subtle)
-                .child(Button::new("gh-pulls-show", "List").on_click(
-                    theme,
-                    cx,
-                    |this, _, _, cx| this.set_list_hidden(false, cx),
-                ))
-                .into_any_element()
-        } else {
-            div()
-                .w(px(380.0))
+                .w(self.rows.width(scale))
                 .flex_none()
                 .h_full()
                 .flex()
                 .flex_col()
-                .border_r_1()
-                .border_color(theme.colors.stroke.subtle)
-                .child(self.header(theme, cx))
-                .child(div().flex_1().min_h_0().child(self.list(theme, cx)))
+                .child(self.header(theme, scale, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(self.list(theme, scale, cx)),
+                )
                 .into_any_element()
+        } else {
+            search_list::collapsed_pane("gh-pulls-show", theme, cx, |this: &mut Self, cx| {
+                this.toggle_pane(cx)
+            })
         };
-        div()
+        let divider = shown.then(|| {
+            self.rows.divider(
+                "gh-pulls-resize",
+                theme,
+                scale,
+                Self::rows_of,
+                Self::persist,
+                cx,
+            )
+        });
+        let root = div()
             .id("gh-pulls-view")
+            .track_focus(&self.focus)
+            .key_context("GitHubPulls")
+            .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .flex()
             .text_color(theme.colors.foreground.primary)
-            .text_size(theme.ui_text(13.0))
-            .child(shown_list)
-            .child(div().flex_1().min_w_0().h_full().child(detail))
+            .text_size(theme.ui_text(TypeScale::BODY_SM))
+            .child(list_pane)
+            .children(divider)
+            .child(div().flex_1().min_w(px(0.0)).h_full().child(detail));
+        on_search_keys(root, cx, |this, key, _, cx| {
+            let open = key == SearchKey::Open;
+            if open {
+                this.request_search_focus(cx);
+            }
+            open
+        })
     }
 }

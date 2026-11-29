@@ -443,6 +443,7 @@ impl HistoryView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .max_w(scale.px(HISTORY_COL_MESSAGE_MAX_PX))
                     .pl(message_pad)
                     .pr(pad)
                     .overflow_hidden()
@@ -1075,6 +1076,7 @@ fn worktree_uncommitted_history_row(
                 .relative()
                 .flex_1()
                 .min_w(px(0.0))
+                .max_w(ui_scale.px(HISTORY_COL_MESSAGE_MAX_PX))
                 // Full row height, so the lane border does not stop short of the
                 // commit rows' borders above and below.
                 .h_full()
@@ -1284,6 +1286,7 @@ fn working_tree_summary_history_row(
                 .relative()
                 .flex_1()
                 .min_w(px(0.0))
+                .max_w(ui_scale.px(HISTORY_COL_MESSAGE_MAX_PX))
                 // Full row height, so the lane border does not stop short of the
                 // commit rows' borders above and below.
                 .h_full()

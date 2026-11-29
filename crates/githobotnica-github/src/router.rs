@@ -1,11 +1,16 @@
 //! Finding the GitHub views of a repository, to show a pull request or an
-//! issue from elsewhere (the status bar, a dialog, a command).
+//! issue from elsewhere (the status bar, a dialog, a command), and stepping
+//! Back and Forward through what they showed.
 
 use crate::issues::IssuesView;
 use crate::pulls::PullsView;
-use gitcomet_extension_api::{ContributionId, RepositoryHandle, ViewTarget, WindowHost};
-use gitcomet_ui_kit::gpui::{App, Global, WeakEntity, WindowId};
-use std::collections::HashMap;
+use crate::ui;
+use gitcomet_extension_api::{
+    ContributionId, HostedAction, HostedMenuItem, RepositoryHandle, ViewNavigation, ViewTarget,
+    WindowHost,
+};
+use gitcomet_ui_kit::gpui::{App, Entity, Global, WeakEntity, Window, WindowId, point, px};
+use std::collections::{HashMap, HashSet};
 
 pub fn pulls_id() -> ContributionId {
     crate::extension_id()
@@ -17,6 +22,13 @@ pub fn issues_id() -> ContributionId {
     crate::extension_id()
         .contribution("issues")
         .expect("the view id is valid")
+}
+
+/// The GitHub settings page.
+pub fn settings_id() -> ContributionId {
+    crate::extension_id()
+        .contribution("account")
+        .expect("the settings page id is valid")
 }
 
 /// What to open once a view is built: a pull request on a remote (the
@@ -33,6 +45,10 @@ struct Router {
     issues: Vec<(RepositoryHandle, WeakEntity<IssuesView>)>,
     pending_pulls: HashMap<RepositoryHandle, Open>,
     pending_issues: HashMap<RepositoryHandle, Open>,
+    /// Pull requests views to open with their search field focused.
+    pending_search: HashSet<RepositoryHandle>,
+    /// Branches whose pull request a Pull requests view finds once built.
+    pending_branch: HashMap<RepositoryHandle, String>,
 }
 
 impl Global for Router {}
@@ -45,20 +61,32 @@ pub fn show_issues(window: &WindowHost, repository: &RepositoryHandle, cx: &mut 
     let _ = window.navigate(repository, ViewTarget::Extension(issues_id()), cx);
 }
 
-/// Shows the Pull requests view with pull request `open` picked.
-pub fn show_pull(window: &WindowHost, repository: &RepositoryHandle, open: Open, cx: &mut App) {
-    let router = cx.default_global::<Router>();
-    let live = router
+/// The repository's Pull requests view, if built.
+pub fn pulls_view(repository: &RepositoryHandle, cx: &App) -> Option<Entity<PullsView>> {
+    cx.try_global::<Router>()?
         .pulls
         .iter()
-        .find(|(handle, view)| handle == repository && view.upgrade().is_some())
-        .map(|(_, view)| view.clone());
-    match live {
-        Some(view) => {
-            let _ = view.update(cx, |view, cx| view.open(open, cx));
-        }
+        .filter(|(handle, _)| handle == repository)
+        .find_map(|(_, view)| view.upgrade())
+}
+
+/// The repository's Issues view, if built.
+pub fn issues_view(repository: &RepositoryHandle, cx: &App) -> Option<Entity<IssuesView>> {
+    cx.try_global::<Router>()?
+        .issues
+        .iter()
+        .filter(|(handle, _)| handle == repository)
+        .find_map(|(_, view)| view.upgrade())
+}
+
+/// Shows the Pull requests view with pull request `open` picked.
+pub fn show_pull(window: &WindowHost, repository: &RepositoryHandle, open: Open, cx: &mut App) {
+    match pulls_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.open(open, cx)),
         None => {
-            router.pending_pulls.insert(repository.clone(), open);
+            cx.default_global::<Router>()
+                .pending_pulls
+                .insert(repository.clone(), open);
         }
     }
     show_pulls(window, repository, cx);
@@ -66,21 +94,187 @@ pub fn show_pull(window: &WindowHost, repository: &RepositoryHandle, open: Open,
 
 /// Shows the Issues view with issue `open` picked.
 pub fn show_issue(window: &WindowHost, repository: &RepositoryHandle, open: Open, cx: &mut App) {
-    let router = cx.default_global::<Router>();
-    let live = router
-        .issues
-        .iter()
-        .find(|(handle, view)| handle == repository && view.upgrade().is_some())
-        .map(|(_, view)| view.clone());
-    match live {
-        Some(view) => {
-            let _ = view.update(cx, |view, cx| view.open(open, cx));
-        }
+    match issues_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.open(open, cx)),
         None => {
-            router.pending_issues.insert(repository.clone(), open);
+            cx.default_global::<Router>()
+                .pending_issues
+                .insert(repository.clone(), open);
         }
     }
     show_issues(window, repository, cx);
+}
+
+/// Loads the repository's pull requests again, keeping the rows up, or
+/// shows the view when it was never built.
+pub fn refresh_pulls(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    match pulls_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.load(cx)),
+        None => show_pulls(window, repository, cx),
+    }
+}
+
+/// Loads the repository's issues again, as [`refresh_pulls`] does.
+pub fn refresh_issues(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    match issues_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.load(cx)),
+        None => show_issues(window, repository, cx),
+    }
+}
+
+/// Shows the Pull requests view with its search field focused.
+pub fn show_pulls_search(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    match pulls_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.request_search_focus(cx)),
+        None => {
+            cx.default_global::<Router>()
+                .pending_search
+                .insert(repository.clone());
+        }
+    }
+    show_pulls(window, repository, cx);
+}
+
+/// Shows the open pull request of the checked-out branch.
+pub fn show_branch_pull(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
+    let Some(branch) = pushed_branch(window, repository, cx) else {
+        let _ = window.report_error(
+            "Check out a branch to find its pull request.",
+            Vec::new(),
+            cx,
+        );
+        return;
+    };
+    match pulls_view(repository, cx) {
+        Some(view) => view.update(cx, |view, cx| view.find_branch_pull(branch, cx)),
+        None => {
+            cx.default_global::<Router>()
+                .pending_branch
+                .insert(repository.clone(), branch);
+        }
+    }
+    show_pulls(window, repository, cx);
+}
+
+/// The checked-out branch under its name on its remote, where it tracks one.
+fn pushed_branch(window: &WindowHost, repository: &RepositoryHandle, cx: &App) -> Option<String> {
+    let state = window.state(cx).ok()?;
+    let repo = state
+        .repos
+        .iter()
+        .find(|repo| repo.id == repository.repo_id())?;
+    let branch = repo.head_branch.ready()?.clone();
+    if branch.is_empty() || branch == "HEAD" {
+        return None;
+    }
+    let upstream = repo
+        .branches
+        .ready()
+        .and_then(|branches| branches.iter().find(|candidate| candidate.name == branch))
+        .and_then(|branch| branch.upstream.as_ref())
+        .map(|upstream| upstream.branch.clone());
+    Some(upstream.unwrap_or(branch))
+}
+
+/// A quick switcher over the first open pull requests the list holds, or
+/// the list's search when it holds none.
+pub fn go_to_pull(
+    host: &WindowHost,
+    window: &mut Window,
+    repository: &RepositoryHandle,
+    cx: &mut App,
+) {
+    let pulls = pulls_view(repository, cx)
+        .map(|view| view.read(cx).open_pulls(9))
+        .unwrap_or_default();
+    if pulls.is_empty() {
+        show_pulls_search(host, repository, cx);
+        return;
+    }
+    let mut items: Vec<HostedMenuItem> = pulls
+        .into_iter()
+        .map(|(number, title)| {
+            let host = host.clone();
+            let repository = repository.clone();
+            let title = match title.char_indices().nth(64) {
+                Some((cut, _)) => format!("{}…", &title[..cut]),
+                None => title,
+            };
+            HostedMenuItem::action(HostedAction::new(
+                format!("#{number}  {title}"),
+                move |cx| {
+                    show_pull(
+                        &host,
+                        &repository,
+                        Open {
+                            remote: None,
+                            number,
+                        },
+                        cx,
+                    )
+                },
+            ))
+            .with_icon(ui::ICON_PULL)
+        })
+        .collect();
+    let search_host = host.clone();
+    let search_repository = repository.clone();
+    items.push(HostedMenuItem::Separator);
+    items.push(
+        HostedMenuItem::action(HostedAction::new("Search pull requests…", move |cx| {
+            show_pulls_search(&search_host, &search_repository, cx)
+        }))
+        .with_icon(ui::ICON_SEARCH),
+    );
+    let viewport = window.viewport_size();
+    let left = viewport.width / 2.0 - px(180.0);
+    let anchor = point(if left < px(8.0) { px(8.0) } else { left }, px(72.0));
+    let _ = host.open_menu(anchor, items, cx);
+}
+
+/// Back and Forward (and the mouse's side buttons) step through the pull
+/// requests the view showed.
+pub fn pulls_navigation() -> ViewNavigation {
+    ViewNavigation::new(
+        |context, cx| {
+            pulls_view(&context.repository, cx).is_some_and(|view| view.read(cx).can_back())
+        },
+        |context, cx| {
+            pulls_view(&context.repository, cx).is_some_and(|view| view.read(cx).can_forward())
+        },
+        |context, cx| {
+            if let Some(view) = pulls_view(&context.repository, cx) {
+                view.update(cx, |view, cx| view.go_back(cx));
+            }
+        },
+        |context, cx| {
+            if let Some(view) = pulls_view(&context.repository, cx) {
+                view.update(cx, |view, cx| view.go_forward(cx));
+            }
+        },
+    )
+}
+
+/// Back and Forward through the issues the view showed.
+pub fn issues_navigation() -> ViewNavigation {
+    ViewNavigation::new(
+        |context, cx| {
+            issues_view(&context.repository, cx).is_some_and(|view| view.read(cx).can_back())
+        },
+        |context, cx| {
+            issues_view(&context.repository, cx).is_some_and(|view| view.read(cx).can_forward())
+        },
+        |context, cx| {
+            if let Some(view) = issues_view(&context.repository, cx) {
+                view.update(cx, |view, cx| view.go_back(cx));
+            }
+        },
+        |context, cx| {
+            if let Some(view) = issues_view(&context.repository, cx) {
+                view.update(cx, |view, cx| view.go_forward(cx));
+            }
+        },
+    )
 }
 
 /// Records a new Pull requests view and hands it what it should open.
@@ -106,6 +300,20 @@ pub fn register_issues(
     router.pending_issues.remove(repository)
 }
 
+/// Whether a new Pull requests view should focus its search.
+pub(crate) fn take_pending_search(repository: &RepositoryHandle, cx: &mut App) -> bool {
+    cx.default_global::<Router>()
+        .pending_search
+        .remove(repository)
+}
+
+/// The branch whose pull request a new Pull requests view should find.
+pub(crate) fn take_pending_branch(repository: &RepositoryHandle, cx: &mut App) -> Option<String> {
+    cx.default_global::<Router>()
+        .pending_branch
+        .remove(repository)
+}
+
 pub(crate) fn close_repository(repository: &RepositoryHandle, cx: &mut App) {
     prune(cx, |handle| handle == repository);
 }
@@ -128,6 +336,8 @@ fn prune(cx: &mut App, closed: impl Fn(&RepositoryHandle) -> bool) {
         .retain(|(handle, view)| !closed(handle) && view.upgrade().is_some());
     router.pending_pulls.retain(|handle, _| !closed(handle));
     router.pending_issues.retain(|handle, _| !closed(handle));
+    router.pending_search.retain(|handle| !closed(handle));
+    router.pending_branch.retain(|handle, _| !closed(handle));
 }
 
 pub(crate) fn suspend_reads(window: WindowId, active: Option<&RepositoryHandle>, cx: &mut App) {

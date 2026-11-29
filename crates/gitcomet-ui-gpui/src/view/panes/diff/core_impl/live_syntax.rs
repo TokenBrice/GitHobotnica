@@ -1,5 +1,69 @@
 use super::*;
 
+type PreparedSyntaxChunkWake = Arc<dyn Fn() + Send + Sync>;
+
+fn prepared_syntax_chunk_completions() -> (PreparedSyntaxChunkWake, smol::channel::Receiver<()>) {
+    let (send, receive) = smol::channel::bounded(1);
+    let wake: PreparedSyntaxChunkWake = Arc::new(move || {
+        let _ = send.try_send(());
+    });
+    gitcomet_syntax::subscribe_to_prepared_syntax_chunk_completions(&wake);
+    (wake, receive)
+}
+
+#[test]
+fn background_syntax_chunk_signals_a_waiting_drain() {
+    use gitcomet_syntax::{
+        PreparedSyntaxLineTokensRequest, inject_prepared_document_data,
+        prepare_treesitter_document_in_background_text_with_reparse_seed,
+        request_syntax_tokens_for_prepared_document_line,
+    };
+
+    gitcomet_syntax::reset_prepared_syntax_cache();
+    let parsed = prepare_treesitter_document_in_background_text_with_reparse_seed(
+        rows::DiffSyntaxLanguage::Rust,
+        rows::DiffSyntaxMode::Auto,
+        "fn completion_wake_fixture() {}".into(),
+        Arc::from([0]),
+        None,
+        None,
+    )
+    .expect("prepared Rust document");
+    let document = inject_prepared_document_data(parsed);
+    let (_wake, completions) = prepared_syntax_chunk_completions();
+
+    smol::block_on(async {
+        let mut completion = std::pin::pin!(completions.recv());
+        assert!(smol::future::poll_once(completion.as_mut()).await.is_none());
+        assert_eq!(
+            request_syntax_tokens_for_prepared_document_line(document, 0),
+            Some(PreparedSyntaxLineTokensRequest::Pending),
+        );
+
+        let signaled = smol::future::race(async { completion.await.is_ok() }, async {
+            smol::Timer::after(std::time::Duration::from_secs(2)).await;
+            false
+        })
+        .await;
+        assert!(
+            signaled,
+            "the worker must wake the receiver without polling"
+        );
+    });
+}
+
+#[test]
+fn syntax_chunk_completions_coalesce_before_a_drain() {
+    let (wake, completions) = prepared_syntax_chunk_completions();
+    wake();
+    wake();
+    assert_eq!(completions.try_recv(), Ok(()));
+    assert_eq!(
+        completions.try_recv(),
+        Err(smol::channel::TryRecvError::Empty)
+    );
+}
+
 impl DiffRenderer {
     pub(in crate::view) fn next_live_syntax_job_id() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -137,7 +201,9 @@ impl DiffRenderer {
         &mut self,
         cx: &mut gpui::Context<Self>,
     ) {
-        if self.viewport_syntax.poll.is_some() {
+        if self.viewport_syntax.poll.is_some()
+            || !rows::has_pending_prepared_diff_syntax_chunk_builds()
+        {
             return;
         }
 
@@ -149,17 +215,33 @@ impl DiffRenderer {
             return;
         }
 
+        // Subscribe before the initial drain so a completion racing it leaves a wake queued.
+        let (wake, completions) = prepared_syntax_chunk_completions();
         let task = cx.spawn(
-            async move |view: WeakEntity<DiffRenderer>, cx: &mut gpui::AsyncApp| loop {
-                let should_continue = view
-                    .update(cx, |this, cx| this.apply_prepared_syntax_chunk_updates(cx))
-                    .unwrap_or(false);
+            async move |view: WeakEntity<DiffRenderer>, cx: &mut gpui::AsyncApp| {
+                let _wake = wake;
+                loop {
+                    let should_continue = view
+                        .update(cx, |this, cx| this.apply_prepared_syntax_chunk_updates(cx))
+                        .unwrap_or(false);
 
-                if !should_continue {
-                    break;
+                    if !should_continue {
+                        break;
+                    }
+
+                    // Another thread can momentarily hold our result while
+                    // moving it from the shared receiver to the deferred queue.
+                    smol::future::race(
+                        async {
+                            let _ = completions.recv().await;
+                        },
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100)),
+                    )
+                    .await;
+                    // Absorb signals queued while the task was being scheduled.
+                    let _ = completions.try_recv();
                 }
-
-                smol::Timer::after(std::time::Duration::from_millis(16)).await;
             },
         );
         self.viewport_syntax.poll = Some(task);

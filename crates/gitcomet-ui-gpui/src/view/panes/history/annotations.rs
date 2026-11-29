@@ -146,6 +146,7 @@ impl HistoryView {
             if next.detail.is_some() {
                 result.detail = next.detail;
             }
+            result.avatar_on_every_row |= next.avatar_on_every_row;
         }
         row
     }

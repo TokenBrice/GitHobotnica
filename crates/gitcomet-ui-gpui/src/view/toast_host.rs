@@ -90,9 +90,18 @@ pub(super) struct ToastHost {
     pub(in crate::view) render_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Past this window width, in design px, the window's own bottom-left corner
+/// is under the sidebar and far from the work, so toasts take the main
+/// pane's.
+const TOAST_MAIN_PANE_MIN_WINDOW_PX: f32 = 2560.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ToastViewportCorner {
     BottomLeft,
+    /// The main pane's bottom-left corner, `sidebar` in from the window's.
+    MainPaneBottomLeft {
+        sidebar: Pixels,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -108,8 +117,25 @@ fn clone_progress_shell_border_color(theme: AppTheme) -> gpui::Rgba {
     )
 }
 
+/// Where toasts stack on an ordinary window, and on a tiled one.
 fn toast_viewport_corner() -> ToastViewportCorner {
     ToastViewportCorner::BottomLeft
+}
+
+/// The window's own corner, or on a window wider than
+/// [`TOAST_MAIN_PANE_MIN_WINDOW_PX`] with a sidebar `sidebar` wide, the main
+/// pane's.
+fn toast_stack_corner(
+    window_width: Pixels,
+    sidebar: Option<Pixels>,
+    scale: crate::ui_scale::UiScale,
+) -> ToastViewportCorner {
+    match sidebar {
+        Some(sidebar) if window_width > scale.px(TOAST_MAIN_PANE_MIN_WINDOW_PX) => {
+            ToastViewportCorner::MainPaneBottomLeft { sidebar }
+        }
+        _ => toast_viewport_corner(),
+    }
 }
 
 fn looks_like_code_message(message: &str) -> bool {
@@ -1769,6 +1795,18 @@ impl Render for ToastHost {
         let theme = AppTheme::current(cx);
         let ui_scale_percent = crate::ui_scale::current(cx).percent;
         let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
+        let sidebar = self
+            .root_view
+            .read_with(cx, |root, _| {
+                (root.view_mode == GitCometViewMode::Normal).then_some(root.sidebar_render_width)
+            })
+            .ok()
+            .flatten();
+        let corner = toast_stack_corner(
+            window.viewport_size().width,
+            sidebar,
+            crate::ui_scale::UiScale::from_percent(ui_scale_percent),
+        );
 
         let mut progress_toasts = Vec::new();
         if let Some(progress) = self.clone_progress.clone() {
@@ -1966,11 +2004,51 @@ impl Render for ToastHost {
                     .children(children),
             );
 
-        match toast_viewport_corner() {
-            ToastViewportCorner::BottomLeft => root.justify_start().items_end().into_any_element(),
+        let root = root.justify_start().items_end();
+        match corner {
+            ToastViewportCorner::BottomLeft => root.into_any_element(),
+            ToastViewportCorner::MainPaneBottomLeft { sidebar } => {
+                root.pl(sidebar + scaled_px(16.0)).into_any_element()
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn toasts_move_to_the_main_pane_only_on_an_ultrawide_window() {
+        let scale = crate::ui_scale::UiScale::from_percent(100);
+        let sidebar = Some(px(280.0));
+        for narrow in [px(1280.0), px(1920.0), px(2560.0)] {
+            assert_eq!(
+                toast_stack_corner(narrow, sidebar, scale),
+                ToastViewportCorner::BottomLeft,
+                "{narrow:?}"
+            );
+        }
+        assert_eq!(
+            toast_stack_corner(px(5120.0), sidebar, scale),
+            ToastViewportCorner::MainPaneBottomLeft { sidebar: px(280.0) }
+        );
+        assert_eq!(
+            toast_stack_corner(px(5120.0), None, scale),
+            ToastViewportCorner::BottomLeft,
+            "a window without a sidebar keeps its own corner"
+        );
+        assert_eq!(
+            toast_stack_corner(
+                px(5120.0),
+                sidebar,
+                crate::ui_scale::UiScale::from_percent(200)
+            ),
+            ToastViewportCorner::BottomLeft,
+            "the width is measured in design px"
+        );
+    }
+}

@@ -220,13 +220,13 @@ pub struct CommitRequest {
 #[derive(Clone, Debug)]
 pub struct InteractiveRebaseSetup {
     pub base: String,
-    pub entries: Loadable<Vec<InteractiveRebaseEntry>>,
+    pub entries: Loadable<Arc<Vec<InteractiveRebaseEntry>>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct InteractiveCherryPickSetup {
-    pub entries: Vec<InteractiveRebaseEntry>,
-    pub source_colors: Vec<(String, u8)>,
+    pub entries: Arc<Vec<InteractiveRebaseEntry>>,
+    pub source_colors: Arc<Vec<(String, u8)>>,
     /// Full commit messages are loaded separately from the subject-only log
     /// entries. The editor must not expose rewording or start the operation
     /// until this is `Ready`, otherwise saving a reword can truncate a body.
@@ -255,4 +255,23 @@ pub struct TagPushPreviewState {
     pub generation: u64,
     pub cancellation: gitcomet_core::services::CancellationToken,
     pub result: Loadable<Arc<gitcomet_core::tag_push::TagPushPreview>>,
+}
+
+#[test]
+fn ready_interactive_rebase_setup_clone_shares_the_plan() {
+    let entries = Arc::new(vec![InteractiveRebaseEntry {
+        action: gitcomet_core::services::InteractiveRebaseAction::Pick,
+        commit_id: "abc123".into(),
+        summary: "subject".into(),
+        message: "subject\n\nbody".into(),
+        new_message: None,
+    }]);
+    let setup = InteractiveRebaseSetup {
+        base: "main".into(),
+        entries: Loadable::Ready(Arc::clone(&entries)),
+    };
+    let Loadable::Ready(cloned) = setup.clone().entries else {
+        panic!("cloned ready plan");
+    };
+    assert!(Arc::ptr_eq(&entries, &cloned));
 }

@@ -449,6 +449,10 @@ const HISTORY_COL_DATE_MAX_PX: f32 = 240.0;
 const HISTORY_COL_SHA_MIN_PX: f32 = 60.0;
 const HISTORY_COL_SHA_MAX_PX: f32 = 160.0;
 const HISTORY_COL_MESSAGE_MIN_PX: f32 = 220.0;
+/// The widest the message column grows. On a super-ultrawide pane it stops
+/// here and Author, Date and SHA follow it, rather than sitting a screen's
+/// width from the subject; the rest of the row is left empty.
+const HISTORY_COL_MESSAGE_MAX_PX: f32 = 1100.0;
 
 const HISTORY_GRAPH_COL_GAP_PX: f32 = 28.0;
 /// The 26px Spacious author node fits inside either inset, with room for its glow.

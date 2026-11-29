@@ -94,6 +94,10 @@ pub struct HistoryRowAnnotation {
     /// Quieter text after the commit's summary, such as the rest of its
     /// message, in whatever width the summary leaves.
     pub detail: Option<SharedString>,
+    /// Draws the author's picture full size even inside a run of the same
+    /// author's commits, which otherwise shrink to dots. Set by any annotator,
+    /// it holds for the row.
+    pub avatar_on_every_row: bool,
 }
 
 impl Default for HistoryRowAnnotation {
@@ -105,6 +109,7 @@ impl Default for HistoryRowAnnotation {
             range: None,
             avatar: None,
             detail: None,
+            avatar_on_every_row: false,
         }
     }
 }
@@ -139,6 +144,11 @@ impl HistoryRowAnnotation {
 
     pub fn with_detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_avatar_on_every_row(mut self, every_row: bool) -> Self {
+        self.avatar_on_every_row = every_row;
         self
     }
 }

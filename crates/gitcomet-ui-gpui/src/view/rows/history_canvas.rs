@@ -164,6 +164,20 @@ fn history_canvas_column_layout(
     }
 }
 
+/// Stops the message column at `max`, with Author, Date and SHA moved in to
+/// follow it, so on a super-ultrawide pane they stay beside the subject and
+/// the rest of the row is left empty at its right edge.
+fn cap_history_message_column(layout: &mut HistoryCanvasColumnLayout, max: Pixels) {
+    let overflow = layout.summary.size.width - max;
+    if overflow <= px(0.0) {
+        return;
+    }
+    layout.summary.size.width = max;
+    for column in [&mut layout.author, &mut layout.date, &mut layout.sha] {
+        column.origin.x -= overflow;
+    }
+}
+
 thread_local! {
     static HISTORY_TEXT_LAYOUT_CACHE: RefCell<FxLruCache<u64, gpui::ShapedLine>> =
         crate::bundled_fonts::layout_cache(new_fx_lru_cache(HISTORY_TEXT_LAYOUT_CACHE_MAX_ENTRIES),
@@ -2011,7 +2025,7 @@ pub(super) fn history_commit_row_canvas(
                 );
             }
 
-            let column_layout = history_canvas_column_layout(
+            let mut column_layout = history_canvas_column_layout(
                 bounds,
                 window.rem_size() * 0.5,
                 HistoryCanvasColumnWidths {
@@ -2028,6 +2042,10 @@ pub(super) fn history_commit_row_canvas(
                     sha: show_sha,
                 },
                 |value| window.pixel_snap(value),
+            );
+            cap_history_message_column(
+                &mut column_layout,
+                window.pixel_snap(scale.px(HISTORY_COL_MESSAGE_MAX_PX)),
             );
             let branch_bounds = column_layout.branch;
             let graph_bounds = column_layout.graph;
@@ -2587,6 +2605,7 @@ pub(super) fn history_commit_row_canvas(
                 annotation_paint::paint_commit_detail_text(
                     theme,
                     annotation.detail.as_ref(),
+                    related_to_selection,
                     summary_text_bounds,
                     point(
                         summary_text_bounds.left() + shaped.width,
@@ -2915,3 +2934,59 @@ pub(super) fn history_commit_row_canvas(
 pub(super) mod annotation_paint;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod message_cap_tests {
+    use super::*;
+
+    fn layout(width: f32) -> HistoryCanvasColumnLayout {
+        history_canvas_column_layout(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(24.0))),
+            px(8.0),
+            HistoryCanvasColumnWidths {
+                branch: px(130.0),
+                graph: px(104.0),
+                author: px(140.0),
+                date: px(160.0),
+                sha: px(88.0),
+            },
+            HistoryCanvasColumnVisibility {
+                graph: true,
+                author: true,
+                date: true,
+                sha: true,
+            },
+            |value| value,
+        )
+    }
+
+    #[test]
+    fn a_message_within_its_cap_keeps_the_columns_at_the_right_edge() {
+        let uncapped = layout(1600.0);
+        let mut capped = uncapped;
+        cap_history_message_column(&mut capped, px(HISTORY_COL_MESSAGE_MAX_PX));
+        assert_eq!(capped, uncapped);
+        assert_eq!(capped.sha.right(), px(1592.0));
+    }
+
+    #[test]
+    fn a_super_ultrawide_message_stops_at_its_cap_with_the_columns_beside_it() {
+        let max = px(HISTORY_COL_MESSAGE_MAX_PX);
+        let uncapped = layout(5120.0);
+        let mut capped = uncapped;
+        cap_history_message_column(&mut capped, max);
+        assert_eq!(capped.summary.left(), uncapped.summary.left());
+        assert_eq!(capped.summary.size.width, max);
+        assert_eq!(capped.author.left(), capped.summary.right());
+        assert_eq!(capped.date.left(), capped.author.right());
+        assert_eq!(capped.sha.left(), capped.date.right());
+        for (column, before) in [
+            (capped.author, uncapped.author),
+            (capped.date, uncapped.date),
+            (capped.sha, uncapped.sha),
+        ] {
+            assert_eq!(column.size, before.size, "columns keep their widths");
+        }
+        assert!(capped.sha.right() < px(5120.0 - 8.0));
+    }
+}

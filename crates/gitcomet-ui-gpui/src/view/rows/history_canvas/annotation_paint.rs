@@ -28,9 +28,11 @@ pub(in crate::view) fn set_history_avatars_on_every_row(every_row: bool, cx: &mu
     cx.refresh_windows();
 }
 
-/// Whether a row inside an author's run keeps its full disc for a picture.
+/// Whether a row inside an author's run keeps its full disc for a picture:
+/// History's own setting asks for it, or an annotator does for its row.
 pub(super) fn avatar_keeps_full_disc(annotation: &HistoryRowAnnotation, cx: &App) -> bool {
-    annotation.avatar.is_some() && history_avatars_on_every_row(cx)
+    annotation.avatar.is_some()
+        && (history_avatars_on_every_row(cx) || annotation.avatar_on_every_row)
 }
 
 /// The loaded picture a graph node shows, with the node. Merge and stash nodes
@@ -163,13 +165,31 @@ pub(super) fn paint_author_avatar_overlay(
     );
 }
 
+/// The widest a commit's detail runs, in design px, so a wide row stays a
+/// subject with a note after it rather than a ticker of its whole message.
+const COMMIT_DETAIL_MAX_PX: f32 = 640.0;
+/// Leads the detail, so the subject and the body never read as one sentence.
+const COMMIT_DETAIL_SEPARATOR: &str = "— ";
+
+/// The detail's opacity, a notch below the summary's colour for the row's
+/// relation to the selection.
+fn detail_text_alpha(related_to_selection: Option<bool>) -> f32 {
+    if related_to_selection == Some(false) {
+        0.55
+    } else {
+        0.72
+    }
+}
+
 /// An annotator's detail, quieter, after the summary that ends at
-/// `summary_end` and in the width it leaves of `bounds`; nothing when that is
-/// too narrow to read.
+/// `summary_end` and in the width it leaves of `bounds`, behind a dash and at
+/// most [`COMMIT_DETAIL_MAX_PX`] wide; nothing when that is too narrow to
+/// read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_commit_detail_text(
     theme: AppTheme,
     detail: Option<&SharedString>,
+    related_to_selection: Option<bool>,
     bounds: Bounds<Pixels>,
     summary_end: gpui::Point<Pixels>,
     style: &gpui::TextStyle,
@@ -186,14 +206,34 @@ pub(super) fn paint_commit_detail_text(
     if available <= font * 4.0 {
         return;
     }
+    let color = with_alpha(
+        theme.colors.foreground.secondary,
+        detail_text_alpha(related_to_selection),
+    );
+    let separator: SharedString = COMMIT_DETAIL_SEPARATOR.into();
+    let separator = shape_truncated_line_cached(
+        window,
+        style,
+        font,
+        &separator,
+        fx_hash_str(COMMIT_DETAIL_SEPARATOR),
+        // Fits in less than the width checked above, and one width keeps it
+        // one cache entry for every row.
+        font * 4.0,
+        with_alpha(color, color.alpha * 0.8),
+        None,
+    );
+    let detail_left = left + separator.width;
+    let max_width = (bounds.right() - detail_left)
+        .min(ui_scale::UiScale::from_window(window).px(COMMIT_DETAIL_MAX_PX));
     let line = shape_truncated_line_cached(
         window,
         style,
         font,
         detail,
         fx_hash_str(detail),
-        available,
-        theme.colors.foreground.secondary,
+        max_width,
+        color,
         None,
     );
     window.with_content_mask(
@@ -202,14 +242,16 @@ pub(super) fn paint_commit_detail_text(
             ..Default::default()
         }),
         |window| {
-            let _ = line.paint(
-                point(left, summary_end.y),
-                line_height,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            for (line, x) in [(separator, left), (line, detail_left)] {
+                let _ = line.paint(
+                    point(x, summary_end.y),
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
         },
     );
 }
@@ -277,7 +319,25 @@ mod tests {
             );
             set_history_avatars_on_every_row(false, cx);
             assert!(!avatar_keeps_full_disc(&annotation, cx));
+            assert!(
+                avatar_keeps_full_disc(&annotation.clone().with_avatar_on_every_row(true), cx),
+                "an annotator can ask for its row's picture"
+            );
+            assert!(
+                !avatar_keeps_full_disc(
+                    &HistoryRowAnnotation::default().with_avatar_on_every_row(true),
+                    cx
+                ),
+                "asking without a picture keeps the dot"
+            );
         });
+    }
+
+    #[test]
+    fn detail_text_sits_a_notch_below_the_summary() {
+        assert_eq!(detail_text_alpha(Some(false)), 0.55);
+        assert_eq!(detail_text_alpha(Some(true)), 0.72);
+        assert_eq!(detail_text_alpha(None), 0.72);
     }
 
     struct AvatarPaintView {

@@ -7,10 +7,13 @@ use crate::router::{self, Open};
 use crate::ui;
 use gitcomet_extension_api::{RepositoryHandle, StateSubscription, WindowHost};
 use gitcomet_state::model::{AppState, RepoId};
+use gitcomet_ui_kit::components::{Button, ButtonStyle};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
     App, Context, Entity, Global, SharedString, Subscription, Task, Window, WindowId, div,
 };
+use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
+use gitcomet_ui_kit::ui_scale::UiScale;
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -389,28 +392,56 @@ impl BranchStatus {
     }
 }
 
+/// What the status item's tooltip says about a pull request.
+fn describe(pull: &BranchPull, branch: Option<&str>, checks: Option<CheckOutcome>) -> String {
+    let mut lines = vec![format!("#{} {}", pull.number, pull.title)];
+    if let Some(branch) = branch {
+        lines.push(format!("Branch: {branch}"));
+    }
+    if pull.draft {
+        lines.push("Draft".to_string());
+    }
+    lines.push(
+        match checks {
+            Some(CheckOutcome::Passed) => "Checks passed",
+            Some(CheckOutcome::Failed) => "Checks failed",
+            Some(CheckOutcome::Pending) => "Checks running",
+            Some(CheckOutcome::Skipped) => "Checks skipped",
+            None => "No checks reported",
+        }
+        .to_string(),
+    );
+    lines.join("\n")
+}
+
 impl Render for BranchStatus {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
         let Some((_, _, pull, checks)) = &self.found else {
-            return div().id("gh-branch-pull");
+            // No pull request: leave no gap in the status bar.
+            return div().id("gh-branch-pull").hidden();
         };
+        let scale = UiScale::current(cx);
         let (icon, color, _) = ui::pull_state(theme, "OPEN", pull.draft);
-        let title = match pull.title.char_indices().nth(40) {
-            Some((cut, _)) => format!("{}…", &pull.title[..cut]),
-            None => pull.title.clone(),
+        let tooltip = describe(
+            pull,
+            self.key.as_ref().map(|key| key.branch.as_str()),
+            *checks,
+        );
+        let button = Button::new(
+            "gh-branch-pull",
+            SharedString::from(format!("#{} {}", pull.number, pull.title)),
+        )
+        .style(ButtonStyle::Subtle)
+        .borderless()
+        .truncate_label()
+        .start_slot(ui::icon(icon, color, 12.0));
+        let button = match checks {
+            Some(outcome) => button.end_slot(ui::checks_icon(theme, *outcome, 12.0)),
+            None => button,
         };
-        div()
-            .id("gh-branch-pull")
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .cursor_pointer()
-            .text_size(theme.ui_text(11.0))
-            .text_color(theme.colors.foreground.secondary)
-            .hover_style(move |style| style.text_color(theme.colors.foreground.primary))
-            .on_click(cx.listener(|this, _, _, cx| {
+        button
+            .on_click(theme, cx, |this, _, _, cx| {
                 if let Some((repository, remote, pull, _)) = this.found.clone() {
                     router::show_pull(
                         &this.window,
@@ -422,10 +453,10 @@ impl Render for BranchStatus {
                         cx,
                     );
                 }
-            }))
-            .child(ui::icon(icon, color, 12.0))
-            .child(SharedString::from(format!("#{} {title}", pull.number)))
-            .children(checks.map(|outcome| ui::checks_icon(theme, outcome, 12.0)))
+            })
+            .min_w_0()
+            .max_w(scale.px(320.0))
+            .gitcomet_tooltip(theme, tooltip.into())
     }
 }
 
@@ -455,5 +486,17 @@ mod tests {
         });
         assert_eq!(result.etag.as_deref(), Some("latest"));
         assert_eq!(result.checks, None);
+    }
+
+    #[test]
+    fn the_tooltip_names_the_title_branch_and_checks() {
+        let pull: BranchPull = serde_json::from_value(serde_json::json!({
+            "number": 34, "title": "A rather long pull request title", "draft": true, "head": { "sha": "abc" },
+        }))
+        .unwrap();
+        assert_eq!(
+            describe(&pull, Some("feature/x"), Some(CheckOutcome::Failed)),
+            "#34 A rather long pull request title\nBranch: feature/x\nDraft\nChecks failed"
+        );
     }
 }

@@ -140,7 +140,7 @@ impl MainPaneView {
                 Some(setup) => {
                     1u8.hash(&mut hasher);
                     setup.entries.len().hash(&mut hasher);
-                    for entry in &setup.entries {
+                    for entry in setup.entries.iter() {
                         entry.commit_id.hash(&mut hasher);
                         entry.summary.hash(&mut hasher);
                     }
@@ -244,15 +244,16 @@ impl MainPaneView {
                     .interactive_rebase_states
                     .get(&repo.id)
                     .is_none_or(|st| {
-                        st.mode != ICommitEditorMode::Rebase || st.original_entries != *entries
+                        st.mode != ICommitEditorMode::Rebase
+                            || st.original_entries.as_slice() != entries.as_slice()
                     });
                 if replace {
                     self.interactive_rebase_states.insert(
                         repo.id,
                         IRebaseViewState {
                             mode: ICommitEditorMode::Rebase,
-                            entries: entries.clone(),
-                            original_entries: entries.clone(),
+                            entries: entries.as_ref().clone(),
+                            original_entries: entries.as_ref().clone(),
                             ..Default::default()
                         },
                     );
@@ -306,8 +307,8 @@ impl MainPaneView {
                         repo.id,
                         IRebaseViewState {
                             mode: ICommitEditorMode::CherryPick,
-                            entries: setup.entries.clone(),
-                            original_entries: setup.entries.clone(),
+                            entries: setup.entries.as_ref().clone(),
+                            original_entries: setup.entries.as_ref().clone(),
                             source_colors,
                             ..Default::default()
                         },

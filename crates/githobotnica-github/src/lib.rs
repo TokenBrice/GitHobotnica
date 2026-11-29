@@ -13,18 +13,21 @@ mod pull_detail;
 mod pulls;
 pub mod remotes;
 mod router;
+mod search_list;
 mod settings;
 mod status;
 mod ui;
 mod util;
 
 use gitcomet_extension_api::{
-    CommandContext, CommandDescriptor, Extension, ExtensionId, RefMenuItemDescriptor, Registrar,
-    RepositoryViewDescriptor, SettingsPageDescriptor, ShellEvent, StatusItemDescriptor,
-    WindowExtension, WindowHost,
+    CommandContext, CommandDescriptor, Extension, ExtensionId, NotificationKind, RefMenuContext,
+    RefMenuItemDescriptor, RefMenuTarget, Registrar, RepositoryViewDescriptor,
+    SettingsPageDescriptor, ShellEvent, StatusItemDescriptor, WindowExtension, WindowHost,
 };
+use gitcomet_ui_kit::clipboard::{CopySource, write_text};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{App, Window};
+use search_list::ListActions;
 
 pub const EXTENSION_ID: &str = "dev.githobotnica.github";
 
@@ -53,14 +56,32 @@ impl Extension for GitHubExtension {
         registrar
             .repository_view(
                 "pulls",
-                RepositoryViewDescriptor::new("Pull requests", ui::ICON_PULL, |context, _, cx| {
-                    cx.new(|cx| pulls::PullsView::new(context, cx)).into()
+                RepositoryViewDescriptor::new(
+                    "Pull requests",
+                    ui::ICON_PULL,
+                    |context, window, cx| {
+                        cx.new(|cx| pulls::PullsView::new(context, window, cx))
+                            .into()
+                    },
+                )
+                .with_focus::<pulls::PullsView>()
+                .with_navigation(router::pulls_navigation())
+                .with_action_bar(|context, _, cx| {
+                    cx.new(|cx| ListActions::<pulls::PullsView>::new(context, cx))
+                        .into()
                 }),
             )
             .repository_view(
                 "issues",
-                RepositoryViewDescriptor::new("Issues", ui::ICON_ISSUE, |context, _, cx| {
-                    cx.new(|cx| issues::IssuesView::new(context, cx)).into()
+                RepositoryViewDescriptor::new("Issues", ui::ICON_ISSUE, |context, window, cx| {
+                    cx.new(|cx| issues::IssuesView::new(context, window, cx))
+                        .into()
+                })
+                .with_focus::<issues::IssuesView>()
+                .with_navigation(router::issues_navigation())
+                .with_action_bar(|context, _, cx| {
+                    cx.new(|cx| ListActions::<issues::IssuesView>::new(context, cx))
+                        .into()
                 }),
             )
             .status_item(
@@ -99,6 +120,52 @@ impl Extension for GitHubExtension {
                 .requiring_repository(),
             )
             .command(
+                "open-branch-pull",
+                CommandDescriptor::new(
+                    "Open Current Branch's Pull Request",
+                    "GitHub",
+                    |context, _, cx| {
+                        if let Some(repository) = &context.repository {
+                            router::show_branch_pull(&context.window, repository, cx);
+                        }
+                    },
+                )
+                .with_keywords("github pr pull request branch current head")
+                .requiring_repository(),
+            )
+            .command(
+                "go-to-pull",
+                CommandDescriptor::new("Go to Pull Request…", "GitHub", |context, window, cx| {
+                    if let Some(repository) = &context.repository {
+                        router::go_to_pull(&context.window, window, repository, cx);
+                    }
+                })
+                .with_keywords("github pr pull request switch find jump")
+                .requiring_repository(),
+            )
+            .command(
+                "refresh-pulls",
+                CommandDescriptor::new("Refresh Pull Requests", "GitHub", |context, _, cx| {
+                    if let Some(repository) = &context.repository {
+                        router::refresh_pulls(&context.window, repository, cx);
+                    }
+                })
+                .with_keywords("github pr pull requests reload update")
+                .requiring_repository(),
+            )
+            .command(
+                "refresh-issues",
+                CommandDescriptor::new("Refresh Issues", "GitHub", |context, _, cx| {
+                    if let Some(repository) = &context.repository {
+                        router::refresh_issues(&context.window, repository, cx);
+                    }
+                })
+                .with_keywords("github issues reload update")
+                .requiring_repository(),
+            )
+            .key_binding("secondary-alt-p", "show-pulls", None)
+            .key_binding("secondary-alt-i", "show-issues", None)
+            .command(
                 "create-pull",
                 CommandDescriptor::new("Create Pull Request…", "GitHub", |context, _, cx| {
                     if let Some(repository) = &context.repository {
@@ -121,7 +188,41 @@ impl Extension for GitHubExtension {
                 })
                 .with_icon(ui::ICON_PULL)
                 .branches_only(),
+            )
+            .ref_menu_item(
+                "open-ref-on-github",
+                RefMenuItemDescriptor::new("Open on GitHub", |context, _, cx| {
+                    match ref_url(&context, false, cx) {
+                        Ok(url) => util::open_https_url(&context.window, &url, cx),
+                        Err(error) => {
+                            let _ = context.window.report_error(error, Vec::new(), cx);
+                        }
+                    }
+                })
+                .with_icon("icons/link.svg"),
+            )
+            .ref_menu_item(
+                "copy-permalink",
+                RefMenuItemDescriptor::new(
+                    "Copy GitHub Permalink",
+                    |context, _, cx| match ref_url(&context, true, cx) {
+                        Ok(url) => {
+                            write_text(cx, url, CopySource::Extension);
+                            let _ = context.window.toast(
+                                NotificationKind::Success,
+                                "Copied the GitHub permalink",
+                                Vec::new(),
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            let _ = context.window.report_error(error, Vec::new(), cx);
+                        }
+                    },
+                )
+                .with_icon("icons/copy.svg"),
             );
+        registrar.close_guard("unsent-review", files::close_guard());
         registrar.history_annotator(
             "commit-details",
             commit_details::CommitDetails::new().annotator(),
@@ -175,4 +276,69 @@ fn open_on_github(context: CommandContext, _: &mut Window, cx: &mut App) {
             );
         }
     }
+}
+
+/// Where a branch or commit lives on GitHub. A permalink names the commit,
+/// so it keeps pointing at the same code after the branch moves.
+fn ref_url(context: &RefMenuContext, permalink: bool, cx: &App) -> Result<String, &'static str> {
+    const NO_REMOTE: &str = "This repository has no GitHub remote.";
+    let state = context.window.state(cx).map_err(|_| NO_REMOTE)?;
+    let repo_id = context.repository.repo_id();
+    let remotes = remotes::github_remotes(&state, repo_id);
+    let repo = state.repos.iter().find(|repo| repo.id == repo_id);
+    let (remote, branch, commit) = match &context.target {
+        RefMenuTarget::Commit { id } => (remotes.first(), None, Some(id.as_ref().to_string())),
+        RefMenuTarget::RemoteBranch { remote, branch } => {
+            let target = repo
+                .and_then(|repo| repo.remote_branches.ready())
+                .and_then(|branches| {
+                    branches
+                        .iter()
+                        .find(|found| &found.remote == remote && &found.name == branch)
+                })
+                .map(|found| found.target.as_ref().to_string());
+            let remote = remotes.iter().find(|candidate| &candidate.remote == remote);
+            if remote.is_none() {
+                return Err("This branch's remote is not on GitHub.");
+            }
+            (remote, Some(branch.clone()), target)
+        }
+        RefMenuTarget::LocalBranch { name } => {
+            let local = repo
+                .and_then(|repo| repo.branches.ready())
+                .and_then(|branches| branches.iter().find(|found| &found.name == name));
+            let upstream = local.and_then(|local| local.upstream.as_ref());
+            let remote = upstream
+                .and_then(|upstream| {
+                    remotes
+                        .iter()
+                        .find(|remote| remote.remote == upstream.remote)
+                })
+                .or(remotes.first());
+            let branch = upstream.map_or_else(|| name.clone(), |upstream| upstream.branch.clone());
+            (
+                remote,
+                Some(branch),
+                local.map(|local| local.target.as_ref().to_string()),
+            )
+        }
+        _ => return Err("GitHub cannot show this."),
+    };
+    let remote = remote.ok_or(NO_REMOTE)?;
+    let mut url = url::Url::parse(&remote.repo.web_url()).map_err(|_| NO_REMOTE)?;
+    {
+        let mut path = url.path_segments_mut().map_err(|_| NO_REMOTE)?;
+        match (branch, commit) {
+            (Some(branch), _) if !permalink => {
+                path.push("tree");
+                path.extend(branch.split('/'));
+            }
+            (_, Some(commit)) => {
+                path.push("commit");
+                path.push(&commit);
+            }
+            _ => return Err("Its commit is not known yet."),
+        }
+    }
+    Ok(url.into())
 }

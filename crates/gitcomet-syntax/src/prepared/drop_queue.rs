@@ -1,5 +1,7 @@
 use super::*;
 use gitcomet_text::cache::LruTouchQueue;
+use std::sync::Weak;
+use std::thread::ThreadId;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SyntaxCacheDropMode {
@@ -381,10 +383,29 @@ pub(crate) fn merge_shared_prepared_document_chunk(
         .insert(chunk_ix, chunk_tokens.unwrap_or_else(fallback_empty_chunk));
 }
 
+type ChunkCompletionCallback = dyn Fn() + Send + Sync;
+type ChunkCompletionSubscriptions = Arc<Vec<(ThreadId, Weak<ChunkCompletionCallback>)>>;
+
+/// Signals the requesting thread after a chunk result is queued, including
+/// cancellation acknowledgments. Keep `wake` alive while awaiting results.
+pub fn subscribe_to_prepared_syntax_chunk_completions(wake: &Arc<ChunkCompletionCallback>) {
+    let Some(worker) = syntax_chunk_worker() else {
+        return;
+    };
+    let mut subscriptions = worker
+        .completion_subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let subscriptions = Arc::make_mut(&mut subscriptions);
+    subscriptions.retain(|(_, wake)| wake.strong_count() != 0);
+    subscriptions.push((std::thread::current().id(), Arc::downgrade(wake)));
+}
+
 pub(crate) struct PreparedSyntaxChunkWorker {
     pub(super) sender: mpsc::Sender<ChunkCommand>,
     pub(crate) receiver: Mutex<mpsc::Receiver<PreparedSyntaxChunkBuildResult>>,
     pub(crate) deferred_results: Mutex<VecDeque<PreparedSyntaxChunkBuildResult>>,
+    completion_subscriptions: Arc<Mutex<ChunkCompletionSubscriptions>>,
 }
 
 pub(crate) fn syntax_chunk_worker() -> Option<&'static PreparedSyntaxChunkWorker> {
@@ -393,6 +414,9 @@ pub(crate) fn syntax_chunk_worker() -> Option<&'static PreparedSyntaxChunkWorker
         .get_or_init(|| {
             let (request_tx, request_rx) = mpsc::channel::<ChunkCommand>();
             let (result_tx, result_rx) = mpsc::channel::<PreparedSyntaxChunkBuildResult>();
+            let completion_subscriptions =
+                Arc::new(Mutex::new(ChunkCompletionSubscriptions::default()));
+            let worker_subscriptions = Arc::clone(&completion_subscriptions);
             let builder = std::thread::Builder::new().name("gitcomet-syntax-chunks".to_string());
             let _handle = builder
                 .spawn(move || {
@@ -420,11 +444,28 @@ pub(crate) fn syntax_chunk_worker() -> Option<&'static PreparedSyntaxChunkWorker
                                 milliseconds,
                             }
                         });
-                        let _ = result_tx.send(PreparedSyntaxChunkBuildResult {
-                            chunk_key: request.chunk_key,
-                            built,
-                            thread_id: request.thread_id,
-                        });
+                        if result_tx
+                            .send(PreparedSyntaxChunkBuildResult {
+                                chunk_key: request.chunk_key,
+                                built,
+                                thread_id: request.thread_id,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let subscriptions = Arc::clone(
+                            &worker_subscriptions
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                        );
+                        for (thread_id, wake) in subscriptions.iter() {
+                            if *thread_id == request.thread_id
+                                && let Some(wake) = wake.upgrade()
+                            {
+                                wake();
+                            }
+                        }
                     }
                 })
                 .ok()?;
@@ -432,6 +473,7 @@ pub(crate) fn syntax_chunk_worker() -> Option<&'static PreparedSyntaxChunkWorker
                 sender: request_tx,
                 receiver: Mutex::new(result_rx),
                 deferred_results: Mutex::new(VecDeque::new()),
+                completion_subscriptions,
             })
         })
         .as_ref()
