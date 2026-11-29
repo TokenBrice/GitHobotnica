@@ -501,9 +501,10 @@ impl Client {
 
 fn user_agent() -> String {
     let identity = gitcomet_core::identity::current();
+    // The executable name: the display name need not be ASCII.
     format!(
         "{}/{} ({})",
-        identity.display_name(),
+        identity.executable_name(),
         identity.version(),
         std::env::consts::OS
     )

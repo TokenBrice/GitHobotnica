@@ -44,7 +44,7 @@ fn identity() -> ProductIdentity {
                 "/blob/dev/LICENSE-AGPL-3.0"
             )),
         ));
-    ProductIdentity::builder("GitHobotnica", "githobotnica")
+    ProductIdentity::builder("ГитХоботница (GitHobotnica)", "githobotnica")
         .version(env!("CARGO_PKG_VERSION"))
         .macos_bundle_id("io.github.tokenbrice.githobotnica")
         .links(links)
