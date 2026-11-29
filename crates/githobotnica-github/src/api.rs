@@ -3,8 +3,8 @@
 
 use crate::auth::SecretToken;
 use lru::LruCache;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
@@ -153,7 +153,8 @@ impl RateLimitSnapshot {
     fn observe(&mut self, status: u16, headers: &ureq::http::HeaderMap, now: u64) {
         let number = |key| headers.get(key)?.to_str().ok()?.parse::<u64>().ok();
         let remaining = number("x-ratelimit-remaining");
-        let reset = number("x-ratelimit-reset");
+        let max_reset = now.saturating_add(3_600);
+        let reset = number("x-ratelimit-reset").map(|reset| reset.min(max_reset));
         let resource = headers
             .get("x-ratelimit-resource")
             .and_then(|header| header.to_str().ok());
@@ -170,11 +171,11 @@ impl RateLimitSnapshot {
                 },
             );
         }
-        let retry = number("retry-after").map(|seconds| now.saturating_add(seconds));
+        let retry = number("retry-after").map(|seconds| now.saturating_add(seconds).min(max_reset));
         if status == 429 || (status == 403 && (retry.is_some() || remaining == Some(0))) {
             let until = retry
                 .or_else(|| reset.filter(|&reset| reset > now && remaining == Some(0)))
-                .unwrap_or(now + 60);
+                .unwrap_or(now.saturating_add(60));
             self.cooldown_until = self.cooldown_until.max(Some(until));
         }
     }
@@ -194,7 +195,7 @@ fn rate_limit_error(until: u64) -> ApiError {
 }
 
 #[derive(Deserialize)]
-struct GraphQlResponse<T> {
+pub struct GraphQlResponse<T> {
     data: Option<T>,
     #[serde(default)]
     errors: Vec<GraphQlError>,
@@ -208,7 +209,7 @@ struct GraphQlError {
 }
 
 impl<T> GraphQlResponse<T> {
-    fn into_data(self, allow_partial: bool) -> Result<T> {
+    pub fn into_data(self, allow_partial: bool) -> Result<T> {
         self.data
             .filter(|_| allow_partial || self.errors.is_empty())
             .ok_or_else(|| {
@@ -279,6 +280,10 @@ impl Client {
 
     pub fn token(&self) -> &str {
         self.token.expose()
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
     }
 
     pub fn session(&self) -> u64 {
@@ -480,7 +485,7 @@ impl Client {
             let until = reset
                 .or_else(|| rate.paused_until(now, false))
                 .unwrap_or_else(|| {
-                    let until = now + 60;
+                    let until = now.saturating_add(60);
                     rate.cooldown_until = Some(until);
                     until
                 });
@@ -846,6 +851,26 @@ impl Client {
             );
         }
         result
+    }
+
+    pub(crate) fn pull_revision(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+    ) -> Result<crate::git::PullRevision> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Pull {
+            pull_request: Option<crate::git::PullRevision>,
+        }
+        let data: RepositoryData<Pull> = self.graphql(
+            repo,
+            "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { baseBranch: baseRefName baseOid: baseRefOid headOid: headRefOid } } }",
+            json!({ "owner": repo.owner, "name": repo.name, "number": number }),
+        )?;
+        data.visible(repo)?
+            .pull_request
+            .ok_or_else(|| fail(format!("Pull request #{number} was not found")))
     }
 
     fn fetch_pull(&self, repo: &RepoRef, number: u64) -> Result<PullPage> {
@@ -1575,7 +1600,7 @@ impl IssueFilter {
     }
 }
 
-const PULL_SUMMARY: &str = "number title url state isDraft updatedAt headRefName baseRefName     reviewDecision author { login avatarUrl } headRepositoryOwner { login } comments { totalCount }     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
+const PULL_SUMMARY: &str = "number title url state isDraft updatedAt headRefName baseRefName     reviewDecision author { login avatarUrl } headRepositoryOwner { login } headRepository { nameWithOwner } comments { totalCount }     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
 const PULL_SEARCH: &str = "query($q: String!, $after: String) { \
     search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount \
@@ -1640,9 +1665,16 @@ pub struct PullSummary {
     /// APPROVED, CHANGES_REQUESTED or REVIEW_REQUIRED.
     pub review_decision: Option<String>,
     pub author: Option<Actor>,
+    pub head_repository: Option<HeadRepository>,
     pub head_repository_owner: Option<Actor>,
     pub comments: TotalCount,
     pub commits: Nodes<CommitNode<RollupCommit>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadRepository {
+    pub name_with_owner: String,
 }
 
 impl PullSummary {
@@ -2196,7 +2228,7 @@ impl ReviewEvent {
 }
 
 /// A review comment not yet sent: on `line`, or `start_line..=line`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DraftComment {
     pub path: String,
     pub left: bool,
@@ -2346,6 +2378,15 @@ mod tests {
         assert_eq!(rate.paused_until(199, false), Some(220));
         assert_eq!(rate.paused_until(220, true), None);
         assert!(rate_limit_error(220).0.contains("220"));
+
+        headers.insert("retry-after", u64::MAX.to_string().parse().unwrap());
+        headers.insert("x-ratelimit-reset", u64::MAX.to_string().parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("x-ratelimit-resource", "graphql".parse().unwrap());
+        rate.observe(429, &headers, 220);
+        assert_eq!(rate.resources["graphql"].reset_at, 3_820);
+        assert_eq!(rate.paused_until(220, false), Some(3_820));
+        assert_eq!(rate.paused_until(3_820, false), None);
     }
 
     #[test]

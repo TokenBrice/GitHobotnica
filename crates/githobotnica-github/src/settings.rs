@@ -5,6 +5,7 @@ use crate::api::{RateLimit, RateLimitSnapshot};
 use crate::github::{Account, GitHub, github};
 use crate::ui;
 use gitcomet_extension_api::SettingsPageContext;
+use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
     Button, settings_card, settings_detail_container, settings_info_row, settings_toggle_row,
 };
@@ -191,7 +192,7 @@ impl Render for AccountSettings {
             .flex()
             .flex_col()
             .gap_4()
-            .text_size(theme.ui_text(13.0))
+            .text_size(theme.ui_text(TypeScale::BODY_SM))
             .text_color(theme.colors.foreground.primary)
             .child(account_card)
             .child(diagnostics)

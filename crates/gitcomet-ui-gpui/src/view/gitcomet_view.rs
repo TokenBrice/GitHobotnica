@@ -1412,12 +1412,20 @@ impl GitCometView {
         let theme = theme.with_appearance(crate::appearance::current(cx));
         crate::theme::set_window_theme(cx, self.window_handle.window_id(), theme);
         self.splash_backdrop_image = splash::load_splash_backdrop_image(theme.is_dark);
+        let theme_changed = self.theme != theme;
         self.theme = theme;
         if let Some(extension_window) = self.extension_window.as_ref() {
             extension_window.set_theme(theme, cx);
         }
         self.diff_renderer
             .update(cx, |pane, cx| pane.set_theme(theme, cx));
+        // Annotators colour their History marks for the theme they were asked in.
+        if theme_changed {
+            self.main_pane.update(cx, |pane, cx| {
+                pane.history_view
+                    .update(cx, |history, cx| history.invalidate_history_annotations(cx));
+            });
+        }
         cx.notify();
     }
 

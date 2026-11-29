@@ -543,7 +543,7 @@ codegen-units = 1
 # `split-debuginfo = "packed"` puts the DWARF in a `.dSYM` bundle, and Windows
 # needs none because MSVC keeps debug info in the `.pdb` regardless — what
 # produces that file is `CARGO_PROFILE_RELEASE_DEBUG`, not `strip`.
-# See `.github/workflows/build-release-artifacts.yml`.
+# See https://github.com/Auto-Explore/GitComet/blob/dev/.github/workflows/build-release-artifacts.yml.
 strip = "debuginfo"
 
 [profile.release-with-debug]

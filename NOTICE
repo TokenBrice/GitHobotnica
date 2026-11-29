@@ -8,44 +8,28 @@ GitHobotnica
 Copyright (C) 2026 the GitHobotnica contributors
 
 GitHobotnica is a modified version of GitComet. Modified in November 2026 to
-add GitHub pull requests, reviews, checks and issues: crates/githobotnica and
-crates/githobotnica-github, plus the workspace manifest entries that build
-them. Also modified in November 2026 to:
-- Let extensions draw History author pictures and commit message details
-  without overwriting merge/stash nodes, with pixel-snapped discs and
-  author-run collapsing: crates/gitcomet-extension-api/src/annotations.rs,
-  crates/gitcomet-ui-gpui/src/view/panes/history/annotations.rs,
-  crates/gitcomet-ui-gpui/src/view/rows/history_canvas.rs and
-  crates/gitcomet-ui-gpui/src/view/rows/history_canvas/annotation_paint.rs.
-- Improve Linux/Wayland/Hyprland compatibility and reliability (compositor-native
-  tiling window chrome, ASCII HTTP User-Agent, non-panicking floating Settings
-  window, Wayland PRIMARY selection in the embedded terminal, off-thread external
-  opener checks, stale desktop-entry repair, and distinct repo_monitor watch
-  diagnostics): crates/gitcomet-ui-kit/src/linux_gui_env.rs,
-  crates/gitcomet-ui-kit/src/window_chrome/{mod.rs,controls.rs,tests.rs},
-  crates/gitcomet-ui-gpui/Cargo.toml,
-  crates/gitcomet-ui-gpui/src/http.rs,
-  crates/gitcomet-ui-gpui/src/view/{settings_window/mod.rs,platform_open.rs,linux_desktop_integration.rs},
-  crates/gitcomet-ui-terminal/src/viewport.rs, and
-  crates/gitcomet-state/src/store/repo_monitor{,.rs,/monitor.rs,/native_watcher.rs,/plan.rs}.
-- Optimize rendering, state, diff/history performance, and add a bounded RAM/disk
-  avatar cache: crates/gitcomet-ui-gpui/src/{lib.rs,avatar_cache.rs},
-  crates/gitcomet-ui-gpui/src/view/{state_apply.rs,repository_views.rs,rows/mod.rs,rows/history_canvas.rs,rows/history_canvas/annotation_paint.rs,rows/history_graph_paint.rs,panes/history/annotations.rs,panes/main/interactive_rebase.rs,panes/diff/diff_cache/syntax_documents.rs},
-  crates/gitcomet-state/src/{model/app.rs,store/repository_registry.rs}, and
-  crates/gitcomet-git-gix/src/repo/{log/repo_impl.rs,status/scan.rs,status/worker_limit.rs}.
-- Extend design tokens, WCAG AA contrast helpers, Hobotnica Dark/Light themes,
-  live theme-directory watching, secondary-enter text submission, and
-  custom-footer extension dialogs:
-  crates/gitcomet-ui-kit/{assets/themes/gitcomet.json,assets/themes/hobotnica.json},
-  crates/gitcomet-ui-kit/src/{lib.rs,appearance.rs,components/mod.rs,theme.rs,theme/contrast.rs,theme/tests.rs,text_input.rs,text_input/configuration.rs,text_input/state.rs,text_input/tests/focus_events.rs},
-  crates/gitcomet-extension-api/src/{lib.rs,host.rs,fake_host.rs}, and
-  crates/gitcomet-ui-gpui/src/{theme.rs,view/gitcomet_view.rs,view/extension_host.rs,view/panels/popover/extension_dialog.rs}.
-- Improve ultrawide History layout, main-pane toast anchoring, avatar-every-row
-  annotation opt-in, Arc-shared rebase/cherry-pick plans, and completion-driven
-  diff syntax wakeup:
-  crates/gitcomet-extension-api/src/annotations.rs,
-  crates/gitcomet-state/src/{model/operations.rs,store/reducer/actions_emit_effects.rs,store/reducer/external_and_history.rs,store/tests/actions_emit_effects/sequencers.rs},
-  crates/gitcomet-syntax/src/prepared/drop_queue.rs, and
-  crates/gitcomet-ui-gpui/src/view/{mod.rs,toast_host.rs,panes/main.rs,panes/main/tests.rs,panes/diff/core_impl/live_syntax.rs,panes/history/annotations.rs,panes/history/history_panel.rs,panels/popover/tests/cherry_pick.rs,rows/history/mod.rs,rows/history_canvas.rs,rows/history_canvas/annotation_paint.rs,rows/benchmarks/extension_fixtures.rs}.
+add GitHub pull requests, reviews, checks and issues (crates/githobotnica and
+crates/githobotnica-github, plus workspace manifest entries) and to enhance
+visual design, Linux/Wayland/Hyprland integration, and 240 Hz rendering/runtime
+performance across the following inherited crates and files:
+
+- crates/gitcomet-extension-api/src/{annotations.rs,fake_host.rs,host.rs,lib.rs}
+- crates/gitcomet-git-gix/src/repo/{log/repo_impl.rs,status/scan.rs,status/worker_limit.rs}
+- crates/gitcomet-perf/src/bin/perf_budget_report/budgets/timing/extensions.rs
+- crates/gitcomet-state/src/model/{app.rs,operations.rs}
+- crates/gitcomet-state/src/store/{repository_registry.rs,reducer/actions_emit_effects.rs,reducer/external_and_history.rs,tests/actions_emit_effects/sequencers.rs}
+- crates/gitcomet-state/src/store/repo_monitor{.rs,/monitor.rs,/native_watcher.rs,/plan.rs,/tests/mod.rs,/tests/selective/setup_recovery.rs,/tests/selective/windows_metadata.rs}
+- crates/gitcomet-syntax/src/prepared/drop_queue.rs
+- crates/gitcomet-ui-gpui/{Cargo.toml,benches/performance/extensions.rs}
+- crates/gitcomet-ui-gpui/src/{avatar_cache.rs,http.rs,lib.rs,theme.rs}
+- crates/gitcomet-ui-gpui/src/view/{extension_host.rs,gitcomet_view.rs,gitcomet_view_render.rs,linux_desktop_integration.rs,mod.rs,platform_open.rs,repository_views.rs,state_apply.rs,toast_host.rs}
+- crates/gitcomet-ui-gpui/src/view/panels/popover/{extension_dialog.rs,tests/cherry_pick.rs}
+- crates/gitcomet-ui-gpui/src/view/panes/{diff/core_impl/live_syntax.rs,diff/diff_cache/syntax_documents.rs,history/annotations.rs,history/columns.rs,history/history_panel.rs,history/tests/columns.rs,main.rs,main/interactive_rebase.rs,main/tests.rs}
+- crates/gitcomet-ui-gpui/src/view/rows/{benchmarks/extension_fixtures.rs,history/mod.rs,history_canvas.rs,history_canvas/annotation_paint.rs,history_graph_paint.rs,history_graph_paint/tests.rs,mod.rs}
+- crates/gitcomet-ui-gpui/src/view/settings_window/mod.rs
+- crates/gitcomet-ui-kit/assets/themes/{gitcomet.json,hobotnica.json}
+- crates/gitcomet-ui-kit/src/{appearance.rs,components/mod.rs,lib.rs,linux_gui_env.rs,text_input.rs,text_input/configuration.rs,text_input/state.rs,text_input/tests/focus_events.rs,theme.rs,theme/contrast.rs,theme/tests.rs,window_chrome/controls.rs,window_chrome/mod.rs,window_chrome/tests.rs}
+- crates/gitcomet-ui-terminal/src/viewport.rs
+
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

@@ -884,6 +884,15 @@ impl Render for GitCometView {
 
         let framed_content = div().relative().size_full().child(body);
 
+        // The toast stack sits beside the sidebar on a wide window, and its
+        // view is cached: it follows the sidebar's drag, collapse or
+        // animation, and Home giving way to a repository.
+        let toast_sidebar = super::toast_host::toast_sidebar_width(self);
+        let window_width = window.viewport_size().width;
+        self.toast_host.update(cx, |host, cx| {
+            host.follow_sidebar(toast_sidebar, window_width, cx)
+        });
+
         let frame_overlay = div()
             .absolute()
             .top_0()

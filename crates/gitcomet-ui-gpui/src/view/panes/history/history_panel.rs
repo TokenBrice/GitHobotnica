@@ -1277,24 +1277,44 @@ impl HistoryView {
         // same inset the row canvas applies. Without this correction every
         // handle renders 8px off its column boundary (the author handle's
         // hairline used to touch the AUTHOR label).
-        let cell_edge_pad = scaled_px(8.0);
-        let max_message_w = scaled_px(HISTORY_COL_MESSAGE_MAX_PX);
-        let trailing_overflow = if self.history_content_width > px(0.0) {
-            let fixed = col_branch
-                + if show_graph {
-                    self.history_col_graph
-                } else {
-                    px(0.0)
-                }
-                + if show_author { col_author } else { px(0.0) }
-                + if show_date { col_date } else { px(0.0) }
-                + if show_sha { col_sha } else { px(0.0) };
-            let uncapped_msg =
-                (self.history_content_width - cell_edge_pad * 2.0 - fixed).max(px(0.0));
-            (uncapped_msg - max_message_w).max(px(0.0))
+        let cell_edge_pad = super::history_cell_edge_pad(self.ui_scale());
+        let graph_w = if show_graph {
+            self.history_col_graph
         } else {
             px(0.0)
         };
+        let message_capped = super::history_message_trailing_overflow(
+            self.history_content_width,
+            super::HistoryColumnDragLayout {
+                show_graph,
+                show_author,
+                show_date,
+                show_sha,
+                branch_w: col_branch,
+                graph_w: self.history_col_graph,
+                author_w: col_author,
+                date_w: col_date,
+                sha_w: col_sha,
+            },
+            self.ui_scale(),
+        ) > px(0.0);
+        // Behind a capped message the trailing columns start right after it
+        // and their right edges move, so those handles sit on the right edges
+        // and are placed from the left: that never depends on the estimated
+        // content width matching the header's real width.
+        let trailing_left =
+            cell_edge_pad + col_branch + graph_w + scaled_px(HISTORY_COL_MESSAGE_MAX_PX);
+        let trailing_handle =
+            |handle: gpui::Stateful<gpui::Div>, right_edge: Pixels, right_fixed: Pixels| {
+                if message_capped {
+                    handle.left(trailing_left + right_edge - handle_half)
+                } else {
+                    handle.right((cell_edge_pad + right_fixed - handle_half).max(px(0.0)))
+                }
+            };
+        let author_w = if show_author { col_author } else { px(0.0) };
+        let date_w = if show_date { col_date } else { px(0.0) };
+        let sha_w = if show_sha { col_sha } else { px(0.0) };
 
         let mut header_with_handles = header.when(!inline_refs, |header| {
             header.child(
@@ -1313,31 +1333,27 @@ impl HistoryView {
         }
 
         if show_author {
-            let right_fixed = col_author
-                + if show_date { col_date } else { px(0.0) }
-                + if show_sha { col_sha } else { px(0.0) };
-            header_with_handles = header_with_handles.child(
-                resize_handle("history_col_resize_author", HistoryColResizeHandle::Author).right(
-                    (cell_edge_pad + trailing_overflow + right_fixed - handle_half).max(px(0.0)),
-                ),
-            );
+            header_with_handles = header_with_handles.child(trailing_handle(
+                resize_handle("history_col_resize_author", HistoryColResizeHandle::Author),
+                author_w,
+                author_w + date_w + sha_w,
+            ));
         }
 
         if show_date {
-            let right_fixed = col_date + if show_sha { col_sha } else { px(0.0) };
-            header_with_handles = header_with_handles.child(
-                resize_handle("history_col_resize_date", HistoryColResizeHandle::Date).right(
-                    (cell_edge_pad + trailing_overflow + right_fixed - handle_half).max(px(0.0)),
-                ),
-            );
+            header_with_handles = header_with_handles.child(trailing_handle(
+                resize_handle("history_col_resize_date", HistoryColResizeHandle::Date),
+                author_w + date_w,
+                date_w + sha_w,
+            ));
         }
 
         if show_sha {
-            header_with_handles = header_with_handles.child(
-                resize_handle("history_col_resize_sha", HistoryColResizeHandle::Sha).right(
-                    (cell_edge_pad + trailing_overflow + col_sha - handle_half).max(px(0.0)),
-                ),
-            );
+            header_with_handles = header_with_handles.child(trailing_handle(
+                resize_handle("history_col_resize_sha", HistoryColResizeHandle::Sha),
+                author_w + date_w + sha_w,
+                sha_w,
+            ));
         }
 
         header_with_handles

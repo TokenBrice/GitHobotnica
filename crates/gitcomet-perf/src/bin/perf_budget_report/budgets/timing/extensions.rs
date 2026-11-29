@@ -12,6 +12,11 @@ pub(crate) const PERF_BUDGETS: &[PerfBudgetSpec] = &[
         threshold_ns: 16.0 * NANOS_PER_MILLISECOND,
     },
     PerfBudgetSpec {
+        label: "history_annotations/rich",
+        estimate_path: "history_annotations/rich/new/estimates.json",
+        threshold_ns: 16.0 * NANOS_PER_MILLISECOND,
+    },
+    PerfBudgetSpec {
         label: "diff_view_open_first_window/200",
         estimate_path: "diff_view_open_first_window/200/new/estimates.json",
         threshold_ns: 15.0 * NANOS_PER_MILLISECOND,

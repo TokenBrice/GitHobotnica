@@ -4,6 +4,7 @@ use crate::api::PullDetail;
 use crate::remotes::GitHubRemote;
 use process_wrap::std::*;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -22,10 +23,40 @@ pub(crate) fn git(workdir: &Path) -> Command {
         .env_remove("GIT_CURL_VERBOSE")
         .env_remove("GIT_TRACE_CURL")
         .env_remove("GIT_TRACE_CURL_NO_DATA");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+    if std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+        && !has_ssh_command(workdir)
+    {
         command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
     command
+}
+
+fn has_ssh_command(workdir: &Path) -> bool {
+    type ConfigCache = Mutex<HashMap<PathBuf, Arc<OnceLock<Option<OsString>>>>>;
+    static COMMANDS: OnceLock<ConfigCache> = OnceLock::new();
+    // Git can apply repository and worktree configuration to core.sshCommand.
+    let value = COMMANDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .entry(workdir.to_owned())
+        .or_default()
+        .clone();
+    value
+        .get_or_init(|| {
+            let mut command = gitcomet_core::process::git_command();
+            command
+                .current_dir(workdir)
+                .args(["config", "--get", "core.sshCommand"]);
+            let output = bounded_output(command, None, Duration::from_secs(5)).ok()?;
+            output.status.success().then(|| {
+                OsString::from(
+                    String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
+                )
+            })
+        })
+        .is_some()
 }
 
 pub(crate) fn bounded_output(
@@ -201,7 +232,8 @@ fn pull_ref(number: u64, side: &str) -> String {
     format!("refs/pull/{number}/{side}")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PullRevision {
     pub base_branch: String,
     pub base_oid: String,
@@ -465,6 +497,56 @@ pub fn switch_to(
         }
     }
     Ok(())
+}
+
+/// Choose a review checkout without touching an existing worktree.
+pub(crate) fn review_worktree(
+    workdir: &Path,
+    path: PathBuf,
+    head: &str,
+) -> Result<(PathBuf, bool), String> {
+    let mut command = git(workdir);
+    command.args(["worktree", "list", "--porcelain", "-z"]);
+    let listed = run(command, "worktree list", 15)?;
+    let parent = path.parent().ok_or("No parent for the review worktree")?;
+    let name = path
+        .file_name()
+        .ok_or("No name for the review worktree")?
+        .to_string_lossy();
+    let suffix = head.get(..12).ok_or("Invalid pull request head")?;
+    for index in 0.. {
+        let candidate = match index {
+            0 => path.clone(),
+            1 => parent.join(format!("{name}-{suffix}")),
+            _ => parent.join(format!("{name}-{suffix}-{index}")),
+        };
+        let registered = listed.split('\0').any(|line| {
+            line.strip_prefix("worktree ")
+                .is_some_and(|path| Path::new(path) == candidate)
+        });
+        match candidate.symlink_metadata() {
+            Ok(metadata) => {
+                if registered
+                    && metadata.is_dir()
+                    && rev_parse(&candidate, "HEAD").is_ok_and(|oid| oid == head)
+                {
+                    return Ok((candidate, true));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !registered {
+                    return Ok((candidate, false));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not inspect {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    unreachable!("worktree suffixes are unbounded")
 }
 
 fn rev_parse(workdir: &Path, revision: &str) -> Result<String, String> {

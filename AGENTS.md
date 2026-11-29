@@ -48,7 +48,7 @@ Use the toolchain in `rust-toolchain.toml` and the system packages in the
 ```bash
 cargo build --locked -p githobotnica
 cargo run --locked -p githobotnica -- /path/to/repository
-cargo build --profile release-local -p githobotnica
+cargo build --locked --profile release-local -p githobotnica
 cargo test --locked -p githobotnica -p githobotnica-github
 cargo clippy --locked -p githobotnica -p githobotnica-github --all-targets -- -D warnings
 python3 scripts/dev/preflight.py
@@ -98,14 +98,15 @@ Paths are relative to [`crates/githobotnica-github/src`](crates/githobotnica-git
 | Module | Responsibility |
 | --- | --- |
 | `lib.rs` | Extension registration and contributed assets |
-| `auth.rs`, `github.rs`, `settings.rs` | Credential lookup, shared account state, and the GitHub settings page |
+| `auth.rs`, `github.rs`, `settings.rs` | Credential lookup, shared account state, dedicated API and Git `IoPool` workers, and the GitHub settings page |
 | `api.rs` | GitHub.com GraphQL and REST requests and response types |
 | `remotes.rs`, `git.rs` | Remote selection and Git subprocesses |
 | `pulls.rs`, `pull_detail.rs` | Pull request list, conversation, and checks |
-| `files.rs` | Diff display, inline threads, and pending review comments |
+| `files.rs`, `review_drafts.rs` | Diff display, inline threads, and account-scoped pending review persistence |
 | `issues.rs`, `dialogs.rs` | Issue list and detail, plus creation, review, and merge dialogs |
+| `search_list.rs` | Shared pull request and issue list controls, saved searches, and keyboard navigation |
 | `router.rs`, `status.rs` | View navigation and branch pull request status |
-| `commit_details.rs` | History message details and author avatars |
+| `commit_details.rs` | History message details, author avatars, and pull request and CI marks |
 | `ui.rs`, `util.rs` | Shared extension UI and formatting helpers |
 
 Credential, subprocess, and URL changes cross trust boundaries. See

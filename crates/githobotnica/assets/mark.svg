@@ -1,29 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none">
-  <!-- GC-10 mark: 7x7 cells on a 2-unit pitch. Intrinsic 14 px, so it
-       lands on whole pixels at 14 px (status bar) and 28 px (2x). -->
-  <rect x="6" y="0" width="2" height="2" rx="0.5" fill="#FBBF24" />
-  <rect x="8" y="0" width="2" height="2" rx="0.5" fill="#FBBF24" />
-  <rect x="10" y="0" width="2" height="2" rx="0.5" fill="#FBBF24" />
-  <rect x="4" y="2" width="2" height="2" rx="0.5" fill="#FBBF24" />
-  <rect x="6" y="2" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="8" y="2" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="10" y="2" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="12" y="2" width="2" height="2" rx="0.5" fill="#FBBF24" />
-  <rect x="4" y="4" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="8" y="4" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="12" y="4" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="4" y="6" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="6" y="6" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="8" y="6" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="10" y="6" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="12" y="6" width="2" height="2" rx="0.5" fill="#F59E0B" />
-  <rect x="2" y="8" width="2" height="2" rx="0.5" fill="#D97706" />
-  <rect x="6" y="8" width="2" height="2" rx="0.5" fill="#D97706" />
-  <rect x="10" y="8" width="2" height="2" rx="0.5" fill="#D97706" />
-  <rect x="0" y="10" width="2" height="2" rx="0.5" fill="#D97706" />
-  <rect x="4" y="10" width="2" height="2" rx="0.5" fill="#D97706" />
-  <rect x="8" y="10" width="2" height="2" rx="0.5" fill="#D97706" />
-  <rect x="0" y="12" width="2" height="2" rx="0.5" fill="#38BDF8" />
-  <rect x="4" y="12" width="2" height="2" rx="0.5" fill="#38BDF8" />
-  <rect x="8" y="12" width="2" height="2" rx="0.5" fill="#38BDF8" />
+<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 28 28" fill="none">
+  <!-- GC-10 mark: 7x7 dots on a 3-unit pitch, inset 4 units on an obsidian
+       plate, so it clears 7:1 on light and dark chrome alike. Intrinsic
+       14 px; every edge lands on a whole pixel at 28 px (2x). -->
+  <rect width="28" height="28" rx="6" fill="#0e0f12" />
+  <rect x="13" y="4" width="2" height="2" rx="0.5" fill="#FBBF24" />
+  <rect x="16" y="4" width="2" height="2" rx="0.5" fill="#FBBF24" />
+  <rect x="19" y="4" width="2" height="2" rx="0.5" fill="#FBBF24" />
+  <rect x="10" y="7" width="2" height="2" rx="0.5" fill="#FBBF24" />
+  <rect x="13" y="7" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="16" y="7" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="19" y="7" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="22" y="7" width="2" height="2" rx="0.5" fill="#FBBF24" />
+  <rect x="10" y="10" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="16" y="10" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="22" y="10" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="10" y="13" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="13" y="13" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="16" y="13" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="19" y="13" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="22" y="13" width="2" height="2" rx="0.5" fill="#F59E0B" />
+  <rect x="7" y="16" width="2" height="2" rx="0.5" fill="#EA8A0C" />
+  <rect x="13" y="16" width="2" height="2" rx="0.5" fill="#EA8A0C" />
+  <rect x="19" y="16" width="2" height="2" rx="0.5" fill="#EA8A0C" />
+  <rect x="4" y="19" width="2" height="2" rx="0.5" fill="#EA8A0C" />
+  <rect x="10" y="19" width="2" height="2" rx="0.5" fill="#EA8A0C" />
+  <rect x="16" y="19" width="2" height="2" rx="0.5" fill="#EA8A0C" />
+  <rect x="4" y="22" width="2" height="2" rx="0.5" fill="#38BDF8" />
+  <rect x="10" y="22" width="2" height="2" rx="0.5" fill="#38BDF8" />
+  <rect x="16" y="22" width="2" height="2" rx="0.5" fill="#38BDF8" />
 </svg>

@@ -1,10 +1,10 @@
 //! The Pull requests view: the repository's pull requests, and the one picked.
 
-use crate::api::{CheckOutcome, PullFilter, PullSummary, login};
+use crate::api::{CheckOutcome, MAX_PAGES, PullFilter, PullSummary, login};
 use crate::github::{Account, GitHub, github};
 use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
-use crate::router::Open;
+use crate::router::{BranchPull, Open};
 use crate::search_list::{
     self, Fetch, ListHost, ListKey, ListStatus, SavedList, SearchAction, SearchList,
 };
@@ -53,7 +53,7 @@ pub struct PullsView {
     recent: LruCache<(String, u64), Entity<PullDetailView>>,
     viewport_width: Pixels,
     /// The branch searched for: its pull request opens once found.
-    branch_search: Option<String>,
+    branch_search: Option<BranchPull>,
     _github: Subscription,
     _remotes: Option<StateSubscription>,
     _search: Subscription,
@@ -218,10 +218,22 @@ impl PullsView {
         let client = self.github.read(cx).client()?;
         let repo = self.remote()?.repo.clone();
         let filter = self.filter;
+        let branch = self.branch_search.clone();
         Some(Box::new(move |cancel, query, after| {
-            client
-                .with_cancel(cancel)
-                .list_pulls(&repo, filter, query.as_deref(), after.as_deref())
+            let client = client.with_cancel(cancel);
+            let mut page = client.list_pulls(&repo, filter, query.as_deref(), after.as_deref())?;
+            if let Some(branch) = branch {
+                for _ in 1..MAX_PAGES {
+                    if page.items.iter().any(|pull| branch.matches(pull)) {
+                        break;
+                    }
+                    let Some(next) = page.next.as_deref() else {
+                        break;
+                    };
+                    page.append(client.list_pulls(&repo, filter, query.as_deref(), Some(next))?);
+                }
+            }
+            Ok(page)
         }))
     }
 
@@ -255,12 +267,22 @@ impl PullsView {
         let Some(branch) = self.branch_search.take() else {
             return;
         };
-        match self.rows.items().first().map(|pull| pull.number) {
+        match self
+            .rows
+            .items()
+            .iter()
+            .find(|pull| branch.matches(pull))
+            .map(|pull| pull.number)
+        {
             Some(number) => self.show(number, true, cx),
             None => {
                 let _ = self.context.window.toast(
                     NotificationKind::Warning,
-                    format!("No open pull request for {branch}."),
+                    format!(
+                        "No open pull request for {}:{}.",
+                        branch.repo.slug(),
+                        branch.branch
+                    ),
                     Vec::new(),
                     cx,
                 );
@@ -330,8 +352,13 @@ impl PullsView {
             self.recent.put((remote.remote.clone(), previous), detail);
         }
         let detail = match self.recent.pop(&(remote.remote.clone(), number)) {
-            Some(detail) => detail,
+            Some(detail) => {
+                let files = detail.update(cx, |detail, cx| detail.restore(cx));
+                self.set_list_hidden(files, cx);
+                detail
+            }
             None => {
+                self.set_list_hidden(false, cx);
                 let context = self.context.clone();
                 let owner = cx.weak_entity();
                 cx.new(|cx| PullDetailView::new(context, remote, number, owner, cx))
@@ -368,9 +395,7 @@ impl PullsView {
     /// Hides the list beside a pull request's files, unless the window is
     /// wide enough for both.
     pub fn set_list_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if hidden && self.viewport_width >= px(WIDE_VIEWPORT) {
-            return;
-        }
+        let hidden = hidden && self.viewport_width < UiScale::current(cx).px(WIDE_VIEWPORT);
         if self.rows.hidden != hidden {
             self.rows.hidden = hidden;
             cx.notify();
@@ -391,11 +416,23 @@ impl PullsView {
         cx.notify();
     }
 
-    /// Searches GitHub for the open pull request from `branch`, and shows
-    /// the first found.
-    pub fn find_branch_pull(&mut self, branch: String, cx: &mut Context<Self>) {
+    /// Searches the selected base repository for the tracked head.
+    pub(crate) fn find_branch_pull(&mut self, branch: BranchPull, cx: &mut Context<Self>) {
+        if self
+            .remote()
+            .is_none_or(|remote| remote.repo.host != branch.repo.host)
+        {
+            let Some(index) = self
+                .remotes
+                .iter()
+                .position(|remote| remote.repo.host == branch.repo.host)
+            else {
+                return;
+            };
+            self.set_remote(index, cx);
+        }
         self.filter = PullFilter::Open;
-        self.rows.set_query(format!("head:{branch}"), cx);
+        self.rows.set_query(format!("head:{}", branch.branch), cx);
         self.rows.hidden = false;
         self.branch_search = Some(branch);
         self.reload(false, cx);
@@ -444,6 +481,10 @@ impl PullsView {
             ListKey::Open => {
                 if let Some(number) = self.rows.cursor_or_first() {
                     self.show(number, true, cx);
+                    if let Some(detail) = &self.detail {
+                        let focus = detail.read(cx).focus_handle().clone();
+                        window.focus(&focus, cx);
+                    }
                 }
             }
             ListKey::Escape => {

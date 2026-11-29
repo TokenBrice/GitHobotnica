@@ -435,9 +435,11 @@ impl Render for BranchStatus {
         .style(ButtonStyle::Subtle)
         .borderless()
         .truncate_label()
-        .start_slot(ui::icon(icon, color, 12.0));
+        .start_slot(ui::icon(icon, color, scale.scale_f32(12.0)));
         let button = match checks {
-            Some(outcome) => button.end_slot(ui::checks_icon(theme, *outcome, 12.0)),
+            Some(outcome) => {
+                button.end_slot(ui::checks_icon(theme, *outcome, scale.scale_f32(12.0)))
+            }
             None => button,
         };
         button

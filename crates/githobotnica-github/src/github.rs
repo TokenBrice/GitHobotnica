@@ -52,6 +52,16 @@ pub fn github(cx: &mut App) -> Entity<GitHub> {
 }
 
 impl GitHub {
+    #[cfg(test)]
+    pub(crate) fn seed_account(account: Account, cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|_| Self {
+            account,
+            _check: None,
+        });
+        cx.set_global(GitHubGlobal(entity.clone()));
+        entity
+    }
+
     pub fn client(&self) -> Option<Client> {
         match &self.account {
             Account::SignedIn { client, .. } => Some(client.clone()),
@@ -265,24 +275,19 @@ pub fn spawn_git_work<V: 'static, R: Send + 'static>(
     spawn_on(IoPool::Git, cx, work, done);
 }
 
-pub(crate) fn spawn_git_then_api<
-    V: 'static,
-    T: Send + 'static,
-    R: Send + 'static,
-    E: Send + 'static,
->(
-    cx: &mut Context<V>,
+pub(crate) fn spawn_git_then_api<T: Send + 'static, R: Send + 'static, E: Send + 'static>(
+    cx: &App,
     git: impl FnOnce() -> Result<T, E> + Send + 'static,
     api: impl FnOnce(T) -> Result<R, E> + Send + 'static,
-    done: impl FnOnce(&mut V, Result<R, E>, &mut Context<V>) + 'static,
+    done: impl FnOnce(Result<R, E>, &mut App) + 'static,
 ) {
-    cx.spawn(async move |this, cx| {
+    cx.spawn(async move |cx| {
         let executor = cx.background_executor();
         let result = match IoPool::Git.run(executor, git).await {
             Ok(value) => IoPool::Api.run(executor, move || api(value)).await,
             Err(error) => Err(error),
         };
-        let _ = this.update(cx, |this, cx| done(this, result, cx));
+        cx.update(|cx| done(result, cx));
     })
     .detach();
 }

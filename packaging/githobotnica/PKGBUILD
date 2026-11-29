@@ -18,7 +18,7 @@ depends=(
   'wayland'
   'libglvnd'
 )
-makedepends=('rust>=1:1.100.0' 'clang' 'mold' 'pkgconf' 'jq')
+makedepends=('cargo' 'clang' 'mold' 'pkgconf')
 optdepends=(
   'xdg-desktop-portal-gtk: native file chooser portal for Hyprland/Wayland'
   'github-cli: sign in to GitHub via gh auth login'
@@ -27,7 +27,9 @@ optdepends=(
   'openssh: SSH remotes'
   'vulkan-icd-loader: preferred Vulkan renderer (otherwise uses EGL)'
 )
-options=('!debug')
+provides=('githobotnica')
+conflicts=('githobotnica')
+options=('!strip' '!debug')
 source=("githobotnica::git+${url}.git#branch=githobotnica")
 sha256sums=('SKIP')
 
@@ -53,6 +55,6 @@ package() {
   install -Dm644 "$assets/app-icon-48.png" "$icons/48x48/apps/githobotnica.png"
   install -Dm644 "$assets/app-icon.png" "$icons/512x512/apps/githobotnica.png"
   install -Dm644 "$assets/logo.svg" "$icons/scalable/apps/githobotnica.svg"
-  install -Dm644 -t "$pkgdir/usr/share/licenses/githobotnica" LICENSE-AGPL-3.0 NOTICE
-  install -Dm644 README.md "$pkgdir/usr/share/doc/githobotnica/README.md"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-AGPL-3.0 NOTICE
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

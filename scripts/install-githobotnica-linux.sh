@@ -136,5 +136,8 @@ case $mode in
         done
         refresh_caches
         printf 'Installed GitHobotnica in %s\n' "$prefix"
+        if pgrep -u "$EUID" -x githobotnica >/dev/null 2>&1; then
+            printf '%s\n' 'GitHobotnica is still running. Restart it so Super+G and new launches reach the updated instance.' >&2
+        fi
         ;;
 esac

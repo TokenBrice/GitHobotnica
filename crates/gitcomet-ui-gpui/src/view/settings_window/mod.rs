@@ -1238,6 +1238,18 @@ impl SettingsWindowView {
                 });
             })
         };
+        // A theme file rewritten on disk (a Caelestia scheme switch, say)
+        // redraws an open Settings window with it, as it does the main
+        // window. The observer ends with this view.
+        crate::theme::watch_user_themes(cx);
+        cx.observe_global_in::<crate::theme::UserThemesRevision>(window, |this, window, cx| {
+            this.theme = this
+                .theme_mode
+                .resolve_theme(window.appearance())
+                .with_appearance(this.appearance_metrics);
+            cx.notify();
+        })
+        .detach();
 
         let terminal_external_program_input = cx.new(|cx| {
             let mut input = components::TextInput::new(

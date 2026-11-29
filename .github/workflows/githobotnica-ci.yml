@@ -38,13 +38,26 @@ jobs:
         run: python3 scripts/ci/identity_literals.py
       - name: Check crate boundaries
         run: python3 scripts/ci/boundaries.py
+      - name: Check grammar symbols
+        run: python3 scripts/ci/grammar_symbols.py
       - name: Check documentation links
         run: python3 scripts/ci/doc_links.py
       - name: Check open-source licences
         run: bash scripts/generate-open-source-licenses.sh --check
+      - name: Test CI and profiling scripts
+        run: |
+          python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          python3 -m unittest discover -s scripts/profiling -p 'test_*.py'
+      - name: Check headless CLI
+        run: cargo check --locked -p gitcomet --no-default-features --features gix
       - name: Clippy
         run: cargo clippy --locked -p githobotnica -p githobotnica-github --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked -p githobotnica -p githobotnica-github
+      - name: Test shared crates
+        run: |
+          cargo test --locked -p gitcomet-extension-api --lib
+          cargo test --locked -p gitcomet-ui-kit --lib
+          cargo test --locked -p gitcomet-ui-terminal --lib
       - name: Build
         run: cargo build --locked -p githobotnica

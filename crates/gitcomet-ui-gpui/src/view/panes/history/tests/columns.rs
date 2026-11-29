@@ -267,3 +267,71 @@ fn history_resize_state_visible_columns_fast_path_rejects_stale_current_width() 
         None
     );
 }
+
+const TRAILING_HANDLES: [HistoryColResizeHandle; 3] = [
+    HistoryColResizeHandle::Author,
+    HistoryColResizeHandle::Date,
+    HistoryColResizeHandle::Sha,
+];
+
+/// Where the message fills the row, Author, Date and SHA sit against the pane's
+/// right edge and their handles are on their left edges: dragging left widens.
+#[test]
+fn trailing_column_drags_follow_the_left_edge_while_the_message_fills_the_row() {
+    let available = width_for_all_columns_with_slack();
+    let layout = all_columns_visible_drag_layout();
+    assert_eq!(
+        history_message_trailing_overflow(available, layout, history_scale(100)),
+        px(0.0)
+    );
+
+    for handle in TRAILING_HANDLES {
+        let mut state = history_column_resize_state(handle, px(600.0), available, layout, 100);
+        assert_eq!(state.drag_delta_sign, -1.0, "{handle:?}");
+        let start = state.start_width;
+        assert_eq!(
+            history_column_drag_clamped_width_for_state(&mut state, px(599.0), available, 100),
+            start + px(1.0),
+            "{handle:?}"
+        );
+        assert_eq!(
+            history_column_drag_clamped_width_for_state(&mut state, px(610.0), available, 100),
+            start - px(10.0),
+            "{handle:?}"
+        );
+    }
+}
+
+/// On a 5120 px pane the message is capped and Author, Date and SHA sit right
+/// after it, so their right edges move: dragging right widens them.
+#[test]
+fn trailing_column_drags_follow_the_right_edge_behind_a_capped_message() {
+    let available = history_columns_available_width(px(5120.0));
+    let layout = all_columns_visible_drag_layout();
+    assert!(history_message_trailing_overflow(available, layout, history_scale(100)) > px(0.0));
+
+    for handle in TRAILING_HANDLES {
+        let mut state = history_column_resize_state(handle, px(2000.0), available, layout, 100);
+        assert_eq!(state.drag_delta_sign, 1.0, "{handle:?}");
+        let start = state.start_width;
+        assert_eq!(
+            history_column_drag_clamped_width_for_state(&mut state, px(2010.0), available, 100),
+            start + px(10.0),
+            "{handle:?}"
+        );
+        assert_eq!(
+            history_column_drag_clamped_width_for_state(&mut state, px(1990.0), available, 100),
+            start - px(10.0),
+            "{handle:?}"
+        );
+    }
+
+    // The graph and ref columns lead the row either way.
+    for handle in [
+        HistoryColResizeHandle::Branch,
+        HistoryColResizeHandle::Graph,
+    ] {
+        let state = history_column_resize_state(handle, px(0.0), available, layout, 100);
+        assert_eq!(state.drag_delta_sign, 1.0, "{handle:?}");
+    }
+}

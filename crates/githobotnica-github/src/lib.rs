@@ -12,6 +12,7 @@ mod issues;
 mod pull_detail;
 mod pulls;
 pub mod remotes;
+mod review_drafts;
 mod router;
 mod search_list;
 mod settings;
@@ -241,6 +242,7 @@ impl WindowExtension for GitHubWindow {
             ShellEvent::WindowClosed => {
                 commit_details::CommitDetails::new().close_window(host.id());
                 router::close_window(host.id(), cx);
+                review_drafts::close_window(host.id(), cx);
                 status::close_window(host.id(), cx);
             }
             ShellEvent::RepositoryClosed(repository) => {
@@ -251,6 +253,7 @@ impl WindowExtension for GitHubWindow {
             ShellEvent::ActiveRepositoryChanged(active) => {
                 router::suspend_reads(host.id(), active.as_ref(), cx)
             }
+            ShellEvent::ThemeChanged => commit_details::CommitDetails::new().redraw(),
             ShellEvent::MainViewChanged => router::suspend_reads(host.id(), None, cx),
             _ => {}
         }

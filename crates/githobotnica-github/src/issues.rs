@@ -1079,6 +1079,8 @@ impl Render for IssueDetailView {
             ),
         );
         let conversation = div()
+            .w_full()
+            .mx_auto()
             .flex()
             .flex_col()
             .gap_3()

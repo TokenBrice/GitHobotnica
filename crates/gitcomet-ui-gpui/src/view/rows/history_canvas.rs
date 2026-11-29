@@ -2168,7 +2168,9 @@ pub(super) fn history_commit_row_canvas(
                 if marks.is_empty() {
                     continue;
                 }
-                let available = (summary_bounds.size.width * 0.3).min(scaled_px(96.0));
+                // Room for a six-digit pull request number beside its checks
+                // chip, growing with the text it holds.
+                let available = (summary_bounds.size.width * 0.3).min(scale.ui_text(128.0));
                 let shape = |window: &mut Window, text: &SharedString, max: Pixels, color| {
                     let mut hasher = FxHasher::default();
                     text.hash(&mut hasher);
@@ -2188,10 +2190,12 @@ pub(super) fn history_commit_row_canvas(
                 for mark in marks {
                     let color: gpui::Rgba = mark.color.into_color();
                     let (icon, text) = mark_content(mark);
-                    let icon_width = if icon.is_some() {
-                        icon_size + chip_style.icon_gap
-                    } else {
-                        px(0.0)
+                    // The gap only separates an icon from text: an icon-only
+                    // chip stays centred.
+                    let icon_width = match (&icon, &text) {
+                        (Some(_), Some(_)) => icon_size + chip_style.icon_gap,
+                        (Some(_), None) => icon_size,
+                        (None, _) => px(0.0),
                     };
                     let text = text.map(|text| {
                         shape(
@@ -2606,6 +2610,7 @@ pub(super) fn history_commit_row_canvas(
                     theme,
                     annotation.detail.as_ref(),
                     related_to_selection,
+                    row_visual.background,
                     summary_text_bounds,
                     point(
                         summary_text_bounds.left() + shaped.width,

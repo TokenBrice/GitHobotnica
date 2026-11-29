@@ -1,12 +1,21 @@
-use githobotnica_github::api::{CheckContext, CheckOutcome, FileViewedState, PullPage};
+use githobotnica_github::api::{
+    CheckContext, CheckOutcome, FileViewedState, GraphQlResponse, PullPage,
+};
 
 #[test]
 fn pull_detail_decodes_outdated_threads_checks_and_viewer_state() {
-    let response: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/pull_detail.json")).unwrap();
-    assert_eq!(response["errors"].as_array().unwrap().len(), 1);
-    let page: PullPage = serde_json::from_value(response["data"]["repository"].clone()).unwrap();
+    #[derive(serde::Deserialize)]
+    struct Data {
+        repository: PullPage,
+    }
+    let fixture = include_str!("fixtures/pull_detail.json");
+    let response = || serde_json::from_str::<GraphQlResponse<Data>>(fixture).unwrap();
+    assert!(response().into_data(false).is_err());
+    let page = response().into_data(true).unwrap().repository;
     assert!(page.can_write());
+    assert!(page.merge_commit_allowed);
+    assert!(page.squash_merge_allowed);
+    assert!(!page.rebase_merge_allowed);
     let pull = page.pull_request.unwrap();
     assert_eq!(pull.number, 123);
 

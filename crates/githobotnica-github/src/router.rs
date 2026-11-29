@@ -2,14 +2,17 @@
 //! issue from elsewhere (the status bar, a dialog, a command), and stepping
 //! Back and Forward through what they showed.
 
+use crate::api::{PullSummary, RepoRef};
 use crate::issues::IssuesView;
 use crate::pulls::PullsView;
+use crate::remotes::github_remotes;
 use crate::ui;
 use gitcomet_extension_api::{
     ContributionId, HostedAction, HostedMenuItem, RepositoryHandle, ViewNavigation, ViewTarget,
     WindowHost,
 };
-use gitcomet_ui_kit::gpui::{App, Entity, Global, WeakEntity, Window, WindowId, point, px};
+use gitcomet_ui_kit::gpui::{App, Entity, Global, WeakEntity, Window, WindowId, point};
+use gitcomet_ui_kit::ui_scale::UiScale;
 use std::collections::{HashMap, HashSet};
 
 pub fn pulls_id() -> ContributionId {
@@ -48,7 +51,7 @@ struct Router {
     /// Pull requests views to open with their search field focused.
     pending_search: HashSet<RepositoryHandle>,
     /// Branches whose pull request a Pull requests view finds once built.
-    pending_branch: HashMap<RepositoryHandle, String>,
+    pending_branch: HashMap<RepositoryHandle, BranchPull>,
 }
 
 impl Global for Router {}
@@ -135,11 +138,28 @@ pub fn show_pulls_search(window: &WindowHost, repository: &RepositoryHandle, cx:
     show_pulls(window, repository, cx);
 }
 
+#[derive(Clone)]
+pub(crate) struct BranchPull {
+    pub repo: RepoRef,
+    pub branch: String,
+}
+
+impl BranchPull {
+    pub fn matches(&self, pull: &PullSummary) -> bool {
+        pull.state == "OPEN"
+            && pull.head_ref_name == self.branch
+            && pull
+                .head_repository
+                .as_ref()
+                .is_some_and(|head| head.name_with_owner.eq_ignore_ascii_case(&self.repo.slug()))
+    }
+}
+
 /// Shows the open pull request of the checked-out branch.
 pub fn show_branch_pull(window: &WindowHost, repository: &RepositoryHandle, cx: &mut App) {
     let Some(branch) = pushed_branch(window, repository, cx) else {
         let _ = window.report_error(
-            "Check out a branch to find its pull request.",
+            "Check out a branch that tracks a GitHub remote to find its pull request.",
             Vec::new(),
             cx,
         );
@@ -157,7 +177,11 @@ pub fn show_branch_pull(window: &WindowHost, repository: &RepositoryHandle, cx: 
 }
 
 /// The checked-out branch under its name on its remote, where it tracks one.
-fn pushed_branch(window: &WindowHost, repository: &RepositoryHandle, cx: &App) -> Option<String> {
+fn pushed_branch(
+    window: &WindowHost,
+    repository: &RepositoryHandle,
+    cx: &App,
+) -> Option<BranchPull> {
     let state = window.state(cx).ok()?;
     let repo = state
         .repos
@@ -171,9 +195,14 @@ fn pushed_branch(window: &WindowHost, repository: &RepositoryHandle, cx: &App) -
         .branches
         .ready()
         .and_then(|branches| branches.iter().find(|candidate| candidate.name == branch))
-        .and_then(|branch| branch.upstream.as_ref())
-        .map(|upstream| upstream.branch.clone());
-    Some(upstream.unwrap_or(branch))
+        .and_then(|branch| branch.upstream.as_ref())?;
+    let remote = github_remotes(&state, repo.id)
+        .into_iter()
+        .find(|remote| remote.remote == upstream.remote)?;
+    Some(BranchPull {
+        repo: remote.repo,
+        branch: upstream.branch.clone(),
+    })
 }
 
 /// A quick switcher over the first open pull requests the list holds, or
@@ -227,8 +256,9 @@ pub fn go_to_pull(
         .with_icon(ui::ICON_SEARCH),
     );
     let viewport = window.viewport_size();
-    let left = viewport.width / 2.0 - px(180.0);
-    let anchor = point(if left < px(8.0) { px(8.0) } else { left }, px(72.0));
+    let scale = UiScale::current(cx);
+    let left = viewport.width / 2.0 - scale.px(180.0);
+    let anchor = point(left.max(scale.px(8.0)), scale.px(72.0));
     let _ = host.open_menu(anchor, items, cx);
 }
 
@@ -308,7 +338,10 @@ pub(crate) fn take_pending_search(repository: &RepositoryHandle, cx: &mut App) -
 }
 
 /// The branch whose pull request a new Pull requests view should find.
-pub(crate) fn take_pending_branch(repository: &RepositoryHandle, cx: &mut App) -> Option<String> {
+pub(crate) fn take_pending_branch(
+    repository: &RepositoryHandle,
+    cx: &mut App,
+) -> Option<BranchPull> {
     cx.default_global::<Router>()
         .pending_branch
         .remove(repository)
@@ -368,5 +401,30 @@ fn suspend_matching_reads(hidden: impl Fn(&RepositoryHandle) -> bool, cx: &mut A
     }
     for view in issues {
         view.update(cx, |view, cx| view.suspend_reads(cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_lookup_matches_the_repository_even_when_the_owner_and_branch_match() {
+        let branch = BranchPull {
+            repo: RepoRef::new("octo", "project"),
+            branch: "feature".into(),
+        };
+        let pull = |repo: &str, head: &str| {
+            serde_json::from_value(serde_json::json!({
+                "number": 1, "title": "Change", "url": "https://github.com/base/project/pull/1",
+                "state": "OPEN", "isDraft": false, "updatedAt": "", "headRefName": head,
+                "baseRefName": "main", "headRepository": { "nameWithOwner": repo },
+                "comments": { "totalCount": 0 }, "commits": { "nodes": [] }
+            }))
+            .unwrap()
+        };
+        assert!(branch.matches(&pull("Octo/Project", "feature")));
+        assert!(!branch.matches(&pull("octo/other", "feature")));
+        assert!(!branch.matches(&pull("octo/project", "other")));
     }
 }

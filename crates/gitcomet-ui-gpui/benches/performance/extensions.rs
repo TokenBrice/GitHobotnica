@@ -106,6 +106,10 @@ fn bench_extension_frames(c: &mut Criterion) {
         let mut history = HistoryAnnotationFrameFixture::new(annotated);
         bench_frame(c, name, |b| b.iter(|| history.frame()));
     }
+    let mut rich_history = HistoryAnnotationFrameFixture::new_rich();
+    bench_frame(c, "history_annotations/rich", |b| {
+        b.iter(|| rich_history.frame())
+    });
 }
 
 // Keep Criterion's group/function/parameter directories aligned with the

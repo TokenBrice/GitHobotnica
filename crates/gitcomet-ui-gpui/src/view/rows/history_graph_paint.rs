@@ -205,14 +205,43 @@ struct LaneWinnerKey {
 type LaneWinners = (SmallVec<[LaneItem; 8]>, SmallVec<[LaneItem; 8]>);
 
 struct CachedLaneWinners {
-    // Keep the allocation identity valid even after the graph page is replaced.
-    _page: std::sync::Weak<[history_graph::GraphRow]>,
+    // The page the row address was read from. A hit must still be that live
+    // page: a new page can reuse the address of one that was freed.
+    page: std::sync::Weak<[history_graph::GraphRow]>,
     winners: Arc<LaneWinners>,
 }
 
 thread_local! {
     static WIDE_LANE_WINNERS: RefCell<lru::LruCache<LaneWinnerKey, CachedLaneWinners>> =
         RefCell::new(lru::LruCache::new(std::num::NonZeroUsize::new(512).unwrap()));
+}
+
+/// The cached winners for `key` if they were computed for `page`, otherwise
+/// freshly computed and cached for it.
+fn cached_lane_winners(
+    key: LaneWinnerKey,
+    page: &Arc<[history_graph::GraphRow]>,
+    compute: impl FnOnce() -> LaneWinners,
+) -> Arc<LaneWinners> {
+    WIDE_LANE_WINNERS.with_borrow_mut(|cache| {
+        if let Some(entry) = cache.get(&key)
+            && entry
+                .page
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, page))
+        {
+            return Arc::clone(&entry.winners);
+        }
+        let winners = Arc::new(compute());
+        cache.put(
+            key,
+            CachedLaneWinners {
+                page: Arc::downgrade(page),
+                winners: Arc::clone(&winners),
+            },
+        );
+        winners
+    })
 }
 
 #[cfg(test)]
@@ -391,20 +420,7 @@ pub(super) fn paint_history_graph_with_page(
                 .map(|lane| lane.color_ix),
             palette: std::ptr::from_ref(theme.graph_lane_palette).addr(),
         };
-        cached = WIDE_LANE_WINNERS.with_borrow_mut(|cache| {
-            if let Some(entry) = cache.get(&key) {
-                return Arc::clone(&entry.winners);
-            }
-            let winners = Arc::new(compute_winners());
-            cache.put(
-                key,
-                CachedLaneWinners {
-                    _page: Arc::downgrade(page),
-                    winners: Arc::clone(&winners),
-                },
-            );
-            winners
-        });
+        cached = cached_lane_winners(key, page, compute_winners);
         &*cached
     } else {
         immediate = compute_winners();

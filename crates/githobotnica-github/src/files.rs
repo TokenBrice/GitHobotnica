@@ -9,6 +9,7 @@ use crate::git::{PullCommits, PullRevision};
 use crate::github::{github, spawn_git_work, spawn_work};
 use crate::pull_detail::{HUNK_TAIL_LINES, PullDetailView, hunk_tail, mono_chip, shortcut_key};
 use crate::remotes::GitHubRemote;
+use crate::review_drafts::{self, ReviewKey, update_workspace_state, workspace_state};
 use crate::ui;
 use crate::util::ago;
 use gitcomet_core::domain::{CommitId, DiffTarget};
@@ -17,26 +18,25 @@ use gitcomet_extension_api::{
     ChangeSource, CloseDecision, CloseGuard, CloseRequest, CloseScope, DiffAnnotation,
     DiffAnnotations, DiffBar, DiffFileNavigation, DiffHostedView, DiffLineRange, DiffLineSide,
     DiffPane, DiffPaneOptions, DiffScrollAnchor, DiffSelectionAction, FileList, FileListMarks,
-    HostError, HostedAction, MarkdownView, NotificationKind, RepositoryViewContext, RowGlyph,
-    RowMark, WindowHost,
+    HostedAction, MarkdownView, NotificationKind, RepositoryViewContext, RowGlyph, RowMark,
+    WindowHost,
 };
-use gitcomet_ui_kit::TextInputChanged;
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, ResizeGripAxis, Scrollbar, TextInput, TextInputSecondarySubmit,
-    resize_grip,
+    Button, ButtonStyle, ResizeGripAxis, Scrollbar, ScrollbarAxis, TextInput,
+    TextInputSecondarySubmit, resize_grip,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    App, ClipboardItem, Context, CursorStyle, Div, DragMoveEvent, DragMoveRefresh, Entity,
-    FocusHandle, FontWeight, Global, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, div, px, rgb_to_hsla,
+    AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, Div, DragMoveEvent, DragMoveRefresh,
+    Entity, FocusHandle, FontWeight, Global, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    Rgba, ScrollHandle, SharedString, Subscription, WeakEntity, Window, div, px, rgb_to_hsla,
 };
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use gitcomet_ui_kit::{TextInputChanged, restrict_scroll_to_vertical_axis};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -49,7 +49,6 @@ const LIST_MAX_WIDTH: f32 = 520.0;
 const BOX_MAX_WIDTH: f32 = 780.0;
 const OUTDATED_MAX_HEIGHT: f32 = 360.0;
 /// Where this view keeps its workspace state.
-const PENDING_KEY: &str = "pendingReviews";
 const LIST_WIDTH_KEY: &str = "filesListWidth";
 
 /// Where a comment goes: `line` or `start..=line` on one side of `path`.
@@ -102,101 +101,6 @@ fn side_of(thread: &ReviewThread) -> DiffLineSide {
     }
 }
 
-/// A pending comment as the workspace keeps it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct SavedComment {
-    path: String,
-    left: bool,
-    line: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    start_line: Option<u32>,
-    body: String,
-}
-
-impl From<&DraftComment> for SavedComment {
-    fn from(comment: &DraftComment) -> Self {
-        Self {
-            path: comment.path.clone(),
-            left: comment.left,
-            line: comment.line,
-            start_line: comment.start_line,
-            body: comment.body.clone(),
-        }
-    }
-}
-
-impl From<SavedComment> for DraftComment {
-    fn from(comment: SavedComment) -> Self {
-        Self {
-            path: comment.path,
-            left: comment.left,
-            line: comment.line,
-            start_line: comment.start_line,
-            body: comment.body,
-        }
-    }
-}
-
-/// A pull request's pending review, kept for the head its lines refer to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct SavedReview {
-    head: String,
-    comments: Vec<SavedComment>,
-}
-
-fn review_key(remote: &GitHubRemote, number: u64) -> String {
-    format!("{}/{}#{number}", remote.repo.host, remote.repo.slug())
-}
-
-fn workspace_state(window: &WindowHost, cx: &App) -> Map<String, Value> {
-    match window.workspace_state(&crate::extension_id(), cx) {
-        Ok(Some(Value::Object(state))) => state,
-        _ => Map::new(),
-    }
-}
-
-/// Changes this extension's workspace state, keeping what other views keep there.
-fn update_workspace_state(
-    window: &WindowHost,
-    cx: &mut App,
-    change: impl FnOnce(&mut Map<String, Value>),
-) -> Result<(), String> {
-    let mut state = workspace_state(window, cx);
-    change(&mut state);
-    match window.set_workspace_state(&crate::extension_id(), Value::Object(state), cx) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(error.to_string()),
-        // A window without a workspace keeps nothing; that is not an error here.
-        Err(HostError::Unsupported | HostError::WindowClosed) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn saved_review(state: &Map<String, Value>, key: &str) -> Option<SavedReview> {
-    let review = state.get(PENDING_KEY)?.get(key)?.clone();
-    serde_json::from_value(review).ok()
-}
-
-fn store_review(state: &mut Map<String, Value>, key: &str, review: Option<SavedReview>) {
-    let reviews = state
-        .entry(PENDING_KEY)
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !reviews.is_object() {
-        *reviews = Value::Object(Map::new());
-    }
-    let Some(reviews) = reviews.as_object_mut() else {
-        return;
-    };
-    match review.and_then(|review| serde_json::to_value(review).ok()) {
-        Some(review) => {
-            reviews.insert(key.to_string(), review);
-        }
-        None => {
-            reviews.remove(key);
-        }
-    }
-}
-
 /// The GitHub page for `start..=end` of `path` at `commit`.
 fn permalink(web_url: &str, commit: &str, path: &str, start: u32, end: u32) -> Option<String> {
     let mut url = url::Url::parse(web_url).ok()?;
@@ -213,8 +117,8 @@ fn permalink(web_url: &str, commit: &str, path: &str, start: u32, end: u32) -> O
     Some(url.into())
 }
 
-/// The thread to jump to from `here`, in (file, line) order, wrapping round.
-fn pick_next(targets: &[(usize, u32)], here: Option<(usize, u32)>, forward: bool) -> Option<usize> {
+/// The thread to jump to from `here`, wrapping around the sorted targets.
+fn pick_next<T: Ord>(targets: &[T], here: Option<T>, forward: bool) -> Option<usize> {
     if targets.is_empty() {
         return None;
     }
@@ -238,14 +142,13 @@ fn pick_next(targets: &[(usize, u32)], here: Option<(usize, u32)>, forward: bool
     }
 }
 
-/// Where a thread jump lands: the file, the line, and the thread's view.
-type ThreadJump = (
-    FileList,
-    PathBuf,
-    DiffLineSide,
-    u32,
-    Option<Entity<ThreadView>>,
-);
+#[derive(Clone)]
+struct ThreadTarget {
+    path: PathBuf,
+    side: DiffLineSide,
+    line: u32,
+    id: String,
+}
 
 enum Stage {
     Fetching,
@@ -319,18 +222,21 @@ pub struct FilesView {
     _list: Option<Subscription>,
     pane: Option<DiffPane>,
     current_path: Option<PathBuf>,
+    old_path: Option<PathBuf>,
     /// Where the last thread jump landed, to step on from.
-    cursor: Option<(PathBuf, u32)>,
+    cursor: Option<ThreadTarget>,
+    thread_selection: Option<(ThreadTarget, AnyWindowHandle)>,
     /// A thread jump asked for before the files were listed.
-    pending_jump: Option<bool>,
+    pending_jump: Option<(bool, AnyWindowHandle)>,
     threads: Vec<ReviewThread>,
     thread_views: HashMap<String, Entity<ThreadView>>,
     /// Open comment boxes, with their ids and anchors so they are never
     /// read while one of them is handling its own click.
     drafts: Vec<(u64, Anchor, Entity<DraftView>)>,
     pending: Vec<(u64, DraftComment, Entity<PendingView>)>,
-    /// Whether the saved pending review has been brought back for this head.
-    restored: bool,
+    review_key: Option<ReviewKey>,
+    _reviews: Subscription,
+    recovery: String,
     next_id: u64,
     marks_revision: u64,
     viewed: HashSet<String>,
@@ -363,6 +269,10 @@ impl FilesView {
         let reviews = cx.default_global::<OpenReviews>();
         reviews.0.retain(|view| view.upgrade().is_some());
         reviews.0.push(open);
+        let github = github(cx);
+        let review_key = ReviewKey::new(github.read(cx), &remote.repo, pull.number);
+        let changes = review_drafts::changes(cx);
+        let reviews = cx.observe(&changes, |this, _, cx| this.sync_pending(cx));
         let mut this = Self {
             context,
             remote,
@@ -370,19 +280,23 @@ impl FilesView {
             pull_id: pull.id.clone(),
             revision: PullRevision::from(pull),
             request: 0,
-            session: crate::util::auth_session(github(cx).read(cx)),
+            session: crate::util::auth_session(github.read(cx)),
             stage: Stage::Fetching,
             list: None,
             _list: None,
             pane: None,
             current_path: None,
+            old_path: None,
             cursor: None,
+            thread_selection: None,
             pending_jump: None,
             threads: Vec::new(),
             thread_views: HashMap::new(),
             drafts: Vec::new(),
             pending: Vec::new(),
-            restored: false,
+            review_key,
+            _reviews: reviews,
+            recovery: String::new(),
             next_id: 0,
             marks_revision: 0,
             viewed: viewed_files(pull),
@@ -402,8 +316,12 @@ impl FilesView {
 
     /// The head commit the diff shows, which new comments are made on.
     pub fn head(&self) -> Option<&str> {
+        self.comparison().map(|commits| commits.head.as_str())
+    }
+
+    pub(crate) fn comparison(&self) -> Option<&PullCommits> {
         match &self.stage {
-            Stage::Ready(commits) => Some(&commits.head),
+            Stage::Ready(commits) => Some(commits),
             _ => None,
         }
     }
@@ -420,21 +338,11 @@ impl FilesView {
                 .iter()
                 .filter(|(_, _, draft)| draft.read(cx).body(cx).is_some())
                 .count()
-    }
-
-    pub fn pending_comments(&self) -> Vec<(u64, DraftComment)> {
-        self.pending
-            .iter()
-            .map(|(id, comment, _)| (*id, comment.clone()))
-            .collect()
-    }
-
-    pub fn clear_pending(&mut self, submitted: &[u64], cx: &mut Context<Self>) {
-        self.pending.retain(|(id, _, _)| !submitted.contains(id));
-        self.save_pending(cx);
-        self.mark_files(cx);
-        self.refresh_pane(cx);
-        cx.notify();
+            + self
+                .thread_views
+                .values()
+                .filter(|view| !view.read(cx).reply.read(cx).text().trim().is_empty())
+                .count()
     }
 
     pub fn set_pull(&mut self, pull: &PullDetail, cx: &mut Context<Self>) {
@@ -454,28 +362,12 @@ impl FilesView {
         }
         self.viewed = viewed;
         if changed {
-            // Draft line numbers refer to the previous comparison.
-            if !self.pending.is_empty() {
-                let dropped = self.pending.len();
-                let _ = self.context.window.toast(
-                    NotificationKind::Warning,
-                    format!(
-                        "{dropped} pending review comment{} on #{} no longer match{} the new commits and {} removed.",
-                        if dropped == 1 { "" } else { "s" },
-                        self.number,
-                        if dropped == 1 { "es" } else { "" },
-                        if dropped == 1 { "was" } else { "were" },
-                    ),
-                    Vec::new(),
-                    cx,
-                );
-            }
             self.drafts.clear();
             self.pending.clear();
-            self.save_pending(cx);
-            self.restored = true;
             self.current_path = None;
+            self.old_path = None;
             self.cursor = None;
+            self.thread_selection = None;
             self.list = None;
             self._list = None;
             self.pane = None;
@@ -500,6 +392,7 @@ impl FilesView {
             return;
         };
         self.stage = Stage::Fetching;
+        self.sync_pending(cx);
         cx.notify();
         let workdir = self.context.repository.workdir().to_path_buf();
         let remote = self.remote.clone();
@@ -550,71 +443,55 @@ impl FilesView {
                     .and_then(|list| list.observe(move |cx| list_changed(&view, cx), cx));
             }
         }
-        if !self.restored {
-            self.restored = true;
-            self.restore_pending(&commits.head, cx);
-        }
         self.stage = Stage::Ready(commits);
+        self.sync_pending(cx);
         self.mark_files(cx);
     }
 
-    /// Brings back the pending review saved for this head.
-    fn restore_pending(&mut self, head: &str, cx: &mut Context<Self>) {
-        let key = review_key(&self.remote, self.number);
-        let Some(saved) = saved_review(&workspace_state(&self.context.window, cx), &key) else {
-            return;
-        };
-        if saved.head != head {
-            // Its line numbers refer to commits the pull request no longer has.
-            let dropped = saved.comments.len();
-            let _ = self.context.window.toast(
-                NotificationKind::Warning,
-                format!(
-                    "{dropped} saved review comment{} on #{} were for older commits and were removed.",
-                    if dropped == 1 { "" } else { "s" },
-                    self.number,
-                ),
-                Vec::new(),
-                cx,
-            );
-            let window = self.context.window.clone();
-            let _ = update_workspace_state(&window, cx, |state| store_review(state, &key, None));
-            return;
-        }
-        for comment in saved.comments {
-            let id = self.next_id;
-            self.next_id += 1;
-            let comment = DraftComment::from(comment);
-            let owner = cx.weak_entity();
-            let window = self.context.window.clone();
-            let shown = comment.clone();
-            let view = cx.new(|cx| PendingView::new(id, window, shown, owner, cx));
-            self.pending.push((id, comment, view));
-        }
-        self.refresh_pane(cx);
-    }
-
-    /// Keeps the pending review in the workspace, so closing loses nothing.
-    fn save_pending(&mut self, cx: &mut Context<Self>) {
-        let key = review_key(&self.remote, self.number);
-        let review = match (&self.stage, self.pending.is_empty()) {
-            (_, true) => None,
-            (Stage::Ready(commits), false) => Some(SavedReview {
-                head: commits.head.clone(),
-                comments: self
-                    .pending
-                    .iter()
-                    .map(|(_, comment, _)| SavedComment::from(comment))
-                    .collect(),
-            }),
-            _ => return,
-        };
+    fn sync_pending(&mut self, cx: &mut Context<Self>) {
         let window = self.context.window.clone();
-        if let Err(error) =
-            update_workspace_state(&window, cx, |state| store_review(state, &key, review))
-        {
-            self.error = Some(format!("Could not keep the pending review: {error}").into());
+        let comparison = self.comparison();
+        let recovery = self
+            .review_key
+            .as_ref()
+            .map_or_else(String::new, |key| key.recover(&window, comparison, cx));
+        let comments = self
+            .review_key
+            .as_ref()
+            .zip(comparison)
+            .map_or_else(Vec::new, |(key, commits)| key.current(&window, commits, cx));
+        if self.recovery != recovery {
+            self.recovery = recovery;
+            cx.notify();
         }
+        if comments
+            .iter()
+            .map(|saved| saved.id)
+            .eq(self.pending.iter().map(|(id, _, _)| *id))
+        {
+            return;
+        }
+        let mut existing: HashMap<_, _> = self
+            .pending
+            .drain(..)
+            .map(|(id, _, view)| (id, view))
+            .collect();
+        let owner = cx.weak_entity();
+        self.pending = comments
+            .into_iter()
+            .map(|saved| {
+                let (id, comment) = (saved.id, saved.comment);
+                let view = existing.remove(&id).unwrap_or_else(|| {
+                    cx.new(|cx| {
+                        PendingView::new(id, window.clone(), comment.clone(), owner.clone(), cx)
+                    })
+                });
+                (id, comment, view)
+            })
+            .collect();
+        self.mark_files(cx);
+        self.refresh_pane(cx);
+        cx.notify();
     }
 
     /// Replaces the review threads, keeping each thread's view (and what is
@@ -670,8 +547,18 @@ impl FilesView {
             .update(cx, |detail, cx| detail.thread_changed(thread, cx));
     }
 
-    pub(crate) fn show_outdated(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_outdated(&mut self, target: Option<&str>, cx: &mut Context<Self>) {
         self.outdated_open = true;
+        if let Some(target) = target
+            && let Some(index) = self.offside().position(|thread| thread.id == target)
+            && let Some(view) = self.thread_views.get(target)
+        {
+            view.update(cx, |view, cx| {
+                view.expanded = true;
+                cx.notify();
+            });
+            self.outdated_scroll.scroll_to_top_of_item(index);
+        }
         cx.notify();
     }
 
@@ -765,14 +652,16 @@ impl FilesView {
     }
 
     fn copy_permalink(&mut self, range: DiffLineRange, cx: &mut Context<Self>) {
-        let (Some(path), Stage::Ready(commits)) = (self.current_path.as_deref(), &self.stage)
-        else {
+        let (Some(path), Some(commits)) = (self.current_path.as_deref(), self.comparison()) else {
             return;
         };
-        let commit = if range.side == DiffLineSide::Old {
-            &commits.merge_base
+        let (path, commit) = if range.side == DiffLineSide::Old {
+            (
+                self.old_path.as_deref().unwrap_or(path),
+                &commits.merge_base,
+            )
         } else {
-            &commits.head
+            (path, &commits.head)
         };
         let Some(url) = permalink(
             &self.remote.repo.web_url(),
@@ -794,6 +683,14 @@ impl FilesView {
 
     fn show(&mut self, target: DiffTarget, cx: &mut Context<Self>) {
         self.current_path = target.file_path().map(Path::to_path_buf);
+        self.old_path = target.old_file_path().map(Path::to_path_buf);
+        if self
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| Some(&cursor.path) != self.current_path.as_ref())
+        {
+            self.cursor = None;
+        }
         match &self.pane {
             Some(pane) => pane.set_target(target, cx),
             None => {
@@ -808,7 +705,16 @@ impl FilesView {
         if let Some((pane, (index, count))) = self.pane.clone().zip(self.position(cx)) {
             pane.set_bar(DiffBar::new().with_position(index, count), cx);
         }
-        self.refresh_pane(cx);
+        if self
+            .thread_selection
+            .as_ref()
+            .is_some_and(|(target, _)| Some(&target.path) == self.current_path.as_ref())
+            && let Some((target, window)) = self.thread_selection.take()
+        {
+            self.reveal_target(target, window, cx);
+        } else {
+            self.refresh_pane(cx);
+        }
         cx.notify();
     }
 
@@ -835,11 +741,16 @@ impl FilesView {
     }
 
     /// The next (or previous) unresolved thread across every file.
-    fn next_unresolved_thread(&mut self, forward: bool, cx: &App) -> Option<ThreadJump> {
+    fn next_unresolved_thread(
+        &mut self,
+        forward: bool,
+        window: AnyWindowHandle,
+        cx: &App,
+    ) -> Option<(FileList, ThreadTarget)> {
         let list = match (&self.list, &self.stage) {
             (Some(list), Stage::Ready(_)) if !list.is_loading(cx) => list.clone(),
             _ => {
-                self.pending_jump = Some(forward);
+                self.pending_jump = Some((forward, window));
                 return None;
             }
         };
@@ -849,41 +760,82 @@ impl FilesView {
             .enumerate()
             .map(|(index, path)| (path, index))
             .collect();
-        let mut targets: Vec<(usize, u32, PathBuf, DiffLineSide)> = self
+        let mut targets: Vec<_> = self
             .threads
             .iter()
             .filter(|thread| !thread.is_resolved)
             .filter_map(|thread| {
                 let line = thread.line?;
                 let path = PathBuf::from(&thread.path);
-                Some((*order.get(&path)?, line, path, side_of(thread)))
+                Some((
+                    *order.get(&path)?,
+                    line,
+                    side_of(thread),
+                    thread.id.as_str(),
+                    path,
+                ))
             })
             .collect();
-        targets.sort_by_key(|(index, line, _, _)| (*index, *line));
-        let keys: Vec<(usize, u32)> = targets
+        targets.sort_unstable_by_key(|(index, line, side, id, _)| (*index, *line, *side, *id));
+        let keys: Vec<_> = targets
             .iter()
-            .map(|(index, line, _, _)| (*index, *line))
+            .map(|(index, line, side, id, _)| (*index, *line, *side, *id))
             .collect();
         let here = self
-            .cursor
+            .thread_selection
             .as_ref()
-            .filter(|(path, _)| Some(path) == self.current_path.as_ref())
-            .and_then(|(path, line)| Some((*order.get(path)?, *line)))
+            .map(|(target, _)| target)
+            .or(self.cursor.as_ref())
+            .and_then(|target| {
+                Some((
+                    *order.get(&target.path)?,
+                    target.line,
+                    target.side,
+                    target.id.as_str(),
+                ))
+            })
             .or_else(|| {
                 let index = *order.get(self.current_path.as_ref()?)?;
-                Some((index, if forward { 0 } else { u32::MAX }))
+                Some((
+                    index,
+                    if forward { 0 } else { u32::MAX },
+                    DiffLineSide::Old,
+                    "",
+                ))
             });
-        let (_, line, path, side) = targets.swap_remove(pick_next(&keys, here, forward)?);
-        self.cursor = Some((path.clone(), line));
-        let view = self
-            .threads
-            .iter()
-            .find(|thread| {
-                !thread.is_resolved && thread.path == path_key(&path) && thread.line == Some(line)
-            })
-            .and_then(|thread| self.thread_views.get(&thread.id))
-            .cloned();
-        Some((list, path, side, line, view))
+        let (_, line, side, id, path) = targets.swap_remove(pick_next(&keys, here, forward)?);
+        Some((
+            list,
+            ThreadTarget {
+                path,
+                line,
+                side,
+                id: id.to_owned(),
+            },
+        ))
+    }
+
+    fn reveal_target(
+        &mut self,
+        target: ThreadTarget,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.thread_views.get(&target.id) {
+            view.update(cx, |view, cx| {
+                view.expanded = true;
+                cx.notify();
+            });
+        }
+        let (side, line) = (target.side, target.line);
+        self.cursor = Some(target);
+        self.refresh_pane(cx);
+        if let Some(pane) = self.pane.clone() {
+            pane.reveal(side, line, cx);
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| pane.focus(window, cx));
+            });
+        }
     }
 
     /// Draws the current file's threads, pending comments and comment boxes.
@@ -919,10 +871,17 @@ impl FilesView {
                     .with_people(thread.people()),
             );
             if let Some(view) = self.thread_views.get(&thread.id) {
-                views.push(DiffHostedView::block(
-                    DiffScrollAnchor { side, line },
-                    view.clone(),
-                ));
+                let block = DiffHostedView::block(DiffScrollAnchor { side, line }, view.clone());
+                if self
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|target| target.id == thread.id)
+                {
+                    // The host scrolls to the line, so put the chosen thread first at that anchor.
+                    views.insert(0, block);
+                } else {
+                    views.push(block);
+                }
             }
         }
         for (_, comment, view) in self
@@ -1020,27 +979,29 @@ impl FilesView {
 
     /// Adds a draft to the pending review.
     fn add_pending(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) {
-        if self.head().is_none() || !self.drafts.iter().any(|(draft, _, _)| *draft == id) {
+        if !self.drafts.iter().any(|(draft, _, _)| *draft == id) || self.client(cx).is_none() {
             return;
         }
-        self.drafts.retain(|(draft, _, _)| *draft != id);
-        let owner = cx.weak_entity();
-        let window = self.context.window.clone();
-        let shown = comment.clone();
-        let view = cx.new(|cx| PendingView::new(id, window, shown, owner, cx));
-        self.pending.push((id, comment, view));
-        self.save_pending(cx);
-        self.mark_files(cx);
-        self.refresh_pane(cx);
+        let Some((key, commits)) = self.review_key.as_ref().zip(self.comparison()) else {
+            return;
+        };
+        match key.add(&self.context.window, commits, comment, cx) {
+            Ok(()) => self.close_draft(id, cx),
+            Err(error) => {
+                self.error = Some(format!("Could not keep the pending review: {error}").into())
+            }
+        }
         cx.notify();
     }
 
     fn remove_pending(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.pending.retain(|(pending, _, _)| *pending != id);
-        self.save_pending(cx);
-        self.mark_files(cx);
-        self.refresh_pane(cx);
-        cx.notify();
+        let Some((key, commits)) = self.review_key.as_ref().zip(self.comparison()) else {
+            return;
+        };
+        if let Err(error) = key.remove(&self.context.window, commits, &[id], cx) {
+            self.error = Some(format!("Could not update the pending review: {error}").into());
+            cx.notify();
+        }
     }
 
     /// Posts a draft as a single comment, outside any review.
@@ -1242,7 +1203,7 @@ impl FilesView {
         cx.notify();
     }
 
-    fn header(&self, theme: AppTheme, cx: &mut Context<Self>) -> Div {
+    fn header(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> Div {
         let offside: Vec<&ReviewThread> = self.offside().collect();
         let open = offside.iter().filter(|thread| !thread.is_resolved).count();
         let pending = self.pending.len();
@@ -1276,11 +1237,23 @@ impl FilesView {
                             } else {
                                 theme.colors.foreground.secondary
                             },
-                            12.0,
+                            scale.scale_f32(12.0),
                         ))
                         .on_click(theme, cx, |this, _, _, cx| {
-                            this.outdated_open = !this.outdated_open;
-                            cx.notify();
+                            if this.outdated_open {
+                                this.outdated_open = false;
+                                cx.notify();
+                            } else {
+                                this.show_outdated(None, cx);
+                            }
+                        }),
+                )
+            })
+            .when(!self.recovery.is_empty(), |row| {
+                row.child(
+                    Button::new("gh-files-recover", "Copy previous review drafts")
+                        .on_click(theme, cx, |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(this.recovery.clone()));
                         }),
                 )
             })
@@ -1323,15 +1296,16 @@ impl FilesView {
                 .border_b_1()
                 .border_color(theme.colors.stroke.subtle)
                 .bg(theme.colors.surface.panel)
-                .child(
+                .child(restrict_scroll_to_vertical_axis(
                     div()
                         .id("gh-files-outdated-threads")
                         .max_h(scale.px(OUTDATED_MAX_HEIGHT))
                         .overflow_y_scroll()
                         .track_scroll(&self.outdated_scroll)
                         .py_1()
+                        .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
                         .children(views),
-                )
+                ))
                 .child(
                     Scrollbar::new("gh-files-outdated-scrollbar", self.outdated_scroll.clone())
                         .render(theme),
@@ -1354,7 +1328,7 @@ impl FilesView {
                 "gh-files-resize",
                 ResizeGripAxis::Vertical,
                 self.resizing.is_some(),
-                Some(theme.colors.stroke.subtle),
+                Some(theme.colors.stroke.default),
             ))
             .on_drag(ListResize, |_, _, _, cx| cx.new(|_| ResizeGhost))
             .drag_move_refresh(DragMoveRefresh::Preview)
@@ -1424,9 +1398,9 @@ fn list_changed(view: &WeakEntity<FilesView>, cx: &mut App) {
     if list.is_loading(cx) {
         return;
     }
-    if let Some(forward) = jump {
+    if let Some((forward, window)) = jump {
         files.update(cx, |this, _| this.pending_jump = None);
-        if reveal_thread(&files, forward, cx).is_some() {
+        if jump_to_thread_in(&files, forward, window, cx) {
             return;
         }
     }
@@ -1437,34 +1411,41 @@ fn list_changed(view: &WeakEntity<FilesView>, cx: &mut App) {
     }
 }
 
-fn reveal_thread(files: &Entity<FilesView>, forward: bool, cx: &mut App) -> Option<DiffPane> {
-    let (list, path, side, line, view) =
-        files.update(cx, |this, cx| this.next_unresolved_thread(forward, cx))?;
-    if files.read(cx).current_path.as_ref() != Some(&path) {
-        list.select_path(&path, cx);
+/// The host selects files asynchronously. Keep the target until its diff is installed.
+fn jump_to_thread_in(
+    files: &Entity<FilesView>,
+    forward: bool,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) -> bool {
+    let selection = files.update(cx, |this, cx| {
+        let (list, target) = this.next_unresolved_thread(forward, window, cx)?;
+        if this.current_path.as_ref() == Some(&target.path) {
+            this.thread_selection = None;
+            this.reveal_target(target, window, cx);
+            return Some(None);
+        }
+        let path = target.path.clone();
+        this.thread_selection = Some((target, window));
+        Some(Some((list, path)))
+    });
+    match selection {
+        Some(Some((list, path))) if !list.select_path(&path, cx) => {
+            files.update(cx, |this, _| this.thread_selection = None);
+            false
+        }
+        Some(_) => true,
+        None => false,
     }
-    if let Some(view) = view {
-        view.update(cx, |view, cx| {
-            view.expanded = true;
-            cx.notify();
-        });
-    }
-    let pane = files.read(cx).pane.clone()?;
-    pane.reveal(side, line, cx);
-    Some(pane)
 }
 
-/// Shows the next (or previous) unresolved thread, in whichever file it is,
-/// and gives its diff the keyboard.
 pub(crate) fn jump_to_thread(
     files: &Entity<FilesView>,
     forward: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if let Some(pane) = reveal_thread(files, forward, cx) {
-        pane.focus(window, cx);
-    }
+    jump_to_thread_in(files, forward, window.window_handle(), cx);
 }
 
 impl Render for FilesView {
@@ -1497,7 +1478,7 @@ impl Render for FilesView {
             }
             Stage::Ready(_) => {}
         }
-        let header = self.header(theme, cx);
+        let header = self.header(theme, scale, cx);
         let list = match &self.list {
             Some(list) => div().size_full().child(list.view()).into_any_element(),
             None => ui::empty(theme, "The file list could not be created.").into_any_element(),
@@ -1545,7 +1526,6 @@ fn box_style(theme: AppTheme, scale: UiScale, accent: Rgba) -> Div {
         .mx_3()
         .my_1()
         .p_2()
-        .w_full()
         .max_w(scale.px(BOX_MAX_WIDTH))
         .rounded(px(theme.radii.panel))
         .border_l_2()
@@ -1743,7 +1723,7 @@ impl Render for ThreadView {
             .flex()
             .items_center()
             .gap_2()
-            .child(ui::icon(ui::ICON_COMMENT, secondary, 12.0))
+            .child(ui::icon(ui::ICON_COMMENT, secondary, scale.scale_f32(12.0)))
             .when(offside, |row| {
                 row.child(mono_chip(theme, self.thread.path.clone())).when(
                     self.thread.is_outdated,
@@ -2151,6 +2131,14 @@ mod tests {
         assert_eq!(pick_next(&targets, Some((0, 4)), false), Some(2));
         assert_eq!(pick_next(&targets, Some((1, 0)), false), Some(1));
         assert_eq!(pick_next(&[], Some((1, 0)), true), None);
+        let same_line = [
+            (0, 4, DiffLineSide::Old, "a"),
+            (0, 4, DiffLineSide::Old, "b"),
+            (0, 4, DiffLineSide::New, "a"),
+        ];
+        assert_eq!(pick_next(&same_line, Some(same_line[0]), true), Some(1));
+        assert_eq!(pick_next(&same_line, Some(same_line[1]), true), Some(2));
+        assert_eq!(pick_next(&same_line, Some(same_line[2]), false), Some(1));
     }
 
     #[test]
@@ -2163,32 +2151,5 @@ mod tests {
             permalink("https://github.com/octo/repo", "abc", "README.md", 7, 7).as_deref(),
             Some("https://github.com/octo/repo/blob/abc/README.md#L7")
         );
-    }
-
-    #[test]
-    fn pending_reviews_round_trip_beside_other_state() {
-        let mut state = Map::new();
-        state.insert(LIST_WIDTH_KEY.into(), Value::from(300.0));
-        let review = SavedReview {
-            head: "abc".into(),
-            comments: vec![SavedComment {
-                path: "src/lib.rs".into(),
-                left: false,
-                line: 4,
-                start_line: Some(2),
-                body: "Why?".into(),
-            }],
-        };
-        store_review(&mut state, "github.com/o/r#1", Some(review.clone()));
-        store_review(&mut state, "github.com/o/r#2", None);
-        assert_eq!(
-            saved_review(&state, "github.com/o/r#1"),
-            Some(review.clone())
-        );
-        assert_eq!(state.get(LIST_WIDTH_KEY), Some(&Value::from(300.0)));
-        let draft = DraftComment::from(review.comments[0].clone());
-        assert_eq!(SavedComment::from(&draft), review.comments[0]);
-        store_review(&mut state, "github.com/o/r#1", None);
-        assert_eq!(saved_review(&state, "github.com/o/r#1"), None);
     }
 }

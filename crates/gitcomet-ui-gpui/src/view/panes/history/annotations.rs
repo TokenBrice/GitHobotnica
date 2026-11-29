@@ -38,6 +38,15 @@ impl HistoryAnnotations {
 }
 
 impl HistoryView {
+    /// Drops every cached row annotation, so annotators are asked again in
+    /// the window's current theme: their mark colours are picked for it.
+    pub(in crate::view) fn invalidate_history_annotations(&mut self, cx: &mut gpui::Context<Self>) {
+        if let Some(annotations) = &self.history_annotations {
+            annotations.cache.borrow_mut().clear();
+            cx.notify();
+        }
+    }
+
     /// What an annotator is handed about `repo`: the window's host and the
     /// repository's handle.
     fn annotator_context(&self, repo: &RepoState, cx: &App) -> Option<RepositoryViewContext> {

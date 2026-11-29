@@ -1198,15 +1198,21 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(package, workspace[workspace.index("--exclude"):])
             self.assertIn(package, runner.CONTEXTS["example"])
 
+    def test_githobotnica_builds_outside_the_workspace_context(self):
+        workspace = runner.CONTEXTS["workspace"]
+        excluded = [value for flag, value in zip(workspace, workspace[1:]) if flag == "--exclude"]
+        self.assertLessEqual(set(runner.GITHOBOTNICA_PACKAGES), set(excluded))
+        self.assertEqual(runner.CONTEXTS["githobotnica"], ["-p", "githobotnica", "-p", "githobotnica-github"])
+
     def test_every_gpui_harness_runs_in_libtest_with_isolated_settings(self):
         packages = {"core": "gitcomet-core", "ui": runner.UI, "kit": "gitcomet-ui-kit",
                     "media": "gitcomet-ui-media", "terminal": "gitcomet-ui-terminal",
-                    "example": "gitcomet-extension-example"}
+                    "example": "gitcomet-extension-example", "github": "githobotnica-github"}
         self.assertEqual(runner.gpui_packages(packages), runner.GPUI_PACKAGES)
         self.assertEqual(runner.nextest_filter([], runner.gpui_packages(packages)),
                          "not (package(=gitcomet-ui-gpui) | package(=gitcomet-ui-kit) | "
                          "package(=gitcomet-ui-media) | package(=gitcomet-ui-terminal) | "
-                         "package(=gitcomet-extension-example))")
+                         "package(=gitcomet-extension-example) | package(=githobotnica-github))")
         # A package absent from the metadata cannot appear in a filterset.
         self.assertEqual(runner.gpui_packages({"core": "gitcomet-core", "ui": runner.UI}), (runner.UI,))
         self.assertIsNone(runner.nextest_filter([], ()))

@@ -863,7 +863,20 @@ impl TerminalViewportView {
         ));
         self.select_all_active = true;
         self.selection_owner.adopt(window, cx);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        self.publish_primary_selection(cx);
         cx.notify();
+    }
+
+    /// Offers a non-empty selection as the PRIMARY selection, unless the
+    /// program in the terminal reports the mouse: selecting is then its own.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn publish_primary_selection(&self, cx: &mut gpui::Context<Self>) {
+        if !self.live_modes().mouse_mode()
+            && let Some(text) = self.selected_text()
+        {
+            cx.write_to_primary(gpui::ClipboardItem::new_string(text));
+        }
     }
 
     /// Drops any selection and cancels an in-flight drag. Returns whether
@@ -1131,11 +1144,7 @@ impl TerminalViewportView {
             self.selection_start = None;
         }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if !self.live_modes().mouse_mode()
-            && let Some(text) = self.selected_text()
-        {
-            cx.write_to_primary(gpui::ClipboardItem::new_string(text));
-        }
+        self.publish_primary_selection(cx);
         cx.notify();
     }
 
@@ -2053,5 +2062,41 @@ mod primary_selection_tests {
                 assert!(messages.is_empty());
             });
         });
+    }
+
+    #[gpui::test]
+    fn select_all_publishes_primary_unless_the_terminal_reports_the_mouse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (events, _rx) = smol::channel::unbounded();
+        let term = new_term(
+            &terminal_config(100),
+            &TerminalDims {
+                columns: 10,
+                screen_lines: 5,
+                total_lines: 105,
+            },
+            events,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.lock(), b"sample");
+
+        let (view, cx) = cx.add_window_view(|_window, cx| {
+            TerminalViewportView::with_backend(cx.focus_handle(), Some(term.clone()), None, cx)
+        });
+        let primary = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| app.read_from_primary().and_then(|item| item.text()))
+        };
+        cx.update(|window, app| view.update(app, |view, cx| view.select_all(window, cx)));
+        assert_eq!(primary(cx).as_deref(), Some("sample"));
+        assert!(cx.update(|_, app| {
+            view.update(app, |_, cx| gitcomet_ui_kit::clipboard::read_text(cx))
+                .is_none()
+        }));
+
+        cx.update(|_, app| app.write_to_primary(gpui::ClipboardItem::new_string("kept".into())));
+        parser.advance(&mut *term.lock(), b"\x1b[?1000h");
+        cx.update(|window, app| view.update(app, |view, cx| view.select_all(window, cx)));
+        assert_eq!(primary(cx).as_deref(), Some("kept"));
     }
 }

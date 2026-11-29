@@ -760,6 +760,9 @@ fn history_table_row(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
+                        // The message column's cap: past it the chips would
+                        // float over Author, Date and SHA.
+                        .max_w(ui_scale.px(HISTORY_COL_MESSAGE_MAX_PX))
                         .flex()
                         .justify_end()
                         .pr(ui_scale.px(HISTORY_COL_HANDLE_PX / 2.0))

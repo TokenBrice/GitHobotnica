@@ -31,8 +31,7 @@ const COMMIT_BATCH: usize = 200;
 const PULL_BATCH: usize = 50;
 const DETAIL_RETRY: Duration = Duration::from_secs(5 * 60);
 const MISSING_AVATAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long an open pull request, pending checks, or a commit with no pull
-/// request stand before GitHub is asked again.
+/// How long to wait before refreshing an open pull request or pending checks.
 const PULL_TTL: Duration = Duration::from_secs(10 * 60);
 /// The extension's History preferences, in its storage directory.
 const PREFERENCES_FILE: &str = "history.json";
@@ -127,10 +126,10 @@ struct PullLookup {
 
 impl PullLookup {
     fn found(pull: Option<CommitPull>, now: Instant) -> Self {
-        let retry_after = match &pull {
-            Some(pull) if pull.settled() => None,
-            _ => Some(now + PULL_TTL),
-        };
+        let retry_after = pull
+            .as_ref()
+            .filter(|pull| !pull.settled())
+            .map(|_| now + PULL_TTL);
         Self {
             pull,
             retry_after,
@@ -520,7 +519,7 @@ impl CommitDetails {
         row
     }
 
-    fn redraw(&self) {
+    pub(crate) fn redraw(&self) {
         self.signal.bump();
         let notifiers: Vec<_> = self
             .lock()
@@ -1322,8 +1321,8 @@ mod tests {
         let merged =
             PullLookup::found(Some(pull("MERGED", false, Some(CheckOutcome::Passed))), now);
         assert!(!merged.retry_due(now + PULL_TTL * 10));
+        assert!(!PullLookup::found(None, now).retry_due(now + PULL_TTL * 10));
         for lookup in [
-            PullLookup::found(None, now),
             PullLookup::found(Some(pull("OPEN", false, None)), now),
             PullLookup::found(
                 Some(pull("MERGED", false, Some(CheckOutcome::Pending))),

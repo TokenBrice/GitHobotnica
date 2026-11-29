@@ -271,3 +271,45 @@ fn elbow_radius_is_direction_agnostic_and_never_negative() {
         px(0.0)
     );
 }
+
+/// A wide-row cache hit has to come from the page the row was read from: a new
+/// page that reuses a freed page's row address must not paint its lane winners.
+#[test]
+fn wide_lane_winners_recompute_for_a_page_reusing_a_freed_address() {
+    let key = LaneWinnerKey {
+        row: 0x1000,
+        geometry: [1, 2, 3],
+        connect_from_top: None,
+        draw_reserved: false,
+        selected_color: None,
+        palette: 0x2000,
+    };
+    let computed = std::cell::Cell::new(0);
+    let compute = || {
+        computed.set(computed.get() + 1);
+        LaneWinners::default()
+    };
+
+    let page_a: Arc<[history_graph::GraphRow]> = Arc::from(Vec::new());
+    let first = cached_lane_winners(key, &page_a, compute);
+    let hit = cached_lane_winners(key, &page_a, compute);
+    assert!(Arc::ptr_eq(&first, &hit));
+    assert_eq!(computed.get(), 1);
+
+    // Page B gets the same row address once page A is gone.
+    drop(page_a);
+    let page_b: Arc<[history_graph::GraphRow]> = Arc::from(Vec::new());
+    let recomputed = cached_lane_winners(key, &page_b, compute);
+    assert!(!Arc::ptr_eq(&first, &recomputed));
+    assert_eq!(computed.get(), 2);
+
+    // A different live page with a colliding key recomputes too.
+    let page_c: Arc<[history_graph::GraphRow]> = Arc::from(Vec::new());
+    cached_lane_winners(key, &page_c, compute);
+    assert_eq!(computed.get(), 3);
+    assert!(Arc::ptr_eq(
+        &cached_lane_winners(key, &page_c, compute),
+        &cached_lane_winners(key, &page_c, compute),
+    ));
+    assert_eq!(computed.get(), 3);
+}

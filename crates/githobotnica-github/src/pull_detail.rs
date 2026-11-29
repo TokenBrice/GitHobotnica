@@ -8,7 +8,7 @@ use crate::api::{
 use crate::files::FilesView;
 use crate::git::PullRevision;
 use crate::github::{
-    CancellableTask, GitHub, github, spawn_git_work, spawn_work, spawn_work_cancellable,
+    CancellableTask, GitHub, IoPool, github, spawn_git_work, spawn_work, spawn_work_cancellable,
 };
 use crate::pulls::PullsView;
 use crate::remotes::GitHubRemote;
@@ -17,24 +17,24 @@ use crate::util::{ago, auth_session};
 use gitcomet_core::services::WorktreeCheckout;
 use gitcomet_extension_api::{HostError, MarkdownView, NotificationKind, RepositoryViewContext};
 use gitcomet_state::msg::Msg;
-use gitcomet_ui_kit::TextInputChanged;
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::components::{
     Button, ButtonStyle, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle, Scrollbar,
-    Segment, SegmentedControl, TextInput, TextInputSecondarySubmit, author_avatar,
+    ScrollbarAxis, Segment, SegmentedControl, TextInput, TextInputSecondarySubmit, author_avatar,
     author_avatar_sized, diff_stat,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Rgba,
     ScrollHandle, SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window,
-    container_query, div, rgb, uniform_list,
+    container_query, div, uniform_list,
 };
 use gitcomet_ui_kit::icons::svg_spinner;
-use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, readable_on};
+use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
+use gitcomet_ui_kit::{TextInputChanged, restrict_scroll_to_vertical_axis};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -228,9 +228,16 @@ fn worktree_path(workdir: &Path, number: u64) -> PathBuf {
         .join(format!("{name}-pr-{number}"))
 }
 
-/// Git refused to switch because local changes would be overwritten.
-fn is_dirty_tree_error(error: &str) -> bool {
-    error.contains("would be overwritten") || error.contains("commit your changes or stash them")
+/// Whether a blocked checkout needs to stash untracked files too.
+fn checkout_blocker(error: &str) -> Option<bool> {
+    let error = error.to_ascii_lowercase();
+    if error.contains("would be overwritten") {
+        Some(error.contains("untracked working tree files"))
+    } else if error.contains("commit your changes or stash them") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// "alice wants to merge 3 commits", in the pull request's tense.
@@ -318,17 +325,6 @@ pub(crate) fn mono_chip(theme: AppTheme, text: impl Into<SharedString>) -> Div {
         .text_size(theme.ui_text(TypeScale::CAPTION))
         .text_color(theme.colors.foreground.primary)
         .child(text.into())
-}
-
-/// A label in its own colour, lightened or deepened to read on `surface`.
-fn label_chip(theme: AppTheme, label: &Label, surface: Rgba) -> Div {
-    let base = crate::util::hex_color(&label.color).map_or(theme.colors.foreground.secondary, rgb);
-    ui::pill(
-        theme,
-        label.name.clone(),
-        readable_on(base, surface, WCAG_AA_TEXT),
-    )
-    .border_color(base)
 }
 
 /// A review's state as a colour and a phrase.
@@ -434,6 +430,7 @@ pub struct PullDetailView {
     resolving: HashSet<String>,
     unresolved: usize,
     conversation_scroll: ScrollHandle,
+    rail_scroll: ScrollHandle,
     checks: Vec<CheckRow>,
     check_counts: CheckCounts,
     check_filter: CheckFilter,
@@ -443,13 +440,14 @@ pub struct PullDetailView {
     composer: Entity<TextInput>,
     _composer: [Subscription; 2],
     commenting: bool,
+    posted_comments: Vec<Comment>,
     files: Option<Entity<FilesView>>,
     _files: Option<Subscription>,
     /// Pending comments in the files view, as last seen.
     pending: usize,
     busy: Option<(Busy, SharedString)>,
     error: Option<SharedString>,
-    checkout_blocked: bool,
+    checkout_blocked: Option<bool>,
     owner: WeakEntity<PullsView>,
 }
 
@@ -499,6 +497,7 @@ impl PullDetailView {
             resolving: HashSet::new(),
             unresolved: 0,
             conversation_scroll: ScrollHandle::new(),
+            rail_scroll: ScrollHandle::new(),
             checks: Vec::new(),
             check_counts: CheckCounts::default(),
             check_filter: CheckFilter::All,
@@ -508,12 +507,13 @@ impl PullDetailView {
             composer,
             _composer: composer_events,
             commenting: false,
+            posted_comments: Vec::new(),
             files: None,
             _files: None,
             pending: 0,
             busy: None,
             error: None,
-            checkout_blocked: false,
+            checkout_blocked: None,
             owner,
         };
         this.load(cx);
@@ -553,8 +553,9 @@ impl PullDetailView {
             self.pending = 0;
             self.busy = None;
             self.commenting = false;
+            self.posted_comments.clear();
             self.error = None;
-            self.checkout_blocked = false;
+            self.checkout_blocked = None;
             self.tab = Tab::Conversation;
             ui::set_input(&self.composer, "", cx);
             self.load(cx);
@@ -632,11 +633,23 @@ impl PullDetailView {
         self.resume_read |= self.read_task.take().is_some();
     }
 
-    fn loaded(&mut self, page: PullPage, cx: &mut Context<Self>) {
-        let Some(pull) = page.pull_request.as_ref() else {
+    fn loaded(&mut self, mut page: PullPage, cx: &mut Context<Self>) {
+        let Some(pull) = page.pull_request.as_mut() else {
             self.page = Load::Failed(format!("Pull request #{} was not found", self.number).into());
             return;
         };
+        self.posted_comments.retain(|comment| {
+            !pull
+                .comments
+                .iter()
+                .any(|existing| existing.id == comment.id)
+        });
+        pull.comments
+            .nodes
+            .extend(self.posted_comments.iter().cloned().map(Some));
+        if self.tab == Tab::Files {
+            self.ensure_files(pull, cx);
+        }
         if let Some(files) = &self.files {
             files.update(cx, |files, cx| files.set_pull(pull, cx));
         }
@@ -775,25 +788,41 @@ impl PullDetailView {
             .owner
             .update(cx, |list, cx| list.set_list_hidden(tab == Tab::Files, cx));
         if tab == Tab::Files
-            && self.files.is_none()
             && let Some(page) = self.page.ready().cloned()
             && let Some(pull) = page.pull_request.as_ref()
         {
-            let context = self.context.clone();
-            let remote = self.remote.clone();
-            let owner = cx.weak_entity();
-            let files = cx.new(|cx| FilesView::new(context, remote, pull, owner, cx));
-            self._files = Some(cx.observe(&files, |this, files, cx| {
-                let pending = files.read(cx).pending_count();
-                if this.pending != pending {
-                    this.pending = pending;
-                    cx.notify();
-                }
-            }));
-            self.pending = files.read(cx).pending_count();
-            self.files = Some(files);
+            self.ensure_files(pull, cx);
         }
         cx.notify();
+    }
+
+    fn ensure_files(&mut self, pull: &PullDetail, cx: &mut Context<Self>) -> Entity<FilesView> {
+        if let Some(files) = &self.files {
+            return files.clone();
+        }
+        let context = self.context.clone();
+        let remote = self.remote.clone();
+        let owner = cx.weak_entity();
+        let files = cx.new(|cx| FilesView::new(context, remote, pull, owner, cx));
+        self._files = Some(cx.observe(&files, |this, files, cx| {
+            let pending = files.read(cx).pending_count();
+            if this.pending != pending {
+                this.pending = pending;
+                cx.notify();
+            }
+        }));
+        self.pending = files.read(cx).pending_count();
+        self.files = Some(files.clone());
+        files
+    }
+
+    pub(crate) fn restore(&mut self, cx: &mut Context<Self>) -> bool {
+        self.load(cx);
+        self.tab == Tab::Files
+    }
+
+    pub(crate) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -804,8 +833,8 @@ impl PullDetailView {
             "1" => self.show_tab(Tab::Conversation, cx),
             "2" => self.show_tab(Tab::Files, cx),
             "3" => self.show_tab(Tab::Checks, cx),
-            // In Files changed the files view answers these itself.
-            "]" | "[" if self.tab != Tab::Files => {
+            // The files view handles these first when its diff has focus.
+            "]" | "[" => {
                 let forward = key == "]";
                 self.show_tab(Tab::Files, cx);
                 if let Some(files) = self.files.clone() {
@@ -859,8 +888,19 @@ impl PullDetailView {
     /// Adds a posted comment to the conversation without reading the pull
     /// request again.
     fn apply_comment(&mut self, comment: Comment, cx: &mut Context<Self>) {
+        if !self
+            .posted_comments
+            .iter()
+            .any(|existing| existing.id == comment.id)
+        {
+            self.posted_comments.push(comment.clone());
+        }
         if let Load::Ready(page) = &mut self.page
             && let Some(pull) = Rc::make_mut(page).pull_request.as_mut()
+            && !pull
+                .comments
+                .iter()
+                .any(|existing| existing.id == comment.id)
         {
             pull.comments.nodes.push(Some(comment));
             // Keep what was shown in view, with the new comment under it.
@@ -954,7 +994,7 @@ impl PullDetailView {
         let session = client.session();
         self.busy = Some((Busy::Checkout, "Fetching the pull request…".into()));
         self.error = None;
-        self.checkout_blocked = false;
+        self.checkout_blocked = None;
         cx.notify();
         spawn_git_work(
             cx,
@@ -1002,16 +1042,14 @@ impl PullDetailView {
                             cx,
                         );
                     }
-                    Err(error) if is_dirty_tree_error(&error) => {
-                        this.checkout_blocked = true;
-                        this.error = Some(
-                            "Your working tree has changes that checking out would overwrite. \
-                             Review the pull request in its own worktree, or stash your changes \
-                             and check out again."
-                                .into(),
-                        );
+                    Err(error) => {
+                        this.checkout_blocked = checkout_blocker(&error);
+                        this.error = Some(match this.checkout_blocked {
+                            Some(true) => "Checking out would overwrite untracked files. Review in a separate worktree or stash changes including untracked files.".into(),
+                            Some(false) => "Checking out would overwrite local changes. Review in a separate worktree or stash your changes.".into(),
+                            None => error.into(),
+                        });
                     }
-                    Err(error) => this.error = Some(error.into()),
                 }
                 cx.notify();
             },
@@ -1024,62 +1062,90 @@ impl PullDetailView {
         if self.busy.is_some() {
             return;
         }
-        let (Some(pull), Some(client)) = (self.pull(), self.client(cx)) else {
+        let Some(client) = self.client(cx) else {
             return;
         };
-        let revision = PullRevision::from(pull);
+        if self.pull().is_none() {
+            return;
+        }
         let workdir = self.context.repository.workdir().to_path_buf();
         let remote = self.remote.clone();
         let number = self.number;
         let session = client.session();
         self.busy = Some((Busy::Worktree, "Fetching the pull request…".into()));
         self.error = None;
-        self.checkout_blocked = false;
+        self.checkout_blocked = None;
         cx.notify();
-        spawn_git_work(
-            cx,
-            move || crate::github::fetch_pull(&workdir, &remote, number, &revision, client.token()),
-            move |this, result, cx| {
+        cx.spawn(async move |this, cx| {
+            let repo = remote.repo.clone();
+            let reader = client.clone();
+            let revision = IoPool::Api
+                .run(cx.background_executor(), move || {
+                    reader.pull_revision(&repo, number)
+                })
+                .await;
+            let result = match revision {
+                Ok(revision) => {
+                    IoPool::Git
+                        .run(cx.background_executor(), move || {
+                            let commits = crate::github::fetch_pull(
+                                &workdir,
+                                &remote,
+                                number,
+                                &revision,
+                                client.token(),
+                            )?;
+                            let path = worktree_path(&workdir, number);
+                            let (path, reuse) =
+                                crate::git::review_worktree(&workdir, path, &commits.head)?;
+                            Ok((path, reuse, commits.head))
+                        })
+                        .await
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
                 if auth_session(this.github.read(cx)) != Some(session) {
                     return;
                 }
                 this.busy = None;
                 match result {
-                    Ok(commits) => this.add_worktree(commits.head, cx),
+                    Ok((path, reuse, head)) => this.add_worktree(path, reuse, head, cx),
                     Err(error) => this.error = Some(error.into()),
                 }
                 cx.notify();
-            },
-        );
+            });
+        })
+        .detach();
     }
 
-    fn add_worktree(&mut self, head: String, cx: &mut Context<Self>) {
+    fn add_worktree(&mut self, path: PathBuf, reuse: bool, head: String, cx: &mut Context<Self>) {
         let window = self.context.window.clone();
-        let Ok(state) = window.state(cx) else {
-            return;
-        };
-        let repo_id = self.context.repository.repo_id();
-        let path = worktree_path(self.context.repository.workdir(), self.number);
-        let repo = state.repos.iter().find(|repo| repo.id == repo_id);
-        if repo
-            .and_then(|repo| repo.worktrees.ready())
-            .is_some_and(|worktrees| worktrees.iter().any(|worktree| worktree.path == path))
-        {
-            let _ = window.dispatch(Msg::OpenRepo(path), cx);
+        if reuse {
+            if let Err(error) = window.dispatch(Msg::OpenRepo(path), cx) {
+                self.error = Some(error.to_string().into());
+            }
             return;
         }
+        let repo_id = self.context.repository.repo_id();
         let branch = format!("pr/{}", self.number);
-        let branch_exists = repo
-            .and_then(|repo| repo.branches.ready())
-            .is_some_and(|branches| branches.iter().any(|existing| existing.name == branch));
-        // An existing pr/<number> may be checked out elsewhere: review the head detached.
-        let checkout = if branch_exists {
-            WorktreeCheckout::Existing { reference: head }
-        } else {
+        let branch_exists = window.state(cx).ok().is_some_and(|state| {
+            state
+                .repos
+                .iter()
+                .find(|repo| repo.id == repo_id)
+                .and_then(|repo| repo.branches.ready())
+                .is_some_and(|branches| branches.iter().any(|existing| existing.name == branch))
+        });
+        let checkout = if path == worktree_path(self.context.repository.workdir(), self.number)
+            && !branch_exists
+        {
             WorktreeCheckout::NewBranch {
                 name: branch,
                 start: Some(head),
             }
+        } else {
+            WorktreeCheckout::Existing { reference: head }
         };
         let shown = path.display().to_string();
         match window.dispatch(
@@ -1104,19 +1170,28 @@ impl PullDetailView {
     }
 
     fn stash_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(include_untracked) = self.checkout_blocked else {
+            return;
+        };
         let repo_id = self.context.repository.repo_id();
         let message = format!("Before checking out #{}", self.number);
         match self.context.window.dispatch(
             Msg::Stash {
                 repo_id,
                 message,
-                include_untracked: false,
+                include_untracked,
             },
             cx,
         ) {
             Ok(()) => {
-                self.checkout_blocked = false;
-                self.error = Some("Changes stashed. Check out the pull request again.".into());
+                self.checkout_blocked = None;
+                self.error = None;
+                let _ = self.context.window.toast(
+                    NotificationKind::Success,
+                    "Stashing changes…",
+                    Vec::new(),
+                    cx,
+                );
             }
             Err(error) => self.error = Some(error.to_string().into()),
         }
@@ -1182,33 +1257,29 @@ impl PullDetailView {
         if self.client(cx).is_none() {
             return;
         }
-        let Some(pull) = self.pull() else {
+        let Some(page) = self.page.ready().cloned() else {
             return;
         };
-        let head = pull.head_ref_oid.clone();
-        if !self.review_is_current(&head, cx) {
-            self.error = Some("Wait for the current pull request comparison to load.".into());
-            cx.notify();
+        let Some(pull) = page.pull_request.as_ref() else {
             return;
-        }
+        };
+        let files = self.ensure_files(pull, cx);
         crate::dialogs::open_review(
             &self.context.window,
             self.remote.repo.clone(),
             self.number,
-            head,
-            self.files.as_ref().map(Entity::downgrade),
+            PullRevision::from(pull),
+            files,
             cx.weak_entity(),
             cx,
         );
     }
 
-    pub fn review_is_current(&self, head: &str, cx: &App) -> bool {
+    pub fn review_is_current(&self, revision: &PullRevision, cx: &App) -> bool {
         self.client(cx).is_some()
-            && self.pull().is_some_and(|pull| pull.head_ref_oid == head)
             && self
-                .files
-                .as_ref()
-                .is_none_or(|files| files.read(cx).head() == Some(head))
+                .pull()
+                .is_some_and(|pull| &PullRevision::from(pull) == revision)
     }
 
     fn open_merge(&mut self, cx: &mut Context<Self>) {
@@ -1295,7 +1366,11 @@ impl PullDetailView {
             })
             .child(
                 Button::new("gh-pull-refresh", "")
-                    .start_slot(ui::icon("icons/refresh.svg", secondary, 14.0))
+                    .start_slot(ui::icon(
+                        "icons/refresh.svg",
+                        secondary,
+                        scale.scale_f32(14.0),
+                    ))
                     .on_click(theme, cx, |this, _, _, cx| this.reload(true, cx))
                     .gitcomet_tooltip(theme, "Refresh".into()),
             );
@@ -1329,7 +1404,7 @@ impl PullDetailView {
             Button::new(id, label)
                 .style(ButtonStyle::Subtle)
                 .borderless()
-                .start_slot(ui::icon(icon, secondary, 13.0))
+                .start_slot(ui::icon(icon, secondary, scale.scale_f32(13.0)))
         };
         let refs_row = div()
             .flex()
@@ -1380,7 +1455,7 @@ impl PullDetailView {
                         .into(),
                 ),
             );
-        let blocked = self.checkout_blocked.then(|| {
+        let blocked = self.checkout_blocked.map(|include_untracked| {
             div()
                 .flex()
                 .flex_wrap()
@@ -1391,11 +1466,15 @@ impl PullDetailView {
                         .on_click(theme, cx, |this, _, _, cx| this.review_in_worktree(cx)),
                 )
                 .child(
-                    Button::new("gh-pull-blocked-stash", "Stash changes").on_click(
-                        theme,
-                        cx,
-                        |this, _, _, cx| this.stash_changes(cx),
-                    ),
+                    Button::new(
+                        "gh-pull-blocked-stash",
+                        if include_untracked {
+                            "Stash changes including untracked files"
+                        } else {
+                            "Stash changes"
+                        },
+                    )
+                    .on_click(theme, cx, |this, _, _, cx| this.stash_changes(cx)),
                 )
         });
         div()
@@ -1542,6 +1621,7 @@ impl PullDetailView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.id.clone();
+        let target = id.clone();
         let resolving = self.resolving.contains(&thread.id);
         let secondary = theme.colors.foreground.secondary;
         let header = div()
@@ -1567,10 +1647,10 @@ impl PullDetailView {
                     SharedString::from(format!("gh-outdated-files-{id}")),
                     "Show in Files",
                 )
-                .on_click(theme, cx, |this, _, _, cx| {
+                .on_click(theme, cx, move |this, _, _, cx| {
                     this.show_tab(Tab::Files, cx);
                     if let Some(files) = &this.files {
-                        files.update(cx, |files, cx| files.show_outdated(cx));
+                        files.update(cx, |files, cx| files.show_outdated(Some(&target), cx));
                     }
                 }),
             )
@@ -1680,7 +1760,6 @@ impl PullDetailView {
         pull: &PullDetail,
         theme: AppTheme,
         scale: UiScale,
-        surface: Rgba,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let secondary = theme.colors.foreground.secondary;
@@ -1750,11 +1829,11 @@ impl PullDetailView {
                         section.child(ui::muted(theme, "None yet"))
                     })
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(labels.iter().map(|label| label_chip(theme, label, surface))),
+                        div().flex().flex_wrap().gap_1().children(
+                            labels
+                                .iter()
+                                .map(|label| ui::label_pill(theme, &label.name, &label.color)),
+                        ),
                     )
                     .into_any_element(),
             );
@@ -1783,7 +1862,7 @@ impl PullDetailView {
             (
                 "Merged",
                 format!("Into {}", pull.base_ref_name),
-                ui::merged_color(),
+                ui::merged_color_for(theme),
             )
         } else if !pull.is_open() {
             ("Closed", "Closed without merging".to_string(), secondary)
@@ -1866,7 +1945,7 @@ impl PullDetailView {
                             .cursor_pointer()
                             .text_size(theme.ui_text(TypeScale::BODY_SM))
                             .text_color(color)
-                            .child(ui::checks_icon(theme, outcome, 13.0))
+                            .child(ui::checks_icon(theme, outcome, scale.scale_f32(13.0)))
                             .child(counts.summary())
                             .on_click(cx.listener(|this, _, _, cx| this.show_tab(Tab::Checks, cx))),
                     )
@@ -1966,8 +2045,9 @@ impl PullDetailView {
             .chain(outdated)
             .chain(std::iter::once(composer))
             .collect();
-        let rail = self.meta_sections(pull, theme, scale, theme.colors.surface.panel, cx);
-        let compact = self.meta_sections(pull, theme, scale, theme.colors.surface.raised, cx);
+        let rail = self.meta_sections(pull, theme, scale, cx);
+        let compact = self.meta_sections(pull, theme, scale, cx);
+        let rail_scroll = self.rail_scroll.clone();
         let scroll = self.conversation_scroll.clone();
         let wide = scale.px(WIDE_LAYOUT_WIDTH);
         container_query(move |size, _, _| {
@@ -1995,31 +2075,36 @@ impl PullDetailView {
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(
+                .child(restrict_scroll_to_vertical_axis(
                     div()
                         .id("gh-pull-conversation")
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
+                        .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
                         .child(div().p_3().pb_6().child(column)),
-                )
+                ))
                 .child(Scrollbar::new("gh-pull-conversation-scrollbar", scroll).render(theme));
             div().size_full().flex().child(pane).when(wide, |row| {
                 row.child(
                     div()
-                        .id("gh-pull-rail")
+                        .relative()
                         .flex_none()
                         .w(scale.px(RAIL_WIDTH))
                         .h_full()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .p_3()
                         .border_l_1()
-                        .border_color(theme.colors.stroke.subtle)
+                        .border_color(theme.colors.stroke.default)
                         .bg(theme.colors.surface.panel)
-                        .children(rail),
+                        .child(restrict_scroll_to_vertical_axis(
+                            div()
+                                .id("gh-pull-rail")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&rail_scroll)
+                                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
+                                .child(div().flex().flex_col().gap_4().p_3().children(rail)),
+                        ))
+                        .child(Scrollbar::new("gh-pull-rail-scrollbar", rail_scroll).render(theme)),
                 )
             })
         })
@@ -2053,7 +2138,7 @@ impl PullDetailView {
                 )
                 .into_any_element()
             } else {
-                ui::checks_icon(theme, row.outcome, 14.0).into_any_element()
+                ui::checks_icon(theme, row.outcome, scale.scale_f32(14.0)).into_any_element()
             };
             let failed = row.outcome == CheckOutcome::Failed;
             let detail_color = if failed {
@@ -2112,7 +2197,7 @@ impl PullDetailView {
                     .start_slot(ui::icon(
                         "icons/terminal.svg",
                         theme.colors.foreground.secondary,
-                        13.0,
+                        scale.scale_f32(13.0),
                     ))
                     .on_click(theme, cx, move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -2194,7 +2279,7 @@ impl PullDetailView {
                     .children(
                         counts
                             .outcome()
-                            .map(|outcome| ui::checks_icon(theme, outcome, 14.0)),
+                            .map(|outcome| ui::checks_icon(theme, outcome, scale.scale_f32(14.0))),
                     )
                     .child(counts.summary()),
             )
@@ -2203,15 +2288,18 @@ impl PullDetailView {
         let body = if self.check_visible.is_empty() {
             ui::empty(theme, "No checks match this filter.").into_any_element()
         } else {
-            let list = uniform_list(
-                "gh-pull-checks",
-                self.check_visible.len(),
-                cx.processor(move |this, range: Range<usize>, _, cx| {
-                    this.check_row_elements(range, theme, scale, can_write, cx)
-                }),
-            )
-            .size_full()
-            .track_scroll(&self.checks_scroll);
+            let list = restrict_scroll_to_vertical_axis(
+                uniform_list(
+                    "gh-pull-checks",
+                    self.check_visible.len(),
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        this.check_row_elements(range, theme, scale, can_write, cx)
+                    }),
+                )
+                .size_full()
+                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
+                .track_scroll(&self.checks_scroll),
+            );
             div()
                 .relative()
                 .size_full()
@@ -2305,6 +2393,65 @@ mod tests {
             base[key] = value.clone();
         }
         serde_json::from_value(base).unwrap()
+    }
+
+    #[gpui::test]
+    fn posted_comment_survives_a_stale_refresh_without_duplication(cx: &mut gpui::TestAppContext) {
+        use gitcomet_extension_api::fake_host::FakeWindowHost;
+
+        let fake = FakeWindowHost::new(gpui::WindowId::from(7));
+        let repository = fake.open_repository("/fixture/project");
+        cx.update(|cx| {
+            GitHub::seed_account(crate::github::Account::SignedOut("fixture".into()), cx);
+            let view = cx.new(|cx| {
+                PullDetailView::new(
+                    RepositoryViewContext {
+                        window: fake.host(),
+                        repository,
+                    },
+                    GitHubRemote {
+                        remote: "origin".into(),
+                        repo: RepoRef::new("o", "r"),
+                        default_branch: None,
+                    },
+                    7,
+                    WeakEntity::new_invalid(),
+                    cx,
+                )
+            });
+            view.update(cx, |view, cx| {
+                let mut stale = PullPage {
+                    merge_commit_allowed: true,
+                    squash_merge_allowed: true,
+                    rebase_merge_allowed: false,
+                    viewer_permission: None,
+                    pull_request: Some(pull(serde_json::json!({}))),
+                };
+                view.loaded(stale.clone(), cx);
+                let comment = Comment {
+                    id: "C_1".into(),
+                    database_id: None,
+                    author: None,
+                    body: "Posted".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                };
+                view.apply_comment(comment.clone(), cx);
+                view.loaded(stale.clone(), cx);
+                assert_eq!(view.timeline.len(), 1);
+                assert_eq!(view.timeline[0].key, comment.id);
+
+                stale
+                    .pull_request
+                    .as_mut()
+                    .unwrap()
+                    .comments
+                    .nodes
+                    .push(Some(comment.clone()));
+                view.loaded(stale, cx);
+                view.apply_comment(comment, cx);
+                assert_eq!(view.timeline.len(), 1);
+            });
+        });
     }
 
     #[test]
@@ -2401,10 +2548,17 @@ mod tests {
 
     #[test]
     fn dirty_trees_are_recognised_and_hunks_keep_their_last_lines() {
-        assert!(is_dirty_tree_error(
-            "error: Your local changes to the following files would be overwritten by checkout"
-        ));
-        assert!(!is_dirty_tree_error("fatal: not a git repository"));
+        assert_eq!(
+            checkout_blocker("Your local changes would be overwritten by checkout."),
+            Some(false)
+        );
+        assert_eq!(
+            checkout_blocker(
+                "The following untracked working tree files would be overwritten by checkout:"
+            ),
+            Some(true)
+        );
+        assert_eq!(checkout_blocker("fatal: not a git repository"), None);
         assert_eq!(hunk_tail("@@ -1 +1 @@\n a\n b\n+c", 2), " b\n+c");
         assert_eq!(hunk_tail("one", 6), "one");
         assert_eq!(sentence_case("action required"), "Action required");

@@ -171,6 +171,10 @@ const COMMIT_DETAIL_MAX_PX: f32 = 640.0;
 /// Leads the detail, so the subject and the body never read as one sentence.
 const COMMIT_DETAIL_SEPARATOR: &str = "— ";
 
+/// The least contrast the separator and an unrelated row's detail keep: they
+/// recede, but stay legible on light themes and selected rows.
+const COMMIT_DETAIL_QUIET_CONTRAST: f32 = 3.0;
+
 /// The detail's opacity, a notch below the summary's colour for the row's
 /// relation to the selection.
 fn detail_text_alpha(related_to_selection: Option<bool>) -> f32 {
@@ -179,6 +183,48 @@ fn detail_text_alpha(related_to_selection: Option<bool>) -> f32 {
     } else {
         0.72
     }
+}
+
+/// The detail's colour and its separator's, flattened onto `row_background`:
+/// a notch below the summary, lifted until normal detail text clears WCAG AA
+/// and the quieter separator and unrelated-row detail clear
+/// [`COMMIT_DETAIL_QUIET_CONTRAST`].
+///
+/// Lifting bisects in OKLCH, so the few combinations a frame paints are kept.
+fn detail_text_colors(
+    theme: AppTheme,
+    related_to_selection: Option<bool>,
+    row_background: gpui::Rgba,
+) -> (gpui::Rgba, gpui::Rgba) {
+    type Key = ([u32; 4], [u32; 4], Option<bool>);
+    thread_local! {
+        static COLORS: std::cell::RefCell<lru::LruCache<Key, (gpui::Rgba, gpui::Rgba)>> =
+            std::cell::RefCell::new(lru::LruCache::new(std::num::NonZeroUsize::new(64).unwrap()));
+    }
+    let bits = |c: gpui::Rgba| [c.red, c.green, c.blue, c.alpha].map(f32::to_bits);
+    let secondary = theme.colors.foreground.secondary;
+    let key = (bits(row_background), bits(secondary), related_to_selection);
+    COLORS.with_borrow_mut(|cache| {
+        *cache.get_or_insert(key, || {
+            let tone = |alpha: f32| {
+                crate::theme::composite_over(row_background, with_alpha(secondary, alpha))
+            };
+            let alpha = detail_text_alpha(related_to_selection);
+            let detail_min = if related_to_selection == Some(false) {
+                COMMIT_DETAIL_QUIET_CONTRAST
+            } else {
+                crate::theme::WCAG_AA_TEXT
+            };
+            (
+                crate::theme::readable_on(tone(alpha), row_background, detail_min),
+                crate::theme::readable_on(
+                    tone(alpha * 0.8),
+                    row_background,
+                    COMMIT_DETAIL_QUIET_CONTRAST,
+                ),
+            )
+        })
+    })
 }
 
 /// An annotator's detail, quieter, after the summary that ends at
@@ -190,6 +236,9 @@ pub(super) fn paint_commit_detail_text(
     theme: AppTheme,
     detail: Option<&SharedString>,
     related_to_selection: Option<bool>,
+    // What the row is painted over, tints included: the colours are picked to
+    // read on it.
+    row_background: gpui::Rgba,
     bounds: Bounds<Pixels>,
     summary_end: gpui::Point<Pixels>,
     style: &gpui::TextStyle,
@@ -206,10 +255,7 @@ pub(super) fn paint_commit_detail_text(
     if available <= font * 4.0 {
         return;
     }
-    let color = with_alpha(
-        theme.colors.foreground.secondary,
-        detail_text_alpha(related_to_selection),
-    );
+    let (color, separator_color) = detail_text_colors(theme, related_to_selection, row_background);
     let separator: SharedString = COMMIT_DETAIL_SEPARATOR.into();
     let separator = shape_truncated_line_cached(
         window,
@@ -220,7 +266,7 @@ pub(super) fn paint_commit_detail_text(
         // Fits in less than the width checked above, and one width keeps it
         // one cache entry for every row.
         font * 4.0,
-        with_alpha(color, color.alpha * 0.8),
+        separator_color,
         None,
     );
     let detail_left = left + separator.width;
@@ -338,6 +384,61 @@ mod tests {
         assert_eq!(detail_text_alpha(Some(false)), 0.55);
         assert_eq!(detail_text_alpha(Some(true)), 0.72);
         assert_eq!(detail_text_alpha(None), 0.72);
+    }
+
+    /// Detail text reads at WCAG AA on plain and selected rows of the light
+    /// and dark themes, and the quieter separator and unrelated-row detail
+    /// keep 3:1 while still sitting below it.
+    #[test]
+    fn detail_text_clears_wcag_aa_on_plain_and_selected_rows() {
+        use crate::kit::interaction::{InteractionFeedback, InteractionState, InteractionStyle};
+        use crate::theme::{WCAG_AA_TEXT, contrast_ratio};
+
+        let themes = [
+            (
+                "hobotnica_light",
+                AppTheme::from_key("hobotnica_light").unwrap(),
+            ),
+            (
+                "hobotnica_dark",
+                AppTheme::from_key("hobotnica_dark").unwrap(),
+            ),
+            ("gitcomet_light", AppTheme::gitcomet_light()),
+            ("gitcomet_dark", AppTheme::gitcomet_dark()),
+        ];
+        for (name, theme) in themes {
+            let canvas = theme.colors.surface.canvas;
+            let selected = InteractionStyle::new(theme).resolved_background(
+                canvas,
+                InteractionState::default().selected(true, theme.colors.accent.subtle_background),
+                InteractionFeedback::Resting,
+            );
+            for (row, background) in [("plain", canvas), ("selected", selected)] {
+                for related in [None, Some(true), Some(false)] {
+                    let (detail, separator) = detail_text_colors(theme, related, background);
+                    let detail_ratio = contrast_ratio(detail, background);
+                    let separator_ratio = contrast_ratio(separator, background);
+                    let floor = if related == Some(false) {
+                        COMMIT_DETAIL_QUIET_CONTRAST
+                    } else {
+                        WCAG_AA_TEXT
+                    };
+                    assert!(
+                        detail_ratio >= floor - 0.01,
+                        "{name} {row} {related:?}: detail at {detail_ratio:.2}:1"
+                    );
+                    assert!(
+                        separator_ratio >= COMMIT_DETAIL_QUIET_CONTRAST - 0.01,
+                        "{name} {row} {related:?}: separator at {separator_ratio:.2}:1"
+                    );
+                    assert!(
+                        detail_ratio
+                            <= contrast_ratio(theme.colors.foreground.primary, background) + 0.01,
+                        "{name} {row} {related:?}: detail outshouts the summary"
+                    );
+                }
+            }
+        }
     }
 
     struct AvatarPaintView {

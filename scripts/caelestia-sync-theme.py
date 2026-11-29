@@ -109,7 +109,10 @@ def theme_bundle(palette, mode):
     selected = mix(canvas, primary, 0.13)
     search = mix(canvas, warning, 0.16)
     placeholder = readable(outline, edge, (canvas, input_bg))
-    accent = readable(primary, edge, (*surface.values(), selected))
+    backgrounds = tuple(surface.values())
+    foreground = readable(fg, edge, backgrounds)
+    secondary = readable(muted, edge, backgrounds)
+    accent = readable(primary, edge, (*backgrounds, selected))
     status = {}
     for key, tint in {"info": primary, "success": success, "warning": warning, "danger": danger}.items():
         background = mix(canvas, tint, 0.12)
@@ -157,8 +160,8 @@ def theme_bundle(palette, mode):
     colors = {
         "surface": surface,
         "foreground": {
-            "primary": fg, "secondary": muted, "disabled": alpha(muted, 0.62),
-            "placeholder": placeholder, "emphasis": fg,
+            "primary": foreground, "secondary": secondary, "disabled": alpha(muted, 0.62),
+            "placeholder": placeholder, "emphasis": foreground,
         },
         "stroke": {"subtle": alpha(outline, 0.20), "default": palette["outlineVariant"], "control": outline},
         "interaction": {
@@ -167,7 +170,7 @@ def theme_bundle(palette, mode):
             "selected_background": selected, "selected_foreground": readable(fg, edge, (selected,)),
             "selected_indicator": accent, "focus_ring": accent, "focus_background": alpha(primary, 0.12),
         },
-        "accent": {"foreground": accent, "solid": primary, "on_solid": on_primary, "subtle_background": selected},
+        "accent": {"foreground": accent, "solid": primary, "on_solid": button_text, "subtle_background": selected},
         "status": status,
         "editor": {
             "background": canvas, "foreground": editor_fg, "gutter_background": canvas, "line_number": placeholder,

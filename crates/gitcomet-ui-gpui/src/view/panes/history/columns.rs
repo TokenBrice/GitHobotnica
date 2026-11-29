@@ -4,8 +4,8 @@ use super::{
     HISTORY_COL_AUTHOR_MAX_PX, HISTORY_COL_AUTHOR_MIN_PX, HISTORY_COL_AUTHOR_PX,
     HISTORY_COL_BRANCH_MAX_PX, HISTORY_COL_BRANCH_MIN_PX, HISTORY_COL_BRANCH_PX,
     HISTORY_COL_DATE_MAX_PX, HISTORY_COL_DATE_MIN_PX, HISTORY_COL_DATE_PX,
-    HISTORY_COL_GRAPH_MAX_PX, HISTORY_COL_GRAPH_PX, HISTORY_COL_MESSAGE_MIN_PX,
-    HISTORY_COL_SHA_MAX_PX, HISTORY_COL_SHA_MIN_PX, HISTORY_COL_SHA_PX,
+    HISTORY_COL_GRAPH_MAX_PX, HISTORY_COL_GRAPH_PX, HISTORY_COL_MESSAGE_MAX_PX,
+    HISTORY_COL_MESSAGE_MIN_PX, HISTORY_COL_SHA_MAX_PX, HISTORY_COL_SHA_MIN_PX, HISTORY_COL_SHA_PX,
     HISTORY_GRAPH_FULL_WIDTH_LANES, HistoryBranchNamesMode, HistoryColResizeHandle,
     HistoryColResizeState, Pixels, px, ui_scale,
 };
@@ -368,6 +368,32 @@ pub(in crate::view) fn history_column_resize_drag_params(
     }
 }
 
+/// The header's and rows' `.px_2()` inset on each side of the columns.
+pub(super) fn history_cell_edge_pad(scale: ui_scale::UiScale) -> Pixels {
+    scale.px(8.0)
+}
+
+/// How much wider the message column would be than its cap. Past zero the
+/// Author, Date and SHA columns sit right after the capped message instead of
+/// against the pane's right edge, so their right edges are the ones that move.
+pub(super) fn history_message_trailing_overflow(
+    available_width: Pixels,
+    layout: HistoryColumnDragLayout,
+    scale: ui_scale::UiScale,
+) -> Pixels {
+    if available_width <= px(0.0) {
+        return px(0.0);
+    }
+    let shown = |show: bool, width: Pixels| if show { width } else { px(0.0) };
+    let fixed = layout.branch_w
+        + shown(layout.show_graph, layout.graph_w)
+        + shown(layout.show_author, layout.author_w)
+        + shown(layout.show_date, layout.date_w)
+        + shown(layout.show_sha, layout.sha_w);
+    let message = (available_width - history_cell_edge_pad(scale) * 2.0 - fixed).max(px(0.0));
+    (message - scale.px(HISTORY_COL_MESSAGE_MAX_PX)).max(px(0.0))
+}
+
 pub(in crate::view) fn history_column_resize_max_width(
     params: HistoryColumnResizeDragParams,
     available_width: Pixels,
@@ -393,16 +419,22 @@ pub(in crate::view) fn history_column_resize_state(
     let ui_scale_percent = scale.percent();
     let visible_columns =
         history_visible_columns_for_layout(available_width, layout, ui_scale_percent);
-    let params = history_column_resize_drag_params(
+    let visible_layout = HistoryColumnDragLayout {
+        show_author: visible_columns.0,
+        show_date: visible_columns.1,
+        show_sha: visible_columns.2,
+        ..layout
+    };
+    let mut params = history_column_resize_drag_params(handle, visible_layout, scale);
+    // Behind a capped message the trailing columns grab their right edges, so
+    // the column grows as the pointer moves right.
+    if matches!(
         handle,
-        HistoryColumnDragLayout {
-            show_author: visible_columns.0,
-            show_date: visible_columns.1,
-            show_sha: visible_columns.2,
-            ..layout
-        },
-        scale,
-    );
+        HistoryColResizeHandle::Author | HistoryColResizeHandle::Date | HistoryColResizeHandle::Sha
+    ) && history_message_trailing_overflow(available_width, visible_layout, scale) > px(0.0)
+    {
+        params.drag_delta_sign = 1.0;
+    }
     HistoryColResizeState {
         handle,
         start_x,

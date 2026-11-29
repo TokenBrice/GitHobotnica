@@ -86,6 +86,9 @@ pub(super) struct ToastHost {
     /// Progress remains live while Activity is open, but compact progress for
     /// the repository represented by that dialog must not render behind it.
     hook_activity_dialog_repo: Option<RepoId>,
+    /// Where a showing stack was last placed, so the cached view can follow
+    /// the sidebar as it resizes, collapses, appears or goes away.
+    placed_corner: Option<ToastViewportCorner>,
     #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::view) render_count: usize,
 }
@@ -136,6 +139,15 @@ fn toast_stack_corner(
         }
         _ => toast_viewport_corner(),
     }
+}
+
+/// The sidebar `root` draws beside the main pane, if any: Home and the
+/// startup loading screen, a full-chrome window's repository-entry
+/// interstitial, have none.
+pub(super) fn toast_sidebar_width(root: &GitCometView) -> Option<Pixels> {
+    (renders_full_chrome(root.view_mode)
+        && !repository_entry_interstitial_active(root.view_mode, root.has_repo_tabs()))
+    .then_some(root.sidebar_render_width)
 }
 
 fn looks_like_code_message(message: &str) -> bool {
@@ -310,8 +322,26 @@ impl ToastHost {
             maintenance_recommendations: Vec::new(),
             progress_ticker: None,
             hook_activity_dialog_repo: None,
+            placed_corner: None,
             #[cfg(any(test, feature = "benchmarks"))]
             render_count: 0,
+        }
+    }
+
+    /// Re-places a showing stack whose corner moved with `sidebar`, the
+    /// [`toast_sidebar_width`] of a window `window_width` wide.
+    pub(super) fn follow_sidebar(
+        &mut self,
+        sidebar: Option<Pixels>,
+        window_width: Pixels,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(placed) = self.placed_corner else {
+            return;
+        };
+        let scale = crate::ui_scale::UiScale::from_percent(crate::ui_scale::current(cx).percent);
+        if toast_stack_corner(window_width, sidebar, scale) != placed {
+            cx.notify();
         }
     }
 
@@ -1783,6 +1813,7 @@ impl Render for ToastHost {
             && self.operation_progress.is_empty()
             && self.maintenance_recommendations.is_empty()
         {
+            self.placed_corner = None;
             return div().into_any_element();
         }
         let now = std::time::SystemTime::now();
@@ -1797,9 +1828,7 @@ impl Render for ToastHost {
         let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
         let sidebar = self
             .root_view
-            .read_with(cx, |root, _| {
-                (root.view_mode == GitCometViewMode::Normal).then_some(root.sidebar_render_width)
-            })
+            .read_with(cx, |root, _| toast_sidebar_width(root))
             .ok()
             .flatten();
         let corner = toast_stack_corner(
@@ -1807,6 +1836,7 @@ impl Render for ToastHost {
             sidebar,
             crate::ui_scale::UiScale::from_percent(ui_scale_percent),
         );
+        self.placed_corner = Some(corner);
 
         let mut progress_toasts = Vec::new();
         if let Some(progress) = self.clone_progress.clone() {
@@ -2050,5 +2080,36 @@ mod placement_tests {
             ToastViewportCorner::BottomLeft,
             "the width is measured in design px"
         );
+    }
+
+    /// The host's view is cached: a showing stack is re-rendered when the
+    /// sidebar beside it moves or goes away, and only then.
+    #[gpui::test]
+    fn a_showing_stack_follows_the_sidebar(cx: &mut gpui::TestAppContext) {
+        let host = cx.update(|app| app.new(|_| ToastHost::new(gpui::WeakEntity::new_invalid())));
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|app| {
+            let notified = notified.clone();
+            app.observe(&host, move |_, _| notified.set(notified.get() + 1))
+                .detach();
+        });
+        let follow = |sidebar, cx: &mut gpui::TestAppContext| {
+            cx.update(|app| {
+                host.update(app, |host, cx| host.follow_sidebar(sidebar, px(5120.0), cx))
+            });
+            cx.run_until_parked();
+            notified.get()
+        };
+
+        assert_eq!(follow(Some(px(300.0)), cx), 0, "nothing is showing");
+        cx.update(|app| {
+            host.update(app, |host, _| {
+                host.placed_corner =
+                    Some(ToastViewportCorner::MainPaneBottomLeft { sidebar: px(280.0) })
+            })
+        });
+        assert_eq!(follow(Some(px(280.0)), cx), 0, "already beside it");
+        assert_eq!(follow(Some(px(300.0)), cx), 1, "dragged");
+        assert_eq!(follow(None, cx), 2, "Home hides the sidebar");
     }
 }

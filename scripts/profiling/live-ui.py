@@ -623,7 +623,7 @@ def smaps_breakdown(pid):
                         kind = "shared_libraries"
                     elif name.startswith("["):
                         kind = "kernel_special"
-                    elif os.path.basename(name).startswith("gitcomet"):
+                    elif os.path.basename(name).startswith(("gitcomet", "githobotnica")):
                         kind = "binary"
                     else:
                         kind = "files_mapped"
@@ -977,8 +977,7 @@ def run_once(binary, repository, name, output, timeout, metadata=True, display="
             capture["load_after"] = perf_platform.load_average()
             (output / "process.jsonl").write_text("".join(json.dumps(s) + "\n" for s in samples), encoding="utf-8")
             (output / "capture.json").write_text(json.dumps(capture, indent=2) + "\n", encoding="utf-8")
-    crash_dir = output / "profile/state/gitcomet/crashes"
-    capture["crash_reports"] = sorted(p.name for p in crash_dir.glob("*")) if crash_dir.exists() else []
+    capture["crash_reports"] = sorted(p.name for p in output.glob("profile/state/*/crashes/*") if p.is_file())
     capture["outcome"] = "passed" if process.returncode == 0 else "failed"
     capture["timeout"] = timeout_problem
     if name == HISTORY_240HZ:

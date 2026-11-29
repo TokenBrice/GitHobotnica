@@ -415,6 +415,136 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(all(c["scenario"] in live.SCENARIOS for c in deep if c["layer"] == "ui"))
 
 
+class History240HzTests(unittest.TestCase):
+    def test_scenario_repeats_the_same_indexed_sweep_after_warmup(self):
+        steps = live.scenario(live.HISTORY_240HZ, Path("/fixture"))["steps"]
+        self.assertTrue(steps[1]["indexed"])
+        cold, cold_sweep, warmup, settle, warm, warm_sweep, crossing, drag = steps[3:]
+        self.assertEqual([step["name"] for step in (cold, warmup, warm, crossing)],
+                         ["cold_avatar_sweep", "avatar_warmup", "warm_avatar_sweep", "cold_range_crossings"])
+        self.assertEqual(cold_sweep, warm_sweep)
+        self.assertEqual((cold_sweep["interval_ms"], cold_sweep["repeat"], cold_sweep["flip_every"]), (4, 800, 400))
+        self.assertEqual(cold_sweep["witness"], {"kind": "history_scrolled"})
+        self.assertEqual(settle, {"do": "settle", "ms": 3000})
+        self.assertEqual((drag["do"], drag["interval_ms"], drag["wait_for_rows"]), ("drag_history", 4, True))
+
+    def test_ultrawide_monitor_requires_a_focused_physical_fixed_refresh_mode(self):
+        monitor = {"id": 2, "name": "DP-1", "width": 5120, "height": 1440,
+                   "refreshRate": 239.96, "scale": 1.25}
+        with patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE="test"), \
+                patch.object(live.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps([dict(monitor, focused=False, id=1), dict(monitor, focused=True)])
+            self.assertEqual(live.ultrawide_monitor(), monitor)
+            run.assert_called_once_with(["hyprctl", "monitors", "-j"], capture_output=True, check=True, timeout=5)
+            for invalid in ({"focused": False}, {"width": 3840}, {"height": 2160}, {"refreshRate": 239.0},
+                            {"vrr": True}, {"hardwareDetails": {"backend": "headless"}}):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "fixed-refresh"):
+                    run.return_value.stdout = json.dumps([{"focused": True, **monitor, **invalid}])
+                    live.ultrawide_monitor()
+        with patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=""), patch.object(live.subprocess, "run") as run:
+            self.assertIsNone(live.ultrawide_monitor())
+            run.assert_not_called()
+
+    def test_refresh_gaps_include_the_two_period_boundary_and_keep_missing_data(self):
+        gaps = live.refresh_gaps([0, 4, 13, 17], 240)
+        self.assertEqual(gaps["period_ms"], 1000 / 240)
+        self.assertEqual(gaps["intervals"], 3)
+        self.assertEqual(gaps["intervals_spanning_two_refreshes"], 1)
+        self.assertAlmostEqual(gaps["missed_refresh_percent"], 100 / 3)
+        self.assertEqual(live.refresh_gaps([0, 2000 / 240], 240)["missed_refresh_percent"], 100)
+        self.assertIsNone(live.refresh_gaps([0], 240)["missed_refresh_percent"])
+
+    def test_smaps_attributes_both_product_binaries_separately_from_mapped_files(self):
+        mappings = io.StringIO("".join(
+            f"1000-2000 r-xp 00000000 08:01 42 {name}\nPss: {size} kB\n"
+            for name, size in (("/usr/bin/gitcomet", 10), ("/usr/bin/githobotnica (deleted)", 20),
+                               ("/usr/share/data.bin", 5))))
+        with patch.object(live, "open", create=True, return_value=mappings) as read:
+            self.assertEqual(live.smaps_breakdown(123), {"binary": 30, "files_mapped": 5})
+            read.assert_called_once_with("/proc/123/smaps")
+
+    def test_capture_collects_crashes_and_avatar_write_timestamps_from_the_isolated_profile(self):
+        def launch(_command, *, env, **_kwargs):
+            state = Path(env["XDG_STATE_HOME"])
+            for product in ("gitcomet", "githobotnica"):
+                crashes = state / product / "crashes"
+                crashes.mkdir(parents=True)
+                (crashes / f"{product}.json").touch()
+            avatars = Path(env["XDG_CACHE_HOME"]) / "githobotnica/avatars"
+            avatars.mkdir(parents=True)
+            for name, seconds in (("a" * 64, 2), ("b" * 64, 1), ("partial", 3)):
+                avatar = avatars / name
+                avatar.touch()
+                os.utime(avatar, (seconds, seconds))
+            (avatars / ("c" * 64)).mkdir()
+            return Mock(returncode=0, **{"poll.return_value": 0})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "GitHobotnica.app/Contents/MacOS/githobotnica"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            output = root / "capture"
+            with patch.object(live, "ultrawide_monitor", return_value=None), \
+                    patch.object(live, "git", return_value=Mock(stdout=b"")), \
+                    patch.object(live, "summarize"), patch.object(live.subprocess, "Popen", side_effect=launch):
+                live.run_once(binary, root, live.HISTORY_240HZ, output, 1,
+                              metadata=False, display="desktop", cold_gpu_cache=True)
+            capture = json.loads((output / "capture.json").read_text())
+            self.assertEqual(capture["crash_reports"], ["gitcomet.json", "githobotnica.json"])
+            self.assertEqual(capture["avatar_cache_writes_unix_ms"], [1000, 2000])
+
+    def test_summary_requires_full_output_cached_avatars_and_present_witnesses(self):
+        capture = {"run_id": "test", "scenario": live.HISTORY_240HZ, "outcome": "passed",
+                   "binary_sha256": "b", "repository_head": "r", "refresh_hz": 240,
+                   "desktop_monitor": {"id": 2}, "window_size": [5120, 1440],
+                   "window_geometries": {"A": {"monitor": 2, "size": [5120, 1440]}},
+                   "avatar_cache_writes_unix_ms": [1010, 1020, 1021]}
+        records = [{"event": "start", "run_id": "test", "unix_ms": 1000}]
+        phases = ("cold_avatar_sweep", "warm_avatar_sweep", "cold_range_crossings")
+        for op, name in enumerate(phases, start=1):
+            begin = 20 * (op - 1)
+            window = str(op)
+            records += [
+                {"event": "scenario_phase", "at_ms": begin, "detail": {"name": name, "state": "begin"}},
+                {"event": "scenario_input", "detail": {"op": op, "window": window}},
+                {"event": "stage", "stage": "input", "op": op, "at_ms": begin + 1, "a": (begin + 1) * 10**6, "b": 1},
+                {"event": "stage", "stage": "witness", "op": op, "at_ms": begin + 2, "a": 1},
+                {"event": "draw", "window": window, "start_ms": begin + 3, "at_ms": begin + 4, "duration_ms": 1},
+                {"event": "submit", "window": window, "start_ms": begin + 4, "at_ms": begin + 5, "duration_ms": 1},
+                {"event": "scenario_phase", "at_ms": begin + 10, "detail": {"name": name, "state": "end"}},
+            ]
+        records.append({"event": "scenario_end", "detail": {"outcome": "passed"}})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "process.jsonl").touch()
+
+            def summarize(run_capture, frames):
+                (root / "capture.json").write_text(json.dumps(run_capture))
+                (root / "frames.jsonl").write_text("".join(json.dumps(record) + "\n" for record in frames))
+                return live.summarize(root)
+
+            result = summarize(capture, records)
+            self.assertTrue(result["valid"], result["problems"])
+            self.assertEqual(result["warm_cache_entries"], 2)
+            for key, value, problem in (
+                ("window_geometries", {}, "the measured window did not fill the 5120×1440 output"),
+                ("avatar_cache_writes_unix_ms", [1021], "no avatars reached the isolated cache before the warm sweep"),
+                ("crash_reports", ["githobotnica.json"], "crash reports: ['githobotnica.json']"),
+            ):
+                with self.subTest(key=key):
+                    result = summarize(dict(capture, **{key: value}), records)
+                    self.assertFalse(result["valid"])
+                    self.assertEqual(result["problems"], [problem])
+            for op, name in enumerate(phases, start=1):
+                with self.subTest(phase=name):
+                    frames = [record for record in records
+                              if (record["event"], record.get("window")) != ("submit", str(op))]
+                    result = summarize(capture, frames)
+                    self.assertFalse(result["valid"])
+                    self.assertEqual(result["problems"], [f"{name}: no witnessed input reached a present call"])
+
+
 class TransportFailureTests(unittest.TestCase):
     def response(self, server):
         with closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as connection:
@@ -464,8 +594,10 @@ class TransportFailureTests(unittest.TestCase):
                     kwargs["stderr"].write(stderr)
                     return process
 
+                # Reading the error body can finish before the handler records its result.
                 with patch.object(perf_transport.subprocess, "Popen", side_effect=start), \
                         patch.object(perf_transport.perf_platform, "stop_tree") as stop, \
+                        patch.object(perf_transport.GitServer, "daemon_threads", False), \
                         perf_transport.serve_git(Path(directory), {}) as server:
                     status, _ = self.response(server)
                     self.assertEqual(status, 500)

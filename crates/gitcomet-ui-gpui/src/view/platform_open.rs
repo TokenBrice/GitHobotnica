@@ -411,6 +411,14 @@ fn linux_open_exit_error(helper: LinuxOpenHelper, status: std::process::ExitStat
     ))
 }
 
+/// How long an opener's exit decides whether it worked, so one that fails
+/// slowly (a D-Bus activation timing out takes 25 s) still falls back and
+/// reports. Some openers run the app they launch until it exits: one still
+/// running past this is taken as launched, as retrying could open a second
+/// copy of the URL or file.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const LINUX_OPENER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn launch_linux_open_helper(
     helper: LinuxOpenHelper,
@@ -420,17 +428,25 @@ fn launch_linux_open_helper(
     if helper == LinuxOpenHelper::GioOpen {
         command.arg("open");
     }
-    let mut child = command.arg(arg).spawn()?;
+    wait_for_linux_opener(command.arg(arg).spawn()?, helper, LINUX_OPENER_EXIT_WAIT)
+}
+
+/// `child`'s exit status once it exits within `wait`; `None` if it is still
+/// running then, its later failure only logged.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn wait_for_linux_opener(
+    mut child: smol::process::Child,
+    helper: LinuxOpenHelper,
+    wait: std::time::Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
     let status = smol::block_on(smol::future::or(
         async { child.status().await.map(Some) },
         async {
-            smol::Timer::after(std::time::Duration::from_secs(3)).await;
+            smol::Timer::after(wait).await;
             Ok(None)
         },
     ))?;
     if status.is_none() {
-        // Some openers wait for the launched app to exit. Retrying after
-        // that point could open a second copy of the URL or file.
         smol::spawn(async move {
             let result = child.status().await.and_then(|status| {
                 if status.success() {
@@ -475,16 +491,9 @@ fn windows_shell_normalized_path(path: &Path) -> std::path::PathBuf {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn try_show_file_in_file_manager(path: &Path) -> Result<(), io::Error> {
-    let file_uri = file_uri_for_file_manager(path)?;
-    let show_items_arg = format!("array:string:{file_uri}");
-    let status = std::process::Command::new("dbus-send")
-        .arg("--session")
-        .arg("--dest=org.freedesktop.FileManager1")
-        .arg("--type=method_call")
-        .arg("/org/freedesktop/FileManager1")
-        .arg("org.freedesktop.FileManager1.ShowItems")
-        .arg(show_items_arg)
-        .arg("string:")
+    let status = file_manager_show_items_command(&file_uri_for_file_manager(path)?)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()?;
 
     if status.success() {
@@ -494,6 +503,25 @@ fn try_show_file_in_file_manager(path: &Path) -> Result<(), io::Error> {
             "dbus-send exited with status {status}"
         )))
     }
+}
+
+/// Asks the session's file manager to reveal `file_uri`, waiting for its
+/// reply: without one, `dbus-send` succeeds even when no file manager
+/// provides the service, and the parent-folder fallback never runs.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn file_manager_show_items_command(file_uri: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("dbus-send");
+    command
+        .arg("--session")
+        .arg("--print-reply")
+        .arg("--reply-timeout=2000")
+        .arg("--dest=org.freedesktop.FileManager1")
+        .arg("--type=method_call")
+        .arg("/org/freedesktop/FileManager1")
+        .arg("org.freedesktop.FileManager1.ShowItems")
+        .arg(format!("array:string:{file_uri}"))
+        .arg("string:");
+    command
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -606,7 +634,8 @@ mod url_policy_tests {
 mod tests {
     use super::{
         DEFAULT_LINUX_OPEN_HELPERS, LinuxOpenHelper, LinuxOpenTarget, WSL_LINUX_OPEN_HELPERS,
-        file_uri_for_file_manager, linux_open_helpers, run_linux_open_with_fallbacks,
+        file_manager_show_items_command, file_uri_for_file_manager, linux_open_helpers,
+        run_linux_open_with_fallbacks, wait_for_linux_opener,
     };
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -696,6 +725,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn exiting_opener(script: &str) -> std::io::Result<smol::process::Child> {
+        smol::process::Command::new("sh")
+            .args(["-c", script])
+            .spawn()
+    }
+
+    /// A failure after the first seconds still counts: gio is tried and the
+    /// error reported rather than a launch assumed.
+    #[test]
+    fn a_slow_opener_failure_falls_back_and_reports() {
+        let mut seen = Vec::new();
+        let result = run_linux_open_with_fallbacks(false, LinuxOpenTarget::FilePath, |helper| {
+            seen.push(helper);
+            wait_for_linux_opener(
+                exiting_opener("sleep 0.3; exit 3")?,
+                helper,
+                std::time::Duration::from_secs(10),
+            )
+        });
+
+        assert_eq!(seen, DEFAULT_LINUX_OPEN_HELPERS);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "xdg-open exited with exit status: 3"
+        );
+    }
+
+    /// An opener still running past the wait is running what it launched.
+    #[test]
+    fn an_opener_still_running_after_the_wait_is_taken_as_launched() {
+        let status = wait_for_linux_opener(
+            exiting_opener("sleep 0.5").unwrap(),
+            LinuxOpenHelper::XdgOpen,
+            std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        assert_eq!(status, None);
+    }
+
+    #[test]
+    fn revealing_a_file_waits_for_the_file_managers_reply() {
+        let command = file_manager_show_items_command("file:///tmp/a.txt");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(command.get_program(), "dbus-send");
+        assert!(args.iter().any(|arg| arg == "--print-reply"), "{args:?}");
+        assert!(
+            args.iter().any(|arg| arg == "--reply-timeout=2000"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "array:string:file:///tmp/a.txt"),
+            "{args:?}"
+        );
     }
 
     #[test]

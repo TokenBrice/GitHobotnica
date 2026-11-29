@@ -8,6 +8,16 @@ use tempfile::TempDir;
 pub(super) fn git(at: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(at)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "protocol.file.allow=always"])
         .args([
             "-c",
             "user.name=Fixture",
@@ -61,6 +71,7 @@ impl BareRemote {
             &["clone", remote.to_str().unwrap(), client.to_str().unwrap()],
         );
         git(&client, &["config", "protocol.https.allow", "never"]);
+        git(&client, &["config", "protocol.file.allow", "always"]);
         Self {
             _dir: dir,
             remote,
@@ -179,5 +190,43 @@ fn commit_range_caps_to_newest_hundred_and_keeps_control_characters() {
     assert_eq!(
         entries.last().unwrap(),
         &("Change 102".into(), String::new())
+    );
+}
+
+#[test]
+fn review_worktree_preserves_the_original_checkout_when_the_head_changes() {
+    let fixture = BareRemote::new();
+    let head = fixture.publish_topic();
+    let original = fixture.source.with_file_name("review-123");
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            original.to_str().unwrap(),
+            &fixture.base,
+        ],
+    );
+    assert_eq!(
+        crate::git::review_worktree(&fixture.source, original.clone(), &fixture.base).unwrap(),
+        (original.clone(), true)
+    );
+
+    let (next, reuse) =
+        crate::git::review_worktree(&fixture.source, original.clone(), &head).unwrap();
+    assert!(!reuse);
+    assert_eq!(
+        next,
+        original.with_file_name(format!("review-123-{}", &head[..12]))
+    );
+    assert_eq!(git(&original, &["rev-parse", "HEAD"]), fixture.base);
+    git(
+        &fixture.source,
+        &["worktree", "add", "--detach", next.to_str().unwrap(), &head],
+    );
+    assert_eq!(
+        crate::git::review_worktree(&fixture.source, original, &head).unwrap(),
+        (next, true)
     );
 }

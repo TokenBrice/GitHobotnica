@@ -46,6 +46,9 @@ GitComet creates the user themes directory on startup and only loads custom `.js
 | macOS | `~/Library/Application Support/gitcomet/themes` |
 | Windows | `%LOCALAPPDATA%\\gitcomet\\themes` or `%APPDATA%\\gitcomet\\themes` |
 
+Forks use their own `<app>/themes` directory. On Linux, GitHobotnica uses
+`$XDG_DATA_HOME/githobotnica/themes` or `~/.local/share/githobotnica/themes/`.
+
 ## JSON Schema
 
 Disclaimer: The theme JSON format may change as GitComet's UI is still actively being developed.
@@ -350,7 +353,7 @@ These values are numeric and control the corner radius used by major UI elements
 ## Overrides And Validation Behavior
 
 - Built-in system themes stay embedded in the GitComet binary and are not loaded from the custom themes directory.
-- GitComet loads custom `.json` files from the themes directory, but ignores files whose basename matches a bundled system theme file such as `gitcomet.json`. Every bundled file name is reserved this way, including `github.json`, `nord.json` and `catppuccin.json`.
+- GitComet loads custom `.json` files from the themes directory, but ignores files whose basename matches a bundled system theme file such as `gitcomet.json`. Every bundled file name is reserved this way, including `github.json`, `nord.json`, `catppuccin.json`, and `hobotnica.json`.
 - Custom themes can add new theme keys, but they cannot override built-in system theme keys. Any runtime theme entry that reuses a built-in key is ignored.
 - A file that cannot be read or parsed is ignored and reported with its path and reason. So are files skipped for a reserved file name and themes skipped for a built-in key: **Settings → Appearance** lists each one under the theme tiles.
 - GitComet validates the structure and types of custom themes, but does not
