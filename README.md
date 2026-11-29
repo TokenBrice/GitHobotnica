@@ -1,4 +1,4 @@
-# GitHobotnica
+# <img alt="GitHobotnica logo" src="crates/githobotnica/assets/logo.svg" width="26" /> GitHobotnica
 
 GitHobotnica is [GitComet](https://github.com/Auto-Explore/GitComet) with GitHub built in: pull requests, review in the diff, checks and issues. It is a fork, not affiliated with AutoExplore Oy. The GitHub support is an extension in `crates/githobotnica-github`, launched by the `githobotnica` app in `crates/githobotnica`, through GitComet's public extension API. The one change to GitComet itself is small and generic: History rows can show an author's picture and the rest of a commit's message when an extension supplies them.
 
