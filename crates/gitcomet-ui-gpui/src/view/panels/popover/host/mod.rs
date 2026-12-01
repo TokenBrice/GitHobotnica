@@ -902,6 +902,8 @@ impl PopoverHost {
             cached_collapsed_picker_sections: std::collections::BTreeSet::new(),
             repo_picker_sort: repo_picker::RepoPickerSort::default(),
             repo_picker_sort_menu_open: false,
+            repo_picker_sort_toggle_bounds: Rc::new(std::cell::Cell::new(None)),
+            repo_picker_sort_menu_placement: Default::default(),
             picker_row_menu: None,
             picker_row_menu_scroll: ScrollHandle::new(),
             picker_row_menu_placement: Default::default(),
@@ -1407,6 +1409,8 @@ impl PopoverHost {
         self.context_menu_selected_ix = None;
         self.expanded_history_ref = None;
         self.picker_row_menu = None;
+        self.repo_picker_sort_menu_open = false;
+        self.repo_picker_sort_menu_placement.borrow_mut().reset();
         self.menu_invoker_focus = None;
         self.focus_return = None;
         self.markdown_image_approval = None;
@@ -1460,6 +1464,7 @@ impl PopoverHost {
                     | PopoverKind::WebLinkMenu { .. }
                     | PopoverKind::LocalFileLinkMenu { .. }
                     | PopoverKind::DiffActionMenu
+                    | PopoverKind::DiffToolbarOverflow { .. }
                     | PopoverKind::MergetoolSettingsMenu
                     | PopoverKind::DiffHunkMenu { .. }
                     | PopoverKind::DiffEditorMenu { .. }
@@ -1898,6 +1903,8 @@ impl PopoverHost {
         // popover kind draws `row_menu_layer`, so a menu left over from a closed
         // picker would spread its occluding scrim over an unrelated popover.
         self.picker_row_menu = None;
+        self.repo_picker_sort_menu_open = false;
+        self.repo_picker_sort_menu_placement.borrow_mut().reset();
         self.hosted_overlay_menu = None;
         self.branch_picker_selected_index = None;
         self.upstream_picker_selected_index = None;

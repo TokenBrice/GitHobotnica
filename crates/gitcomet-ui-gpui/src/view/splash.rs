@@ -153,15 +153,19 @@ fn card_corner_caps(radius: Pixels, color: gpui::Rgba) -> AnyElement {
 
 impl GitCometView {
     pub(super) fn splash_backdrop_base(&self) -> gpui::Background {
-        if self.theme.is_dark {
-            gpui::rgba(0x0d0f13ff).into()
-        } else {
-            gpui::linear_gradient(
-                180.0,
-                gpui::linear_color_stop(gpui::rgba(0xe7f3fdff), 0.0),
-                gpui::linear_color_stop(gpui::rgba(0xffffffff), 0.7),
-            )
-        }
+        let base = self.theme.colors.surface.chrome;
+        let wash = crate::theme::composite_over(
+            base,
+            with_alpha(
+                self.theme.colors.accent.solid,
+                if self.theme.is_dark { 0.08 } else { 0.07 },
+            ),
+        );
+        gpui::linear_gradient(
+            180.0,
+            gpui::linear_color_stop(wash, 0.0),
+            gpui::linear_color_stop(base, 0.65),
+        )
     }
 
     fn splash_backdrop_image_layer(&self) -> AnyElement {

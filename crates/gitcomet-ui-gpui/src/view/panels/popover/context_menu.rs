@@ -668,6 +668,7 @@ impl PopoverHost {
             PopoverKind::PreviousCommitMessagesMenu { repo_id } => {
                 Some(previous_commit_messages::model(self, *repo_id))
             }
+            PopoverKind::CommitSubmitMenu { .. } => Some(commit_submit_menu::model(self, cx)),
             PopoverKind::RepoTabMenu { repo_id } => Some(repo_tab::model(self, *repo_id)),
             PopoverKind::CommitMenu {
                 repo_id,
@@ -1001,6 +1002,19 @@ impl PopoverHost {
                 Some(history_branch_filter::model(self, *repo_id))
             }
             PopoverKind::DiffActionMenu => Some(diff_actions::model(self, cx)),
+            PopoverKind::DiffToolbarOverflow {
+                include_content_mode,
+                include_edit,
+                include_annotate,
+                include_view_toggle,
+            } => Some(diff_toolbar_overflow::model(
+                self,
+                *include_content_mode,
+                *include_edit,
+                *include_annotate,
+                *include_view_toggle,
+                cx,
+            )),
             PopoverKind::ExplorerSettingsMenu { repo_id } => {
                 Some(explorer_settings::model(self, *repo_id))
             }

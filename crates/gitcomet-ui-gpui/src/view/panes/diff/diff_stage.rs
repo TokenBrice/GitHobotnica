@@ -141,4 +141,56 @@ impl DiffRenderer {
         };
         self.dispatch_open_file_change(msg, cx);
     }
+
+    /// Stage, unstage, or discard a single hunk directly from an inline hunk
+    /// header micro-pill, reusing the same patch construction and dispatch path
+    /// as `DiffHunkMenu`.
+    pub(in crate::view) fn apply_hunk_src_action(
+        &mut self,
+        src_ix: usize,
+        discard: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(area) = self.diff_stage_gutter_area() else {
+            return;
+        };
+        if self.diff_actions_busy() {
+            return;
+        }
+        if discard && area != DiffArea::Unstaged {
+            return;
+        }
+        let Some(repo_id) = self.active_repo_id() else {
+            return;
+        };
+        let Some(Loadable::Ready(diff)) = self.rendered_patch_diff_loadable() else {
+            return;
+        };
+        let Some(patch) =
+            crate::view::diff_utils::build_unified_patch_for_hunk(diff.lines.as_slice(), src_ix)
+        else {
+            self.commands.send(
+                DiffCommand::Toast(
+                    components::ToastKind::Error,
+                    "Couldn't build patch for this hunk".into(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let patch: gitcomet_state::msg::ContentBytes = patch.into();
+        let msg = if discard {
+            Msg::ApplyWorktreePatch {
+                repo_id,
+                patch,
+                reverse: true,
+            }
+        } else {
+            match area {
+                DiffArea::Unstaged => Msg::StageHunk { repo_id, patch },
+                DiffArea::Staged => Msg::UnstageHunk { repo_id, patch },
+            }
+        };
+        self.dispatch_open_file_change(msg, cx);
+    }
 }

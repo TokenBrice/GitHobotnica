@@ -1314,8 +1314,8 @@ fn background_repo_commit_success_drops_its_draft(cx: &mut gpui::TestAppContext)
     assert_eq!(commit_box_text_of(cx, &view), "");
 }
 
-/// Each commit action is drawn as a framed rectangle; a click anywhere inside
-/// that frame has to land on the button.
+/// The Commit split button spans its outer container seamlessly across its
+/// primary button and dropdown trigger, and opens the secondary commit menu.
 #[gpui::test]
 fn commit_buttons_fill_their_frames(cx: &mut gpui::TestAppContext) {
     let (store, events) = AppStore::new_test(Arc::new(TestBackend));
@@ -1328,19 +1328,38 @@ fn commit_buttons_fill_their_frames(cx: &mut gpui::TestAppContext) {
         });
         let _ = window.draw(app);
     });
+    draw_and_drain_test_window(cx);
+    set_commit_box_text(cx, &view, "feat: polish commit composer");
+    draw_and_drain_test_window(cx);
 
-    for (button, frame) in [
-        ("commit_button", "commit_button_frame"),
-        ("commit_and_push_button", "commit_and_push_button_frame"),
-    ] {
-        let button_bounds = cx.debug_bounds(button).expect(button);
-        let frame_bounds = cx.debug_bounds(frame).expect(frame);
-        // The frame's 1px border sits outside the button on each side.
-        assert!(
-            (frame_bounds.size.width - button_bounds.size.width).abs() <= px(2.0),
-            "{button} is {:?} wide inside a {:?} frame",
-            button_bounds.size.width,
-            frame_bounds.size.width
-        );
-    }
+    let split_bounds = cx
+        .debug_bounds("commit_submit_button")
+        .expect("commit_submit_button");
+    let primary_bounds = cx.debug_bounds("commit_button").expect("commit_button");
+    let menu_bounds = cx
+        .debug_bounds("commit_submit_menu_button")
+        .expect("commit_submit_menu_button");
+    assert!(
+        (split_bounds.size.width - (primary_bounds.size.width + menu_bounds.size.width)).abs()
+            <= px(2.0),
+        "split button halves ({:?} + {:?}) should fill {:?}",
+        primary_bounds.size.width,
+        menu_bounds.size.width,
+        split_bounds.size.width
+    );
+    assert!(
+        cx.debug_bounds("commit_subject_counter").is_some(),
+        "expected subject-length counter to render"
+    );
+
+    cx.simulate_click(menu_bounds.center(), gpui::Modifiers::default());
+    draw_and_drain_test_window(cx);
+    assert!(
+        cx.debug_bounds("commit_menu_commit_and_push").is_some(),
+        "expected Commit & Push entry in commit split menu"
+    );
+    assert!(
+        cx.debug_bounds("commit_menu_commit_no_hooks").is_some(),
+        "expected Commit without Hooks entry in commit split menu"
+    );
 }

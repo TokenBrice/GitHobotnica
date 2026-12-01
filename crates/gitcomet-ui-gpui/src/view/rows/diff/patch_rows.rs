@@ -379,6 +379,7 @@ pub(super) struct DiffRowDecor<'a> {
     pub(super) annot_hover: Option<(usize, AnnotArea)>,
     pub(super) stage_area: Option<DiffArea>,
     pub(super) stage_hover: Option<diff_canvas::DiffStageHover>,
+    pub(super) hunk_shell: Option<(usize, Pixels, gpui::UniformListScrollHandle)>,
 }
 
 pub(super) fn diff_row(
@@ -416,6 +417,7 @@ pub(super) fn diff_row(
         annot_hover,
         stage_area,
         stage_hover,
+        hunk_shell,
     } = decor;
 
     let on_click = cx.listener(move |this, e: &ClickEvent, _w, cx| {
@@ -467,36 +469,11 @@ pub(super) fn diff_row(
 
     if matches!(click_kind, DiffClickKind::HunkHeader) {
         let display = header_display.unwrap_or_else(|| SharedString::from(line.text.as_ref()));
-
-        let mut row = div()
-            .id(("diff_hunk_hdr", visible_ix))
-            .h(diff_hunk_header_height(theme, ui_scale_percent))
-            .w_full()
-            .min_w(min_width)
-            .flex()
-            .items_center()
-            .px_2()
-            .bg(with_alpha(
-                theme.colors.accent.foreground,
-                if theme.is_dark { 0.10 } else { 0.07 },
-            ))
-            .border_b_1()
-            .border_color(with_alpha(
-                theme.colors.accent.foreground,
-                if theme.is_dark { 0.28 } else { 0.22 },
-            ))
-            .text_size(theme.editor_font_size(ui_scale_percent))
-            .text_color(theme.colors.foreground.secondary)
-            .child(selectable_cached_diff_text(
-                visible_ix,
-                DiffTextRegion::Inline,
-                DiffClickKind::HunkHeader,
-                theme.colors.foreground.secondary,
-                None,
-                display,
-                cx,
-            ))
-            .on_activate(false, controls::ControlActivation::Composite, on_click);
+        let hunk_pills = stage_area
+            .zip(hunk_shell.as_ref())
+            .map(|(area, (src_ix, _, _))| {
+                hunk_header_action_pills(theme, ui_scale_percent, visible_ix, *src_ix, area, cx)
+            });
         let on_right_click = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             if this.is_inline_submodule_diff_active() || this.has_large_file_text_diff() {
@@ -518,14 +495,80 @@ pub(super) fn diff_row(
                 cx,
             );
         });
-        row = row.on_pointer_click(MouseButton::Right, on_right_click);
-
+        let mut row_bg = with_alpha(
+            theme.colors.accent.foreground,
+            if theme.is_dark { 0.10 } else { 0.07 },
+        );
         if selected {
-            row = row.bg(focused_diff_neutral_row_bg(theme));
+            row_bg = focused_diff_neutral_row_bg(theme);
         }
         if context_menu_active {
-            row = row.bg(theme.colors.interaction.pressed_background);
+            row_bg = theme.colors.interaction.pressed_background;
         }
+        let border_color = with_alpha(
+            theme.colors.accent.foreground,
+            if theme.is_dark { 0.28 } else { 0.22 },
+        );
+
+        let inner_content = |row: gpui::Stateful<gpui::Div>| {
+            row.flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .text_size(theme.editor_font_size(ui_scale_percent))
+                .text_color(theme.colors.foreground.secondary)
+                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                    selectable_cached_diff_text(
+                        visible_ix,
+                        DiffTextRegion::Inline,
+                        DiffClickKind::HunkHeader,
+                        theme.colors.foreground.secondary,
+                        None,
+                        display,
+                        cx,
+                    ),
+                ))
+                .children(hunk_pills)
+                .on_activate(false, controls::ControlActivation::Composite, on_click)
+                .on_pointer_click(MouseButton::Right, on_right_click)
+        };
+
+        if let Some((_, pinned_width, pinned_scroll)) = hunk_shell {
+            let inner = inner_content(
+                div()
+                    .id(("diff_hunk_hdr", visible_ix))
+                    .h(diff_hunk_header_height(theme, ui_scale_percent))
+                    .w(pinned_width)
+                    .min_w(px(0.0))
+                    .relative()
+                    .overflow_hidden(),
+            );
+            return div()
+                .h(diff_hunk_header_height(theme, ui_scale_percent))
+                .w_full()
+                .min_w(min_width)
+                .bg(row_bg)
+                .border_b_1()
+                .border_color(border_color)
+                .child(scroll_pinned_hunk_shell(
+                    pinned_scroll,
+                    None,
+                    inner.into_any_element(),
+                ))
+                .into_any_element();
+        }
+
+        let row = inner_content(
+            div()
+                .id(("diff_hunk_hdr", visible_ix))
+                .h(diff_hunk_header_height(theme, ui_scale_percent))
+                .w_full()
+                .min_w(min_width)
+                .bg(row_bg)
+                .border_b_1()
+                .border_color(border_color),
+        );
 
         return row.into_any_element();
     }
@@ -706,6 +749,7 @@ pub(super) fn collapsed_inline_header_row(
     src_ix: usize,
     expansion_kind: CollapsedDiffExpansionKind,
     hidden_rows: usize,
+    stage_area: Option<DiffArea>,
     cx: &mut gpui::Context<DiffRenderer>,
 ) -> AnyElement {
     match click_kind {
@@ -879,6 +923,11 @@ pub(super) fn collapsed_inline_header_row(
                 CollapsedDiffExpansionKind::None => div().into_any_element(),
             };
 
+            let hunk_pills = stage_area.map(|area| {
+                hunk_header_action_pills(theme, ui_scale_percent, visible_ix, src_ix, area, cx)
+                    .pr(trailing_pad)
+            });
+
             let mut row = div()
                 .id(("collapsed_diff_hunk_hdr", visible_ix))
                 .debug_selector(|| COLLAPSED_DIFF_INLINE_HUNK_SHELL_DEBUG_SELECTOR.to_string())
@@ -921,6 +970,7 @@ pub(super) fn collapsed_inline_header_row(
                             cx,
                         )),
                 )
+                .children(hunk_pills)
                 .on_pointer_click(MouseButton::Right, on_right_click);
 
             if context_menu_active {
@@ -1044,19 +1094,131 @@ pub(super) fn patch_split_column_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn hunk_header_action_pills(
+    theme: AppTheme,
+    ui_scale_percent: u32,
+    visible_ix: usize,
+    src_ix: usize,
+    area: DiffArea,
+    cx: &mut gpui::Context<DiffRenderer>,
+) -> gpui::Div {
+    let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
+    let pill_h = scaled_px(18.0);
+    let pill_bg = theme.colors.surface.raised;
+    let primary_fg = crate::theme::readable_on(
+        theme.colors.foreground.primary,
+        pill_bg,
+        crate::theme::WCAG_AA_TEXT,
+    );
+    let danger_fg = crate::theme::readable_on(
+        theme.colors.status.danger.foreground,
+        pill_bg,
+        crate::theme::WCAG_AA_TEXT,
+    );
+    let danger_hover_bg = crate::theme::composite_over(
+        pill_bg,
+        with_alpha(
+            theme.colors.status.danger.foreground,
+            if theme.is_dark { 0.22 } else { 0.14 },
+        ),
+    );
+    let primary_hover_bg = crate::theme::composite_over(
+        pill_bg,
+        with_alpha(
+            theme.colors.accent.foreground,
+            if theme.is_dark { 0.22 } else { 0.14 },
+        ),
+    );
+
+    let (primary_label, primary_icon, primary_id_prefix, primary_selector_prefix) = match area {
+        DiffArea::Unstaged => (
+            "Stage Hunk",
+            "icons/plus.svg",
+            "diff_hunk_stage_pill",
+            "diff_hunk_stage_pill",
+        ),
+        DiffArea::Staged => (
+            "Unstage Hunk",
+            "icons/minus.svg",
+            "diff_hunk_unstage_pill",
+            "diff_hunk_unstage_pill",
+        ),
+    };
+
+    let primary_pill =
+        components::Button::new(format!("{primary_id_prefix}_{visible_ix}"), primary_label)
+            .start_slot(svg_icon(primary_icon, primary_fg, scaled_px(10.0)))
+            .style(components::ButtonStyle::Solid)
+            .hover_bg(primary_hover_bg)
+            .on_click(theme, cx, move |this, _e, _w, cx| {
+                cx.stop_propagation();
+                this.apply_hunk_src_action(src_ix, false, cx);
+                cx.notify();
+            })
+            .debug_selector(move || format!("{primary_selector_prefix}_{visible_ix}"))
+            .h(pill_h)
+            .px(scaled_px(6.0))
+            .text_size(theme.ui_text(11.0));
+
+    let discard_pill = (area == DiffArea::Unstaged).then(|| {
+        components::Button::new(
+            format!("diff_hunk_discard_pill_{visible_ix}"),
+            "Discard Hunk",
+        )
+        .start_slot(svg_icon("icons/undo.svg", danger_fg, scaled_px(10.0)))
+        .style(components::ButtonStyle::Solid)
+        .text_color(danger_fg)
+        .hover_bg(danger_hover_bg)
+        .on_click(theme, cx, move |this, _e, _w, cx| {
+            cx.stop_propagation();
+            this.apply_hunk_src_action(src_ix, true, cx);
+            cx.notify();
+        })
+        .debug_selector(move || format!("diff_hunk_discard_pill_{visible_ix}"))
+        .h(pill_h)
+        .px(scaled_px(6.0))
+        .text_size(theme.ui_text(11.0))
+    });
+
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(primary_pill)
+        .when_some(discard_pill, |this, discard_pill| {
+            this.child(
+                div()
+                    .w(px(1.0))
+                    .h(scaled_px(12.0))
+                    .ml(scaled_px(8.0))
+                    .mr(scaled_px(8.0))
+                    .bg(theme.colors.stroke.subtle),
+            )
+            .child(discard_pill)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn patch_split_header_row(
     theme: AppTheme,
     ui_scale_percent: u32,
     column: PatchSplitColumn,
     visible_ix: usize,
+    src_ix: usize,
     click_kind: DiffClickKind,
     selected: bool,
     min_width: Pixels,
+    pinned_hunk_shell_width: Pixels,
+    pinned_hunk_shell_scroll: gpui::UniformListScrollHandle,
     line: &AnnotatedDiffLine,
     file_stat: Option<(usize, usize)>,
     header_display: Option<SharedString>,
     styled: Option<&CachedDiffStyledText>,
     context_menu_active: bool,
+    stage_area: Option<DiffArea>,
     cx: &mut gpui::Context<DiffRenderer>,
 ) -> AnyElement {
     let on_click = cx.listener(move |this, e: &ClickEvent, _w, cx| {
@@ -1118,42 +1280,12 @@ pub(super) fn patch_split_header_row(
         }
         DiffClickKind::HunkHeader => {
             let display = header_display.unwrap_or_else(|| SharedString::from(line.text.as_ref()));
-
-            let mut row = div()
-                .id((
-                    match column {
-                        PatchSplitColumn::Left => "diff_split_left_hunk_hdr",
-                        PatchSplitColumn::Right => "diff_split_right_hunk_hdr",
-                    },
-                    visible_ix,
-                ))
-                .h(diff_hunk_header_height(theme, ui_scale_percent))
-                .w_full()
-                .min_w(min_width)
-                .flex()
-                .items_center()
-                .px_2()
-                .bg(with_alpha(
-                    theme.colors.accent.foreground,
-                    if theme.is_dark { 0.10 } else { 0.07 },
-                ))
-                .border_b_1()
-                .border_color(with_alpha(
-                    theme.colors.accent.foreground,
-                    if theme.is_dark { 0.28 } else { 0.22 },
-                ))
-                .text_size(theme.editor_font_size(ui_scale_percent))
-                .text_color(theme.colors.foreground.secondary)
-                .child(selectable_cached_diff_text(
-                    visible_ix,
-                    region,
-                    DiffClickKind::HunkHeader,
-                    theme.colors.foreground.secondary,
-                    styled,
-                    display,
-                    cx,
-                ))
-                .on_activate(false, controls::ControlActivation::Composite, on_click);
+            let hunk_pills = (column == PatchSplitColumn::Right)
+                .then_some(stage_area)
+                .flatten()
+                .map(|area| {
+                    hunk_header_action_pills(theme, ui_scale_percent, visible_ix, src_ix, area, cx)
+                });
             let on_right_click = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if this.is_inline_submodule_diff_active() || this.has_large_file_text_diff() {
@@ -1183,16 +1315,67 @@ pub(super) fn patch_split_header_row(
                     cx,
                 );
             });
-            row = row.on_pointer_click(MouseButton::Right, on_right_click);
-
+            let mut row_bg = with_alpha(
+                theme.colors.accent.foreground,
+                if theme.is_dark { 0.10 } else { 0.07 },
+            );
             if selected {
-                row = row.bg(focused_diff_neutral_row_bg(theme));
+                row_bg = focused_diff_neutral_row_bg(theme);
             }
             if context_menu_active {
-                row = row.bg(theme.colors.interaction.pressed_background);
+                row_bg = theme.colors.interaction.pressed_background;
             }
+            let inner = div()
+                .id((
+                    match column {
+                        PatchSplitColumn::Left => "diff_split_left_hunk_hdr",
+                        PatchSplitColumn::Right => "diff_split_right_hunk_hdr",
+                    },
+                    visible_ix,
+                ))
+                .h(diff_hunk_header_height(theme, ui_scale_percent))
+                .w(pinned_hunk_shell_width)
+                .min_w(px(0.0))
+                .relative()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .text_size(theme.editor_font_size(ui_scale_percent))
+                .text_color(theme.colors.foreground.secondary)
+                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                    selectable_cached_diff_text(
+                        visible_ix,
+                        region,
+                        DiffClickKind::HunkHeader,
+                        theme.colors.foreground.secondary,
+                        styled,
+                        display,
+                        cx,
+                    ),
+                ))
+                .children(hunk_pills)
+                .on_activate(false, controls::ControlActivation::Composite, on_click)
+                .on_pointer_click(MouseButton::Right, on_right_click);
 
-            row.into_any_element()
+            div()
+                .h(diff_hunk_header_height(theme, ui_scale_percent))
+                .w_full()
+                .min_w(min_width)
+                .bg(row_bg)
+                .border_b_1()
+                .border_color(with_alpha(
+                    theme.colors.accent.foreground,
+                    if theme.is_dark { 0.28 } else { 0.22 },
+                ))
+                .child(scroll_pinned_hunk_shell(
+                    pinned_hunk_shell_scroll,
+                    None,
+                    inner.into_any_element(),
+                ))
+                .into_any_element()
         }
         DiffClickKind::Line => patch_split_meta_row(
             theme,
@@ -1224,6 +1407,7 @@ pub(super) fn collapsed_split_header_row(
     src_ix: usize,
     expansion_kind: CollapsedDiffExpansionKind,
     hidden_rows: usize,
+    stage_area: Option<DiffArea>,
     cx: &mut gpui::Context<DiffRenderer>,
 ) -> AnyElement {
     let region = match column {
@@ -1442,6 +1626,14 @@ pub(super) fn collapsed_split_header_row(
                 CollapsedDiffExpansionKind::None => div().into_any_element(),
             };
 
+            let hunk_pills = (column == PatchSplitColumn::Right)
+                .then_some(stage_area)
+                .flatten()
+                .map(|area| {
+                    hunk_header_action_pills(theme, ui_scale_percent, visible_ix, src_ix, area, cx)
+                        .pr(trailing_pad)
+                });
+
             let mut row = div()
                 .id((row_id, visible_ix))
                 .debug_selector(move || shell_debug_selector.to_string())
@@ -1481,6 +1673,7 @@ pub(super) fn collapsed_split_header_row(
                             cx,
                         )),
                 )
+                .children(hunk_pills)
                 .on_pointer_click(MouseButton::Right, on_right_click);
 
             if context_menu_active {
@@ -1599,6 +1792,8 @@ pub(super) fn render_patch_diff_rows(
     let repo_id_for_context_menu = this.active_repo_id();
     let active_context_menu_invoker = this.active_context_menu_invoker.clone();
     let syntax_mode = this.patch_diff_syntax_mode();
+    let pinned_hunk_shell_width = collapsed_hunk_shell_width(&this.diff_scroll, min_width);
+    let pinned_hunk_shell_scroll = this.diff_scroll.clone();
     let blame_prev_nl = std::cell::Cell::new(BlamePrev::default());
     range
         .map(|visible_ix| {
@@ -1755,6 +1950,13 @@ pub(super) fn render_patch_diff_rows(
                     annot_hover,
                     stage_area,
                     stage_hover,
+                    hunk_shell: matches!(click_kind, DiffClickKind::HunkHeader).then(|| {
+                        (
+                            src_ix,
+                            pinned_hunk_shell_width,
+                            pinned_hunk_shell_scroll.clone(),
+                        )
+                    }),
                 },
                 cx,
             )
@@ -1797,6 +1999,16 @@ pub(super) fn render_patch_diff_split_rows(
     let theme = this.theme;
     let cache_epoch = 0u64;
     let syntax_mode = this.patch_diff_syntax_mode();
+    let pinned_hunk_shell_width = if is_left {
+        collapsed_hunk_shell_width(&this.diff_scroll, min_width)
+    } else {
+        collapsed_hunk_shell_width(&this.diff_split_right_scroll, min_width)
+    };
+    let pinned_hunk_shell_scroll = if is_left {
+        this.diff_scroll.clone()
+    } else {
+        this.diff_split_right_scroll.clone()
+    };
     let blame_prev_nl = std::cell::Cell::new(BlamePrev::default());
     range
         .map(|visible_ix| {
@@ -2012,14 +2224,18 @@ pub(super) fn render_patch_diff_split_rows(
                         ui_scale_percent,
                         column,
                         visible_ix,
+                        src_ix,
                         click_kind,
                         selected,
                         min_width,
+                        pinned_hunk_shell_width,
+                        pinned_hunk_shell_scroll.clone(),
                         &line,
                         file_stat,
                         header_display,
                         styled,
                         context_menu_active,
+                        stage_area,
                         cx,
                     )
                 }

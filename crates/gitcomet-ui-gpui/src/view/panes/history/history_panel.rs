@@ -291,7 +291,7 @@ impl HistoryView {
                     .w_full()
                     .bg(bg)
                     .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
+                    .border_color(theme.colors.stroke.hairline)
                     .child(
                         div()
                             .pr(scrollbar_gutter)
@@ -926,7 +926,7 @@ impl HistoryView {
                     id,
                     components::ResizeGripAxis::Vertical,
                     dragging,
-                    Some(theme.colors.stroke.subtle),
+                    None,
                 ))
                 .on_resize_drag(handle)
                 .on_mouse_down(

@@ -372,6 +372,7 @@ impl DiffRenderer {
             diff_word_highlights: Vec::new(),
             diff_word_highlights_inflight: None,
             diff_file_stats: Vec::new(),
+            diff_file_header_src_indices: Vec::new(),
             diff_text_segments_cache: Vec::new(),
             diff_text_query_segments_cache: Vec::new(),
             diff_text_query_cache_query: SharedString::default(),

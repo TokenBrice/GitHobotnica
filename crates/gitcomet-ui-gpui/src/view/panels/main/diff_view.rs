@@ -1784,6 +1784,41 @@ impl DiffRenderer {
         } else {
             None
         };
+        let pane_width = self.main_pane_content_width();
+        let has_view_toggle_slot = !is_conflict_resolver
+            && !is_file_preview
+            && !is_file_editor
+            && !self.hosted_one_sided_diff()
+            && !is_image_diff_view
+            && !is_diagram_preview_view;
+        let has_content_mode_slot = !is_conflict_resolver
+            && !is_file_preview
+            && !is_file_editor
+            && !self.hosted_one_sided_diff()
+            && supports_diff_content_toggle;
+        let has_edit_annotate_slots = !is_conflict_resolver
+            && !surface.markdown_preview
+            && (has_view_toggle_slot
+                || is_file_preview
+                || is_file_editor
+                || self.hosted_one_sided_diff());
+        let has_close_slot = repo_id.is_some() && self.store.policy.close_button;
+        let has_rendered_preview_toggle =
+            !is_conflict_resolver && rendered_view_toggle_kind.is_some();
+        let has_load_remote_images = self.has_blocked_remote_markdown_images();
+        let toolbar_plan = diff_toolbar_overflow_plan(
+            pane_width,
+            ui_scale_percent,
+            DiffToolbarSlots {
+                has_content_mode: has_content_mode_slot,
+                has_edit_annotate: has_edit_annotate_slots,
+                has_view_toggle: has_view_toggle_slot,
+                has_close: has_close_slot,
+                has_rendered_preview_toggle,
+                has_load_remote_images,
+            },
+        );
+
         let mut controls = div().flex().items_center().gap_1();
         let mut change_navigation = None;
         if is_conflict_resolver && self.conflict_resolver_is_simple_strategy() {
@@ -1801,7 +1836,7 @@ impl DiffRenderer {
                 if theme.is_dark { 0.26 } else { 0.20 },
             );
 
-            if supports_diff_content_toggle {
+            if supports_diff_content_toggle && !toolbar_plan.overflow_content_mode {
                 let diff_mode_invoker: SharedString = "diff_content_mode_header".into();
                 let diff_mode_active = self
                     .active_context_menu_invoker
@@ -1910,47 +1945,55 @@ impl DiffRenderer {
                 );
 
                 let alt = crate::kit::components::alt_shortcut;
-                let view_toggle = components::SegmentedControl::new("diff_view_toggle")
-                    .segment(
-                        components::Segment::new("diff_inline", "Inline")
-                            .icon("icons/diff_inline.svg")
-                            .selected(self.diff_view == DiffViewMode::Inline)
-                            .tooltip("Inline diff view", vec![alt("I").into()]),
-                    )
-                    .segment(
-                        components::Segment::new("diff_split", "Split")
-                            .icon("icons/diff_split.svg")
-                            .selected(self.diff_view == DiffViewMode::Split)
-                            .tooltip("Split diff view", vec![alt("S").into()]),
-                    )
-                    .render(theme, scale, cx, |this, index, window, cx| {
-                        let mode = if index == 0 {
-                            DiffViewMode::Inline
-                        } else {
-                            DiffViewMode::Split
-                        };
-                        this.set_diff_view_mode(mode, cx);
-                        this.restore_diff_panel_focus_after_toolbar_action(window, cx);
-                        if this.hosted_decor.is_none() {
-                            this.commands
-                                .defer(DiffCommand::Preference(DiffPreference::Layout(mode)), cx);
-                        }
-                        cx.notify();
-                    });
-
                 controls = controls
-                    .when(!surface.markdown_preview, |d| {
-                        d.child(self.file_edit_toggle_button(
-                            theme,
-                            view_toggle_selected_bg,
-                            is_file_editor,
-                            cx,
-                        ))
-                        .child(self.diff_annotate_toggle_button(theme, view_toggle_selected_bg, cx))
-                    })
-                    // Keep the view mode beside the action menu so it remains
-                    // reachable when the header clips its leading controls.
-                    .child(view_toggle);
+                    .when(
+                        !surface.markdown_preview && !toolbar_plan.overflow_edit_annotate,
+                        |d| {
+                            d.child(self.file_edit_toggle_button(
+                                theme,
+                                view_toggle_selected_bg,
+                                is_file_editor,
+                                cx,
+                            ))
+                            .child(self.diff_annotate_toggle_button(
+                                theme,
+                                view_toggle_selected_bg,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(!toolbar_plan.overflow_view_toggle, |d| {
+                        let view_toggle = components::SegmentedControl::new("diff_view_toggle")
+                            .segment(
+                                components::Segment::new("diff_inline", "Inline")
+                                    .icon("icons/diff_inline.svg")
+                                    .selected(self.diff_view == DiffViewMode::Inline)
+                                    .tooltip("Inline diff view", vec![alt("I").into()]),
+                            )
+                            .segment(
+                                components::Segment::new("diff_split", "Split")
+                                    .icon("icons/diff_split.svg")
+                                    .selected(self.diff_view == DiffViewMode::Split)
+                                    .tooltip("Split diff view", vec![alt("S").into()]),
+                            )
+                            .render(theme, scale, cx, |this, index, window, cx| {
+                                let mode = if index == 0 {
+                                    DiffViewMode::Inline
+                                } else {
+                                    DiffViewMode::Split
+                                };
+                                this.set_diff_view_mode(mode, cx);
+                                this.restore_diff_panel_focus_after_toolbar_action(window, cx);
+                                if this.hosted_decor.is_none() {
+                                    this.commands.defer(
+                                        DiffCommand::Preference(DiffPreference::Layout(mode)),
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            });
+                        d.child(view_toggle)
+                    });
             }
         } else {
             // File content view (e.g. a file shown at a commit): expose the
@@ -1963,8 +2006,9 @@ impl DiffRenderer {
             // for a file the preview declines: an editable buffer must never sit
             // under Inline/Split and hunk arrows that navigate a diff which is
             // not on screen.
-            controls =
-                controls.when(!surface.markdown_preview, |d| {
+            controls = controls.when(
+                !surface.markdown_preview && !toolbar_plan.overflow_edit_annotate,
+                |d| {
                     d.child(self.file_edit_toggle_button(
                         theme,
                         annotate_selected_bg,
@@ -1972,7 +2016,50 @@ impl DiffRenderer {
                         cx,
                     ))
                     .child(self.diff_annotate_toggle_button(theme, annotate_selected_bg, cx))
-                });
+                },
+            );
+        }
+
+        if toolbar_plan.has_overflow() {
+            let overflow_invoker: SharedString = "diff_toolbar_overflow".into();
+            let overflow_active = self
+                .active_context_menu_invoker
+                .as_ref()
+                .is_some_and(|id| id == &overflow_invoker);
+            let include_content_mode = toolbar_plan.overflow_content_mode;
+            let include_edit = toolbar_plan.overflow_edit_annotate;
+            let include_annotate = toolbar_plan.overflow_edit_annotate;
+            let include_view_toggle = toolbar_plan.overflow_view_toggle;
+            controls = controls.child(
+                components::Button::new("diff_toolbar_overflow", "")
+                    .start_slot(
+                        svg_icon(
+                            "icons/more_vertical.svg",
+                            theme.colors.foreground.secondary,
+                            scaled_px(14.0),
+                        )
+                        .debug_selector(|| "diff_toolbar_overflow_icon".to_string()),
+                    )
+                    .style(components::ButtonStyle::Transparent)
+                    .open(overflow_active)
+                    .selected_bg(theme.colors.interaction.pressed_background)
+                    .on_click_with_bounds(theme, cx, move |this, _e, bounds, window, cx| {
+                        this.open_popover_at(
+                            PopoverKind::DiffToolbarOverflow {
+                                include_content_mode,
+                                include_edit,
+                                include_annotate,
+                                include_view_toggle,
+                            }
+                            .invoked_by(overflow_invoker.clone()),
+                            bounds.bottom_left(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .debug_selector(|| "diff_toolbar_overflow".to_string())
+                    .gitcomet_tooltip(theme, "More view controls".into()),
+            );
         }
 
         if !is_conflict_resolver && let Some(preview_kind) = rendered_view_toggle_kind {
@@ -2096,19 +2183,21 @@ impl DiffRenderer {
         }
 
         let has_change_navigation = change_navigation.is_some();
+        let center_change_nav = has_change_navigation && toolbar_plan.fits_centered;
         let header = div()
             .debug_selector(|| "diff_file_header".to_string())
             .w_full()
             .flex()
             .items_center()
             .justify_between()
+            .gap_1()
             .h(components::content_header_height(
                 ui_scale::UiScale::from_percent(ui_scale_percent).with_appearance(theme.metrics),
             ))
             .child(
                 div()
                     .flex_1()
-                    .when(has_change_navigation, |d| d.flex_basis(px(0.0)))
+                    .when(center_change_nav, |d| d.flex_basis(px(0.0)))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -2118,18 +2207,15 @@ impl DiffRenderer {
             )
             .children(change_navigation)
             .child(
-                // Equal side slots centre the change arrows in the header.
-                // Right-anchor the controls and clip from the leading edge so a
-                // narrow pane hides lower-priority buttons instead of pushing
-                // the action menu / close button past the pane clip, where they
-                // still paint but can no longer be clicked.
+                // Keep change arrows centered when wide, and rely on priority
+                // overflow (`diff_toolbar_overflow`) instead of silent clipping
+                // when the diff pane narrows.
                 div()
-                    .when(has_change_navigation, |d| d.flex_1().flex_basis(px(0.0)))
-                    .min_w(px(0.0))
+                    .when(center_change_nav, |d| d.flex_1().flex_basis(px(0.0)))
+                    .when(!center_change_nav, |d| d.flex_none())
                     .flex()
                     .items_center()
                     .justify_end()
-                    .overflow_hidden()
                     .child(
                         controls
                             .flex_none()
@@ -2750,5 +2836,186 @@ impl DiffRenderer {
             .child(DiffTextSelectionTracker {
                 view: cx.entity().into(),
             })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DiffToolbarOverflowPlan {
+    overflow_content_mode: bool,
+    overflow_edit_annotate: bool,
+    overflow_view_toggle: bool,
+    fits_centered: bool,
+}
+
+impl DiffToolbarOverflowPlan {
+    fn has_overflow(self) -> bool {
+        self.overflow_content_mode || self.overflow_edit_annotate || self.overflow_view_toggle
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DiffToolbarSlots {
+    has_content_mode: bool,
+    has_edit_annotate: bool,
+    has_view_toggle: bool,
+    has_close: bool,
+    has_rendered_preview_toggle: bool,
+    has_load_remote_images: bool,
+}
+
+/// Priority-based toolbar overflow budget for the diff header bar.
+///
+/// Always keeps `DiffActionMenu` (cog), `Close`, rendered preview toggle
+/// (`Source | Preview`), and `"Load all images"` pinned inline; overflows
+/// lower-priority controls (`Full/Collapsed` -> `Edit/Blame` -> `Inline/Split`)
+/// into the `⋯` menu (`PopoverKind::DiffToolbarOverflow`) before any control
+/// can clip off the leading edge.
+fn diff_toolbar_overflow_plan(
+    pane_width: Pixels,
+    ui_scale_percent: u32,
+    slots: DiffToolbarSlots,
+) -> DiffToolbarOverflowPlan {
+    if pane_width <= px(0.0) {
+        return DiffToolbarOverflowPlan {
+            overflow_content_mode: false,
+            overflow_edit_annotate: false,
+            overflow_view_toggle: false,
+            fits_centered: true,
+        };
+    }
+
+    let scaled =
+        |design_px: f32| crate::ui_scale::design_px_from_percent(design_px, ui_scale_percent);
+    let pinned_w = scaled(24.0)
+        + if slots.has_close {
+            scaled(24.0)
+        } else {
+            px(0.0)
+        }
+        + if slots.has_rendered_preview_toggle {
+            scaled(116.0)
+        } else {
+            px(0.0)
+        }
+        + if slots.has_load_remote_images {
+            scaled(116.0)
+        } else {
+            px(0.0)
+        };
+    let content_mode_w = if slots.has_content_mode {
+        scaled(88.0)
+    } else {
+        px(0.0)
+    };
+    let edit_annotate_w = if slots.has_edit_annotate {
+        scaled(96.0)
+    } else {
+        px(0.0)
+    };
+    let view_toggle_w = if slots.has_view_toggle {
+        scaled(112.0)
+    } else {
+        px(0.0)
+    };
+    let overflow_btn_w = scaled(24.0);
+    let change_nav_w = if slots.has_view_toggle {
+        scaled(48.0)
+    } else {
+        px(0.0)
+    };
+    let title_min_w = scaled(48.0);
+    let available = (pane_width - title_min_w - change_nav_w).max(px(0.0));
+    let centered_half = ((pane_width - change_nav_w) * 0.5).max(px(0.0));
+
+    let total_all = pinned_w + content_mode_w + edit_annotate_w + view_toggle_w;
+    if total_all <= available {
+        return DiffToolbarOverflowPlan {
+            overflow_content_mode: false,
+            overflow_edit_annotate: false,
+            overflow_view_toggle: false,
+            fits_centered: total_all <= centered_half,
+        };
+    }
+
+    let mut overflow_content_mode = false;
+    let mut overflow_edit_annotate = false;
+    let mut overflow_view_toggle = false;
+    let mut used = total_all + overflow_btn_w;
+
+    if slots.has_content_mode && used > available {
+        overflow_content_mode = true;
+        used -= content_mode_w;
+    }
+    if slots.has_edit_annotate && used > available {
+        overflow_edit_annotate = true;
+        used -= edit_annotate_w;
+    }
+    if slots.has_view_toggle && used > available {
+        overflow_view_toggle = true;
+        used -= view_toggle_w;
+    }
+
+    DiffToolbarOverflowPlan {
+        overflow_content_mode,
+        overflow_edit_annotate,
+        overflow_view_toggle,
+        fits_centered: used <= centered_half,
+    }
+}
+
+#[cfg(test)]
+mod diff_toolbar_overflow_tests {
+    use super::*;
+
+    fn standard_slots() -> DiffToolbarSlots {
+        DiffToolbarSlots {
+            has_content_mode: true,
+            has_edit_annotate: true,
+            has_view_toggle: true,
+            has_close: true,
+            has_rendered_preview_toggle: false,
+            has_load_remote_images: false,
+        }
+    }
+
+    #[test]
+    fn wide_pane_keeps_all_diff_controls_inline_and_centered() {
+        let plan = diff_toolbar_overflow_plan(px(900.0), 100, standard_slots());
+        assert!(!plan.has_overflow());
+        assert!(plan.fits_centered);
+    }
+
+    #[test]
+    fn medium_pane_overflows_content_mode_first() {
+        let plan = diff_toolbar_overflow_plan(px(420.0), 100, standard_slots());
+        assert!(plan.overflow_content_mode);
+        assert!(!plan.overflow_edit_annotate);
+        assert!(!plan.overflow_view_toggle);
+    }
+
+    #[test]
+    fn narrow_pane_overflows_edit_annotate_and_view_toggle_by_priority() {
+        let mid_narrow = diff_toolbar_overflow_plan(px(300.0), 100, standard_slots());
+        assert!(mid_narrow.overflow_content_mode);
+        assert!(mid_narrow.overflow_edit_annotate);
+        assert!(!mid_narrow.overflow_view_toggle);
+
+        let very_narrow = diff_toolbar_overflow_plan(px(240.0), 100, standard_slots());
+        assert!(very_narrow.overflow_content_mode);
+        assert!(very_narrow.overflow_edit_annotate);
+        assert!(very_narrow.overflow_view_toggle);
+    }
+
+    #[test]
+    fn rendered_preview_and_remote_images_controls_reserve_pinned_budget() {
+        let mut slots = standard_slots();
+        slots.has_rendered_preview_toggle = true;
+        slots.has_load_remote_images = true;
+
+        let plan = diff_toolbar_overflow_plan(px(620.0), 100, slots);
+        assert!(
+            plan.overflow_content_mode,
+            "markdown/svg preview controls should trigger overflow before clipping"
+        );
     }
 }

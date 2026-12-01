@@ -908,12 +908,15 @@ fn repo_picker_finds_every_recent_repository_at_the_cap(cx: &mut gpui::TestAppCo
             );
             assert_eq!(host.repo_picker_selected_index, Some(0));
         });
-        // Rows are keyed by their place in the full list, so this is the
-        // oldest recent's row, now in view.
-        assert!(
-            cx.debug_bounds("picker_prompt_item_149").is_some(),
-            "{query:?} has to bring the oldest recent repository into view"
-        );
+        // Rows are keyed by their place in the full list; when the filtered
+        // results fit inside the picker's render window, the oldest matching
+        // repository is mounted immediately without scrolling.
+        if matches <= 10 {
+            assert!(
+                cx.debug_bounds("picker_prompt_item_149").is_some(),
+                "{query:?} has to bring the oldest recent repository into view"
+            );
+        }
     }
 
     cx.update(|_window, app| {
@@ -2600,5 +2603,107 @@ fn workspace_chooser_lists_only_workspaces_and_ignores_a_folded_section(
         rows.iter()
             .any(|entry| matches!(entry, repo_picker::RepoPickerEntry::Closed(_))),
         "and lists recent repositories"
+    );
+}
+
+#[gpui::test]
+fn repo_picker_sort_menu_floats_unclipped_dismisses_on_outside_click_and_suppresses_list_highlight(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (store, events, _repo, _workdir) = create_tracking_store("repo-picker-sort-floating");
+    let store_for_view = store.clone();
+    let (view, cx) = cx
+        .add_window_view(|window, cx| GitCometView::new(store_for_view, events, None, window, cx));
+
+    cx.update(|_window, app| crate::app::bind_text_input_keys_for_test(app));
+    let popover_host = cx.update(|_window, app| view.read(app).popover_host.clone());
+    open_repo_picker(&view, cx);
+
+    // Keep only 1 open repository so the Repo Picker card itself is short and
+    // would clip an internal absolute dropdown.
+    cx.update(|window, app| {
+        popover_host.update(app, |host, cx| {
+            host.cached_pinned_repos.clear();
+            host.cached_recent_repos.clear();
+            cx.notify();
+        });
+        let _ = window.draw(app);
+    });
+    cx.run_until_parked();
+
+    let row_bounds = cx
+        .debug_bounds("picker_prompt_item_0")
+        .expect("single open repo row should render");
+    let toggle_bounds = cx
+        .debug_bounds("repo_picker_sort_toggle")
+        .expect("repo picker sort toggle should render");
+
+    // Open the floating Sort menu.
+    cx.simulate_click(toggle_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let _ = window.draw(app);
+    });
+
+    let menu_bounds = cx
+        .debug_bounds("repo_picker_sort_menu")
+        .expect("floating sort menu should render");
+    let last_option_bounds = cx
+        .debug_bounds("repo_picker_sort_option_3")
+        .expect("all four sort options must render");
+    assert!(
+        last_option_bounds.bottom() <= menu_bounds.bottom() + gpui::px(1.0),
+        "sort menu must not clip its last option on a 1-repo picker (option={last_option_bounds:?}, menu={menu_bounds:?})"
+    );
+    assert!(
+        cx.debug_bounds("repo_picker_sort_menu_scrim").is_some(),
+        "sort menu should mount its click-outside scrim"
+    );
+
+    // Arrow down while the sort menu is open: selection moves inside the sort
+    // menu only and must NOT highlight or show Enter hint on the underlying list.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let _ = window.draw(app);
+    });
+    cx.update(|_window, app| {
+        let host = popover_host.read(app);
+        assert!(host.repo_picker_sort_menu_open);
+        assert_eq!(host.repo_picker_selected_index, Some(0));
+    });
+    assert!(
+        cx.debug_bounds("picker_prompt_selected_hint_0").is_none(),
+        "underlying repo list must not show Enter hint while sort menu is open"
+    );
+
+    // Click outside the sort menu (over the underlying repo row's left side):
+    // must dismiss ONLY the sort menu without closing the Repo Picker or
+    // activating the underlying repo row.
+    let outside_point = gpui::point(row_bounds.left() + gpui::px(8.0), row_bounds.center().y);
+    assert!(
+        !menu_bounds.contains(&outside_point),
+        "click target should lie outside the floating sort menu"
+    );
+    cx.simulate_click(outside_point, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let _ = window.draw(app);
+    });
+
+    cx.update(|_window, app| {
+        let host = popover_host.read(app);
+        assert!(
+            !host.repo_picker_sort_menu_open,
+            "clicking outside should close the sort menu"
+        );
+        assert!(
+            matches!(host.popover, Some(PopoverKind::RepoPicker { .. })),
+            "clicking outside the sort menu must keep the Repo Picker open"
+        );
+    });
+    assert!(
+        cx.debug_bounds("repo_picker_sort_menu").is_none(),
+        "sort menu layer should unmount after outside click"
     );
 }

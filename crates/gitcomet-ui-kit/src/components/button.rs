@@ -169,6 +169,7 @@ pub struct Button {
     rounding: ButtonRounding,
     borderless: bool,
     suppress_hover_border: bool,
+    suppress_shadow: bool,
     no_focus: bool,
     focus_handle: Option<FocusHandle>,
     start_slot: Option<ButtonSlot>,
@@ -197,6 +198,7 @@ impl Button {
             rounding: ButtonRounding::All,
             borderless: false,
             suppress_hover_border: false,
+            suppress_shadow: false,
             no_focus: false,
             focus_handle: None,
             start_slot: None,
@@ -275,6 +277,11 @@ impl Button {
 
     pub fn no_hover_border(mut self) -> Self {
         self.suppress_hover_border = true;
+        self
+    }
+
+    pub fn no_shadow(mut self) -> Self {
+        self.suppress_shadow = true;
         self
     }
 
@@ -397,6 +404,7 @@ impl Button {
             rounding,
             borderless,
             suppress_hover_border,
+            suppress_shadow,
             no_focus,
             focus_handle,
             start_slot,
@@ -662,12 +670,15 @@ impl Button {
                 d.rounded_tr(control_radius).rounded_br(control_radius)
             })
             .rounded_smoothing_ios()
-            .when(style == ButtonStyle::Accent && !disabled, |d| {
-                d.shadow(crate::elevation::elevation_shadows(
-                    theme,
-                    crate::elevation::ElevationLevel::Control,
-                ))
-            })
+            .when(
+                style == ButtonStyle::Accent && !disabled && !suppress_shadow,
+                |d| {
+                    d.shadow(crate::elevation::elevation_shadows(
+                        theme,
+                        crate::elevation::ElevationLevel::Control,
+                    ))
+                },
+            )
             .bg(bg)
             .text_size(ui_scale.ui_text(14.0))
             .font_weight(gpui::FontWeight::MEDIUM)

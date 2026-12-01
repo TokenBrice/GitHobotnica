@@ -7,8 +7,9 @@
 use super::{
     ConflictResolverViewMode, ContextMenuAction, ContextMenuItem, ContextMenuModel, DiffArea,
     InteractiveRebaseAction, Msg, PopoverHost, PopoverKind, PushRequest, Window,
-    action_bar_overflow, add_repo_menu, app_menu, branch_group, components,
-    context_menu_entry_action_at, push_request, repo_picker, resolve_checkout_file_path, session,
+    action_bar_overflow, add_repo_menu, app_menu, branch_group, commit_submit_menu, components,
+    context_menu_entry_action_at, diff_toolbar_overflow, push_request, repo_picker,
+    resolve_checkout_file_path, session,
 };
 use crate::view::WorktreePopoverKind;
 use crate::view::gitcomet_view_requests::{RootRequest, RootRequests as _};
@@ -110,6 +111,14 @@ impl PopoverHost {
             }
             ContextMenuAction::ActionBarOverflow(action) => {
                 action_bar_overflow::activate(self, action, window, cx);
+                return;
+            }
+            ContextMenuAction::CommitSubmitMenu(action) => {
+                commit_submit_menu::activate(self, action, window, cx);
+                return;
+            }
+            ContextMenuAction::DiffToolbarOverflow(action) => {
+                diff_toolbar_overflow::activate(self, action, window, cx);
                 return;
             }
             ContextMenuAction::ShowFileChangesAtCommit {

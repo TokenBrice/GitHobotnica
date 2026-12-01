@@ -473,8 +473,7 @@ impl DetailsPaneView {
         actions.child(all_button).into_any_element()
     }
 
-    /// The dashed card an empty section shows, in the style of the sidebar's
-    /// empty sections.
+    /// Calm tonal empty-state card for an empty status section.
     fn status_empty_card(
         theme: AppTheme,
         ui_scale: crate::ui_scale::UiScale,
@@ -486,11 +485,12 @@ impl DetailsPaneView {
                 .flex_col()
                 .gap_1()
                 .px_3()
-                .py_2()
+                .py_2p5()
+                .bg(theme.colors.surface.panel)
                 .border_1()
-                .border_dashed()
-                .border_color(theme.colors.stroke.default)
-                .rounded(px(6.0))
+                .border_color(theme.colors.stroke.hairline)
+                .rounded(ui_scale.px(theme.radii.panel))
+                .rounded_smoothing_ios()
                 .text_size(theme.ui_text(13.0))
                 .child(
                     div()
@@ -658,13 +658,20 @@ impl DetailsPaneView {
         let theme = v.theme;
         let state = v.state(section);
         let selected = state.selected;
-        let button = components::Button::new(
+        let mut button = components::Button::new(
             id,
             status_action_count_label(state.labels, "Stage", selected),
         )
         .style(components::ButtonStyle::Subtle)
-        .disabled(v.local_actions_in_flight)
-        .on_click(theme, cx, move |this, _e, _w, cx| {
+        .disabled(v.local_actions_in_flight);
+        if state.labels == StatusActionLabels::Compact {
+            button = button.start_slot(svg_icon(
+                "icons/plus.svg",
+                theme.colors.foreground.primary,
+                v.ui_scale.px(12.0),
+            ));
+        }
+        let mut button = button.on_click(theme, cx, move |this, _e, _w, cx| {
             let Some(repo_id) = this.active_repo_id() else {
                 return;
             };
@@ -685,6 +692,8 @@ impl DetailsPaneView {
                 cx,
             );
         });
+        button.style().text.font_features =
+            Some(gitcomet_ui_kit::font_preferences::ui_tabular_font_features());
         let button = match debug_selector {
             Some(selector) => button.debug_selector(move || selector.to_string()),
             None => button,
@@ -710,13 +719,20 @@ impl DetailsPaneView {
         let theme = v.theme;
         let state = v.state(section);
         let selected = state.selected;
-        components::Button::new(
+        let mut button = components::Button::new(
             id,
             status_action_count_label(state.labels, "Discard", selected),
         )
         .style(components::ButtonStyle::Subtle)
-        .disabled(v.local_actions_in_flight)
-        .on_click(theme, cx, move |this, e, window, cx| {
+        .disabled(v.local_actions_in_flight);
+        if state.labels == StatusActionLabels::Compact {
+            button = button.start_slot(svg_icon(
+                "icons/undo.svg",
+                theme.colors.status.danger.foreground,
+                v.ui_scale.px(12.0),
+            ));
+        }
+        let mut button = button.on_click(theme, cx, move |this, e, window, cx| {
             let Some(repo_id) = this.active_repo_id() else {
                 return;
             };
@@ -735,8 +751,10 @@ impl DetailsPaneView {
                 cx,
             );
             cx.notify();
-        })
-        .gitcomet_tooltip(
+        });
+        button.style().text.font_features =
+            Some(gitcomet_ui_kit::font_preferences::ui_tabular_font_features());
+        button.gitcomet_tooltip(
             theme,
             format!(
                 "Discard changes in {selected} selected {}",
@@ -845,13 +863,20 @@ impl DetailsPaneView {
     ) -> Stateful<Div> {
         let theme = v.theme;
         let selected_staged = v.staged.selected;
-        components::Button::new(
+        let mut button = components::Button::new(
             "unstage_selected",
             status_action_count_label(v.staged.labels, "Unstage", selected_staged),
         )
         .style(components::ButtonStyle::Subtle)
-        .disabled(v.local_actions_in_flight)
-        .on_click(theme, cx, |this, _e, _w, cx| {
+        .disabled(v.local_actions_in_flight);
+        if v.staged.labels == StatusActionLabels::Compact {
+            button = button.start_slot(svg_icon(
+                "icons/minus.svg",
+                theme.colors.foreground.primary,
+                v.ui_scale.px(12.0),
+            ));
+        }
+        let mut button = button.on_click(theme, cx, |this, _e, _w, cx| {
             let Some(repo_id) = this.active_repo_id() else {
                 return;
             };
@@ -868,16 +893,19 @@ impl DetailsPaneView {
                 paths,
             );
             cx.notify();
-        })
-        .debug_selector(|| "unstage_selected_button".to_string())
-        .gitcomet_tooltip(
-            theme,
-            format!(
-                "Unstage {selected_staged} selected {}",
-                status_action_file_count(selected_staged)
+        });
+        button.style().text.font_features =
+            Some(gitcomet_ui_kit::font_preferences::ui_tabular_font_features());
+        button
+            .debug_selector(|| "unstage_selected_button".to_string())
+            .gitcomet_tooltip(
+                theme,
+                format!(
+                    "Unstage {selected_staged} selected {}",
+                    status_action_file_count(selected_staged)
+                )
+                .into(),
             )
-            .into(),
-        )
     }
 
     // Layout: split heights, resize handles, and the sections column.

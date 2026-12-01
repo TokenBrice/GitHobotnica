@@ -8,6 +8,10 @@ use super::{control_height, split_button_divider_height};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SplitButtonStyle {
     Filled,
+    /// Primary solid accent CTA split button. Both halves should use
+    /// `ButtonStyle::Accent` so enabled, hover, pressed, and disabled fills
+    /// stay cohesive across the seam.
+    Accent,
     /// No fill and no outline at rest — the pair reads as two plain toolbar
     /// buttons, held together only by the divider between them, and lights up
     /// with the standard hover overlay.
@@ -38,6 +42,7 @@ pub struct SplitButton {
     left: AnyElement,
     right: AnyElement,
     style: SplitButtonStyle,
+    disabled: bool,
 }
 
 impl SplitButton {
@@ -76,8 +81,8 @@ impl SplitButton {
         render_menu: impl FnOnce(super::Button, &mut gpui::Context<V>) -> M,
     ) -> Self {
         Self::new(
-            render_main(main.rounded_left().no_hover_border(), cx),
-            render_menu(menu.rounded_right().no_hover_border(), cx),
+            render_main(main.rounded_left().no_hover_border().no_shadow(), cx),
+            render_menu(menu.rounded_right().no_hover_border().no_shadow(), cx),
         )
     }
 
@@ -86,6 +91,7 @@ impl SplitButton {
             left: left.into_any_element(),
             right: right.into_any_element(),
             style: SplitButtonStyle::Filled,
+            disabled: false,
         }
     }
 
@@ -94,12 +100,18 @@ impl SplitButton {
         self
     }
 
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     pub fn render(self, theme: AppTheme, ui_scale: impl Into<UiScale>) -> Div {
         let ui_scale = ui_scale.into().with_appearance(theme.metrics);
         let borderless = self.style == SplitButtonStyle::Borderless;
+        let accent = self.style == SplitButtonStyle::Accent;
         let bg = match self.style {
             SplitButtonStyle::Filled => theme.colors.surface.raised,
-            SplitButtonStyle::Borderless => gpui::rgba(0x00000000),
+            SplitButtonStyle::Accent | SplitButtonStyle::Borderless => gpui::rgba(0x00000000),
         };
         // Without a frame around it the divider is the only thing left holding
         // the pair together, so it stays — just quieter than a real border.
@@ -110,6 +122,21 @@ impl SplitButton {
             )
         } else {
             filled_action_frame_border(theme)
+        };
+        // Composite the accent seam over `accent.solid` (and dim uniformly when
+        // disabled) so it never blends translucent `on_solid` over transparent
+        // `0x00000000` into a dark slit.
+        let accent_seam_color = {
+            let base = crate::theme::composite_over(
+                theme.colors.accent.solid,
+                with_alpha(theme.colors.accent.on_solid, 0.24),
+            );
+            if self.disabled {
+                let interaction = super::InteractionStyle::accent(theme).dim_when_disabled(true);
+                interaction.color(base, super::InteractionState::default().disabled(true))
+            } else {
+                base
+            }
         };
 
         let control_radius = ui_scale.px(theme.radii.control);
@@ -125,20 +152,32 @@ impl SplitButton {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .h_full()
                     .flex()
                     .items_center()
                     .child(self.left),
             )
             // A short centered tick separating the two halves cleanly without
-            // stacking a full-height rule against the outer frame.
+            // stacking a full-height rule against the outer frame. For Accent,
+            // paint a subtle seam border on the right half so enabled and
+            // disabled fills stay continuous with zero transparent gap.
+            .when(!accent, |el| {
+                el.child(
+                    div()
+                        .h(split_button_divider_height(ui_scale))
+                        .w(px(1.0))
+                        .bg(divider_color),
+                )
+            })
             .child(
                 div()
-                    .h(split_button_divider_height(ui_scale))
-                    .w(px(1.0))
-                    .bg(divider_color),
-            )
-            .child(div().h_full().flex().items_center().child(self.right));
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .when(accent, |el| el.border_l_1().border_color(accent_seam_color))
+                    .child(self.right),
+            );
 
         let outer = div()
             .flex()
@@ -152,6 +191,15 @@ impl SplitButton {
             // here would light the whole pair up when only one half is under
             // the cursor.
             outer.child(inner)
+        } else if accent {
+            outer
+                .when(!self.disabled, |el| {
+                    el.shadow(crate::elevation::elevation_shadows(
+                        theme,
+                        crate::elevation::ElevationLevel::Control,
+                    ))
+                })
+                .child(inner)
         } else {
             // Single outer frame; the inner halves suppress hover borders so
             // hovering a half never produces double-nested borders.

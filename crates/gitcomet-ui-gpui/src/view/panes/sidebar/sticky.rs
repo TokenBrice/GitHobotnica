@@ -256,6 +256,18 @@ impl SidebarPaneView {
         tip
     }
 
+    pub(in crate::view) fn sticky_section_has_eligible_ancestors(
+        &self,
+        section: BranchSection,
+    ) -> bool {
+        self.sticky_context.as_ref().is_some_and(|context| {
+            context
+                .eligible_rows
+                .iter()
+                .any(|ix| sidebar_sticky::owning_section(&context.rows[*ix]) == Some(section))
+        })
+    }
+
     pub(super) fn update_sticky_context(&mut self, presentation: &SidebarPresentation) {
         // A selected pin can disappear after unpinning, collapsing or filtering.
         // Reconcile once per presentation change, not on every scroll frame.
@@ -872,11 +884,7 @@ impl StickyRows {
                     .child(element);
                 if compact
                     && let BranchSidebarRow::SectionHeader { section, .. } = &presentation.rows[ix]
-                    && this.sticky_context.as_ref().is_some_and(|context| {
-                        context.eligible_rows.iter().any(|ix| {
-                            sidebar_sticky::owning_section(&context.rows[*ix]) == Some(*section)
-                        })
-                    })
+                    && this.sticky_section_has_eligible_ancestors(*section)
                     && let Some(repo_id) = this.active_repo_id()
                 {
                     let section = *section;

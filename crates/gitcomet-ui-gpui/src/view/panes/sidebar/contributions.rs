@@ -147,23 +147,42 @@ impl SidebarPaneView {
         collapsed: bool,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        let theme = AppTheme::current(cx);
+        let ui_scale_percent = crate::ui_scale::current(cx).percent;
+        let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
+        let header_fg = crate::theme::readable_on(
+            theme.colors.foreground.secondary,
+            theme.colors.surface.chrome,
+            crate::theme::WCAG_AA_TEXT,
+        );
+        let mut label = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .text_size(theme.ui_text(11.0))
+            .line_clamp(1)
+            .whitespace_nowrap()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(header_fg)
+            .child(title.as_ref().to_ascii_uppercase());
+        label.style().text.letter_spacing = Some(scaled_px(0.6));
         div()
             .id(("sidebar_contribution_header", section))
             .h(crate::view::rows::sidebar::sidebar_list_row_height(
-                AppTheme::current(cx),
-                crate::ui_scale::current(cx).percent,
+                theme,
+                ui_scale_percent,
             ))
             .px_2()
             .flex()
             .items_center()
             .gap_2()
-            // Sized like the built-in section headers and rows.
-            .text_size(AppTheme::current(cx).ui_text(14.0))
-            .font_weight(gpui::FontWeight::MEDIUM)
+            // Match built-in sidebar section headers (11px uppercase tracked semibold).
+            .text_size(theme.ui_text(11.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(header_fg)
             .child(if collapsed { "▸" } else { "▾" })
-            .child(title)
+            .child(label)
             .control_interaction(
-                controls::InteractionStyle::new(AppTheme::current(cx)),
+                controls::InteractionStyle::new(theme),
                 controls::InteractionState::default(),
             )
             .on_activate(

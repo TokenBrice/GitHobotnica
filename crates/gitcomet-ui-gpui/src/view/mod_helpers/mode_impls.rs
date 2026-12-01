@@ -316,6 +316,9 @@ pub(crate) enum PopoverKind {
     PreviousCommitMessagesMenu {
         repo_id: RepoId,
     },
+    CommitSubmitMenu {
+        repo_id: RepoId,
+    },
     RepoTabMenu {
         repo_id: RepoId,
     },
@@ -342,6 +345,12 @@ pub(crate) enum PopoverKind {
         context: TerminalMenuContext,
     },
     DiffActionMenu,
+    DiffToolbarOverflow {
+        include_content_mode: bool,
+        include_edit: bool,
+        include_annotate: bool,
+        include_view_toggle: bool,
+    },
     MergetoolSettingsMenu,
     DiffHunkMenu {
         repo_id: RepoId,

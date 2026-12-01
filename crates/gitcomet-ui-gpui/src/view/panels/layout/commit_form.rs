@@ -86,13 +86,25 @@ impl DetailsPaneView {
     }
 
     fn submit_commit(&mut self, push_after_commit: bool, cx: &mut gpui::Context<Self>) -> bool {
+        self.submit_commit_with_options(push_after_commit, None, cx)
+    }
+
+    pub(in crate::view) fn submit_commit_with_options(
+        &mut self,
+        push_after_commit: bool,
+        skip_hooks_override: Option<bool>,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
         let Some(repo_id) = self.active_repo_id() else {
             return false;
         };
         let message = self
             .commit_message_input
             .read_with(cx, |input, _| input.text().to_string());
-        let options = self.commit_options(push_after_commit);
+        let mut options = self.commit_options(push_after_commit);
+        if let Some(skip_hooks) = skip_hooks_override {
+            options.skip_hooks = skip_hooks;
+        }
         if !self.can_submit_commit(&message) {
             return false;
         }
@@ -110,6 +122,17 @@ impl DetailsPaneView {
             .dispatch(options.msg(repo_id, message.trim().to_string()));
         cx.notify();
         true
+    }
+
+    pub(in crate::view) fn commit_submit_menu_state(&self, cx: &App) -> (bool, bool, bool) {
+        let message = self
+            .commit_message_input
+            .read_with(cx, |input, _| input.text().to_string());
+        (
+            self.commit_amend_enabled,
+            self.commit_skip_hooks_enabled,
+            self.can_submit_commit(&message),
+        )
     }
 
     fn commit_options(&self, push_after: bool) -> CommitOptions {
@@ -152,15 +175,29 @@ impl DetailsPaneView {
         let commit_message_text = self.commit_message_input.read(cx).text().to_string();
         let can_submit_commit = self.can_submit_commit(&commit_message_text);
         let repo_key = self.active_repo_id().map(|id| id.0).unwrap_or(0);
-        let icon_color = theme.colors.accent.foreground;
-        let icon = |path: &'static str| svg_icon(path, icon_color, scaled_px(14.0));
-        let spinner = |id: (&'static str, u64)| {
-            components::ButtonSlot::spinner(id, icon_color, scaled_px(14.0))
+        let subject_len = commit_message_text
+            .lines()
+            .next()
+            .map_or(0, |line| line.chars().count());
+        let subject_counter_color = {
+            let raw = if subject_len > 72 {
+                theme.colors.status.danger.foreground
+            } else if subject_len > 50 {
+                theme.colors.status.warning.foreground
+            } else {
+                theme.colors.foreground.secondary
+            };
+            crate::theme::readable_on(raw, theme.colors.surface.canvas, crate::theme::WCAG_AA_TEXT)
         };
+        let accent_icon_color = theme.colors.accent.on_solid;
         let options = self.commit_options(false);
         let amend = options.amend;
         let (commit_label, commit_tooltip) = options.button_text();
-        let (push_label, push_tooltip) = self.commit_options(true).button_text();
+        let commit_menu_invoker: SharedString = "commit_submit_menu".into();
+        let commit_menu_active = self
+            .active_context_menu_invoker
+            .as_ref()
+            .is_some_and(|id| id.as_ref() == commit_menu_invoker.as_ref());
         let previous_messages_invoker: SharedString = "previous_commit_messages".into();
         let previous_messages_active = self
             .active_context_menu_invoker
@@ -177,131 +214,101 @@ impl DetailsPaneView {
             .w_full()
             .min_w(px(0.0))
             .child(self.commit_message_input.clone());
-        let start_slot =
-            |id: &'static str, icon_selector: &'static str| -> components::ButtonSlot {
-                if commit_in_flight {
-                    spinner((id, repo_key))
-                } else {
-                    icon("icons/check.svg")
-                        .debug_selector(move || icon_selector.to_string())
-                        .into()
-                }
-            };
-        let commit = components::Button::new("commit", commit_label)
-            .start_slot(start_slot("commit_spinner", "commit_button_icon"))
-            .style(components::ButtonStyle::Subtle)
-            .disabled(!can_submit_commit)
-            .on_click(theme, cx, |this, _e, _w, cx| {
-                let _ = this.submit_commit(false, cx);
-            })
-            .debug_selector(|| "commit_button".to_string())
-            .gitcomet_tooltip_keyed(
-                theme,
-                commit_tooltip.into(),
-                vec![components::secondary_shortcut("Enter").into()],
-            );
-        let commit_and_push = components::Button::new("commit_and_push", push_label)
-            .start_slot(start_slot(
-                "commit_push_spinner",
-                "commit_and_push_button_icon",
-            ))
-            .style(components::ButtonStyle::Subtle)
-            .disabled(!can_submit_commit)
-            .on_click(theme, cx, |this, _e, _w, cx| {
-                let _ = this.submit_commit(true, cx);
-            })
-            .debug_selector(|| "commit_and_push_button".to_string())
-            .gitcomet_tooltip_keyed(
-                theme,
-                push_tooltip.into(),
-                vec![components::secondary_shortcut("Shift+Enter").into()],
-            );
-        // The frame and raised fill the old split Commit button used.
-        let framed = |frame_selector: &'static str, button: gpui::Stateful<gpui::Div>| {
-            components::filled_action_frame(
-                theme,
-                crate::ui_scale::UiScale::from_percent(ui_scale_percent)
-                    .with_appearance(theme.metrics),
+        let commit_start_slot: components::ButtonSlot = if commit_in_flight {
+            components::ButtonSlot::spinner(
+                ("commit_spinner", repo_key),
+                accent_icon_color,
+                scaled_px(14.0),
             )
-            .flex_1()
-            .debug_selector(move || frame_selector.to_string())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h_full()
-                    .w_full()
-                    .rounded(px(theme.radii.control))
-                    .bg(theme.colors.surface.raised)
-                    .overflow_hidden()
-                    // The whole frame is the click target, not just the label.
-                    .child(button.flex_1()),
+        } else {
+            svg_icon("icons/check.svg", accent_icon_color, scaled_px(14.0))
+                .debug_selector(|| "commit_button_icon".to_string())
+                .into()
+        };
+        let commit_main = components::Button::new("commit", commit_label)
+            .start_slot(commit_start_slot)
+            .style(components::ButtonStyle::Accent)
+            .disabled(!can_submit_commit)
+            .truncate_label();
+        let commit_menu = components::Button::new("commit_submit_menu", "")
+            .start_slot(
+                svg_icon("icons/chevron_down.svg", accent_icon_color, scaled_px(12.0))
+                    .debug_selector(|| "commit_submit_menu_icon".to_string()),
             )
-        };
-        let checkbox = |id: &'static str, label: &'static str, on: bool| {
-            div()
-                .id(id)
-                .debug_selector(move || id.to_string())
-                .flex()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .child(
-                    div()
-                        .size(scaled_px(14.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(theme.radii.control.min(4.0)))
-                        .border_1()
-                        .border_color(if on {
-                            theme.colors.accent.foreground
-                        } else {
-                            theme.colors.stroke.default
-                        })
-                        .when(on, |d| d.bg(theme.colors.accent.foreground))
-                        .when(on, |d| {
-                            d.child(svg_icon(
-                                "icons/check.svg",
-                                theme.colors.surface.canvas,
-                                scaled_px(10.0),
-                            ))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(theme.ui_text(13.0))
-                        .text_color(theme.colors.foreground.primary)
-                        .child(label),
-                )
-        };
-        let amend_toggle = checkbox("commit_amend_toggle", "Amend previous commit", amend)
-            .on_activate(
-                false,
-                components::ControlActivation::Action,
-                cx.listener(|this, e: &ClickEvent, _w, cx| {
-                    if e.standard_click() {
-                        this.toggle_commit_amend(cx);
-                    }
-                }),
-            );
+            .style(components::ButtonStyle::Accent)
+            .open(commit_menu_active)
+            .disabled(!can_submit_commit);
+        let commit_submit_split = components::SplitButton::from_buttons(
+            commit_main,
+            commit_menu,
+            cx,
+            |button, cx| {
+                button
+                    .on_click(theme, cx, |this, _e, _w, cx| {
+                        let _ = this.submit_commit(false, cx);
+                    })
+                    .flex_1()
+                    .debug_selector(|| "commit_button".to_string())
+                    .gitcomet_tooltip_keyed(
+                        theme,
+                        commit_tooltip.into(),
+                        vec![components::secondary_shortcut("Enter").into()],
+                    )
+            },
+            |button, cx| {
+                let invoker = commit_menu_invoker.clone();
+                button
+                    .on_click_with_bounds(theme, cx, move |this, _e, bounds, window, cx| {
+                        let Some(repo_id) = this.active_repo_id() else {
+                            return;
+                        };
+                        this.open_popover_at(
+                            PopoverKind::CommitSubmitMenu { repo_id }.invoked_by(invoker.clone()),
+                            bounds.bottom_left(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .debug_selector(|| "commit_submit_menu_button".to_string())
+                    .gitcomet_tooltip(theme, "More commit actions…".into())
+            },
+        )
+        .style(components::SplitButtonStyle::Accent)
+        .disabled(!can_submit_commit)
+        .render(theme, ui_scale_percent)
+        .w_full()
+        .debug_selector(|| "commit_submit_button".to_string());
+
+        let amend_toggle = components::Checkbox::new("commit_amend_toggle", amend)
+            .label("Amend previous commit")
+            .on_toggle(theme, cx, |this, _next, _w, cx| {
+                this.toggle_commit_amend(cx);
+            });
         let skip_hooks_toggle =
-            checkbox("commit_skip_hooks_toggle", "Skip hooks", options.skip_hooks)
-                .on_activate(
-                    false,
-                    components::ControlActivation::Action,
-                    cx.listener(|this, e: &ClickEvent, _w, cx| {
-                        if e.standard_click() {
-                            this.toggle_commit_skip_hooks(cx);
-                        }
-                    }),
-                )
+            components::Checkbox::new("commit_skip_hooks_toggle", options.skip_hooks)
+                .label("Skip hooks")
+                .on_toggle(theme, cx, |this, _next, _w, cx| {
+                    this.toggle_commit_skip_hooks(cx);
+                })
                 .gitcomet_tooltip(
                     theme,
                     "Skip the pre-commit, commit-msg and pre-push hooks until this window closes"
                         .into(),
                 );
+        let subject_counter = div()
+            .id("commit_subject_counter")
+            .debug_selector(|| "commit_subject_counter".to_string())
+            .flex_none()
+            .text_size(theme.ui_text(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .font_features(gitcomet_ui_kit::font_preferences::ui_tabular_font_features())
+            .text_color(subject_counter_color)
+            .gitcomet_tooltip(
+                theme,
+                format!("Subject line length ({subject_len} chars — recommended ≤ 50, max 72)")
+                    .into(),
+            )
+            .child(format!("{subject_len}/72"));
         let previous_messages_menu = components::Button::new("previous_commit_messages", "")
             .start_slot(
                 svg_icon(
@@ -337,18 +344,8 @@ impl DetailsPaneView {
             .border_1()
             .border_color(theme.colors.stroke.default)
             .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
             .overflow_hidden()
-            .child(
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
-                    .text_size(theme.ui_text(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.colors.foreground.primary)
-                    .child("Commit Message"),
-            )
             .child(div().px_3().py_2().child(commit_message));
         div()
             .flex()
@@ -366,7 +363,7 @@ impl DetailsPaneView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_x_3()
+                            .gap_x_2()
                             .gap_y_1()
                             .child(amend_toggle)
                             .child(skip_hooks_toggle),
@@ -376,17 +373,11 @@ impl DetailsPaneView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(subject_counter)
                             .children(self.extension_commit_items.iter().cloned())
                             .child(previous_messages_menu),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(framed("commit_button_frame", commit))
-                    .child(framed("commit_and_push_button_frame", commit_and_push)),
-            )
+            .child(commit_submit_split)
     }
 }

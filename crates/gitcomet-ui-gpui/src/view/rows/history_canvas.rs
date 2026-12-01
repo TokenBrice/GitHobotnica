@@ -23,7 +23,7 @@ const HISTORY_TAG_CHIP_COMFORTABLE_PADDING_X_PX: f32 = 8.0;
 const HISTORY_TAG_CHIP_GAP_PX: f32 = 4.0;
 const HISTORY_BRANCH_CHIP_ICON_PX: f32 = 11.0;
 const HISTORY_BRANCH_CHIP_COMBINED_ICON_PX: f32 = 16.0;
-const HISTORY_BRANCH_CHIP_TEXT_ICON_GAP_PX: f32 = 3.0;
+const HISTORY_BRANCH_CHIP_TEXT_ICON_GAP_PX: f32 = 4.0;
 const HISTORY_BRANCH_CHIP_ICON_GAP_PX: f32 = 2.0;
 const HISTORY_REF_CONNECTOR_DOT_PX: f32 = 1.5;
 const HISTORY_REF_CONNECTOR_PITCH_PX: f32 = 4.0;
@@ -615,7 +615,7 @@ fn history_chip_visual(
     let active = row.refs_active() || selected;
     let bg = crate::theme::composite_over(
         row.background,
-        with_alpha(row.lane, if active { 1.0 } else { 0.12 }),
+        with_alpha(row.lane, if active { 1.0 } else { 0.16 }),
     );
     let text = readable_chip_foreground(theme, bg, row.lane);
     HistoryChipVisual {
@@ -624,7 +624,7 @@ fn history_chip_visual(
         } else if selected {
             readable_chip_foreground(theme, bg, theme.colors.foreground.emphasis)
         } else {
-            crate::theme::composite_over(row.background, with_alpha(row.lane, 0.65))
+            crate::theme::composite_over(row.background, with_alpha(row.lane, 0.35))
         },
         bg,
         text,

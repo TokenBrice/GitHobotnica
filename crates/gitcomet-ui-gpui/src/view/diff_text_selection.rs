@@ -62,7 +62,7 @@ impl gpui::UniformListDecoration for DiffTextEmptySpaceDecoration {
         item_height: Pixels,
         item_count: usize,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let trailing_height = diff_text_trailing_space_height(
             bounds.size.height,
@@ -70,22 +70,177 @@ impl gpui::UniformListDecoration for DiffTextEmptySpaceDecoration {
             item_height,
             item_count,
         );
-        if trailing_height <= px(0.0) {
+        let sticky_header = self.view.update(cx, |this, cx| {
+            this.sticky_patch_file_header_overlay(
+                self.region,
+                bounds,
+                scroll_offset,
+                item_height,
+                item_count,
+                cx,
+            )
+        });
+        if trailing_height <= px(0.0) && sticky_header.is_none() {
             return div().into_any_element();
         }
 
         div()
             .relative()
             .size_full()
-            .child(
-                diff_text_empty_space_surface(self.view.clone(), self.region)
-                    .absolute()
-                    .left(-scroll_offset.x)
-                    .top(item_height * item_count)
-                    .w(bounds.size.width)
-                    .h(trailing_height),
-            )
+            .when(trailing_height > px(0.0), |el| {
+                el.child(
+                    diff_text_empty_space_surface(self.view.clone(), self.region)
+                        .absolute()
+                        .left(-scroll_offset.x)
+                        .top(item_height * item_count)
+                        .w(bounds.size.width)
+                        .h(trailing_height),
+                )
+            })
+            .children(sticky_header)
             .into_any_element()
+    }
+}
+
+impl DiffRenderer {
+    fn patch_row_src_ix_for_visible_ix(&self, visible_ix: usize) -> Option<usize> {
+        let mapped_ix = self.diff_mapped_ix_for_visible_ix(visible_ix)?;
+        match self.diff_view {
+            DiffViewMode::Inline => Some(mapped_ix),
+            DiffViewMode::Split => match self.patch_diff_split_row(mapped_ix)? {
+                PatchSplitRow::Raw { src_ix, .. } => Some(src_ix),
+                PatchSplitRow::Aligned {
+                    old_src_ix,
+                    new_src_ix,
+                    ..
+                } => old_src_ix.or(new_src_ix),
+            },
+        }
+    }
+
+    pub(in crate::view) fn sticky_patch_file_header_overlay(
+        &self,
+        region: DiffTextRegion,
+        bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        item_count: usize,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.is_file_diff_view_active()
+            || self.is_file_preview_active()
+            || self.diff_file_header_src_indices.len() < 2
+            || item_count == 0
+            || item_height <= px(0.0)
+        {
+            return None;
+        }
+        let scrolled = -scroll_offset.y;
+        if scrolled <= px(0.0) {
+            return None;
+        }
+
+        let first_visible =
+            ((scrolled / item_height).floor() as usize).min(item_count.saturating_sub(1));
+        let first_src_ix = self.patch_row_src_ix_for_visible_ix(first_visible)?;
+        let after = self
+            .diff_file_header_src_indices
+            .partition_point(|&header_src_ix| header_src_ix <= first_src_ix);
+        let active_header_src_ix = after
+            .checked_sub(1)
+            .map(|ix| self.diff_file_header_src_indices[ix])?;
+        let next_header_src_ix = self.diff_file_header_src_indices.get(after).copied();
+
+        let theme = self.theme;
+        let ui_scale_percent = crate::ui_scale::UiScale::current(cx).percent();
+        let header_h =
+            crate::view::panes::diff::helpers::presentation::diff_file_header_height_for_ui_scale(
+                theme,
+                ui_scale_percent,
+            );
+
+        // Smooth push-up when the next file header approaches the top edge.
+        let mut top = scrolled;
+        if let Some(next_src) = next_header_src_ix {
+            let max_lookahead = ((header_h / item_height).ceil() as usize).clamp(1, 3);
+            for offset in 1..=max_lookahead {
+                let candidate_visible = first_visible.saturating_add(offset);
+                if candidate_visible >= item_count {
+                    break;
+                }
+                if self.patch_row_src_ix_for_visible_ix(candidate_visible) == Some(next_src) {
+                    let next_top = item_height * candidate_visible as f32 - scrolled;
+                    if next_top < header_h {
+                        top -= header_h - next_top;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let file_label = self
+            .diff_header_display_cache
+            .get(&active_header_src_ix)
+            .cloned()
+            .or_else(|| {
+                self.patch_diff_row(active_header_src_ix)
+                    .map(|line| SharedString::from(line.text.as_ref().to_string()))
+            })?;
+        let file_stat = self
+            .diff_file_stats
+            .get(active_header_src_ix)
+            .copied()
+            .flatten();
+        let region_tag = match region {
+            DiffTextRegion::Inline => "inline",
+            DiffTextRegion::SplitLeft => "split_left",
+            DiffTextRegion::SplitRight => "split_right",
+        };
+        let selector = format!("diff_sticky_file_header_{region_tag}");
+        let file_label_for_selector = file_label.clone();
+
+        Some(
+            div()
+                .id(("diff_sticky_file_header", usize::from(region.order())))
+                .debug_selector(move || selector.clone())
+                .absolute()
+                .left(-scroll_offset.x)
+                .top(top)
+                .w(bounds.size.width)
+                .h(header_h)
+                .block_mouse_except_scroll()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .bg(crate::theme::content_header_bg(theme))
+                .border_b_1()
+                .border_color(theme.colors.stroke.default)
+                .shadow(gitcomet_ui_kit::elevation::elevation_shadows(
+                    theme,
+                    gitcomet_ui_kit::elevation::ElevationLevel::Control,
+                ))
+                .text_size(theme.ui_text(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.colors.foreground.primary)
+                .child(
+                    div()
+                        .debug_selector(move || {
+                            format!("diff_sticky_file_header_label_{file_label_for_selector}")
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .line_clamp(1)
+                        .whitespace_nowrap()
+                        .child(file_label),
+                )
+                .when(file_stat.is_some_and(|(a, r)| a > 0 || r > 0), |el| {
+                    let (a, r) = file_stat.unwrap_or_default();
+                    el.child(components::diff_stat(theme, ui_scale_percent, a, r))
+                })
+                .into_any_element(),
+        )
     }
 }
 

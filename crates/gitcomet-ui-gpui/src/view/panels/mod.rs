@@ -53,6 +53,21 @@ pub(in crate::view) enum ActionBarOverflowAction {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+pub(in crate::view) enum CommitSubmitMenuAction {
+    Push,
+    WithoutHooks,
+    PushWithoutHooks,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::view) enum DiffToolbarOverflowAction {
+    SetDiffView(DiffViewMode),
+    SetDiffContentMode(DiffContentMode),
+    ToggleEdit,
+    ToggleAnnotate,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::view) enum AddRepoMenuAction {
     Open,
     Clone,
@@ -142,6 +157,8 @@ pub(in crate::view) enum ContextMenuAction {
     AppMenu(AppMenuAction),
     AddRepoMenu(AddRepoMenuAction),
     ActionBarOverflow(ActionBarOverflowAction),
+    CommitSubmitMenu(CommitSubmitMenuAction),
+    DiffToolbarOverflow(DiffToolbarOverflowAction),
     SelectDiff {
         repo_id: RepoId,
         target: DiffTarget,

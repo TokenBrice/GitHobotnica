@@ -63,6 +63,33 @@ struct SidebarRowContext {
     /// never in the collapsed rail's popover, which has no room for it.
     focus_eyes: bool,
     content_inset: f32,
+    section_counts: SidebarSectionCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SectionCount {
+    visible: usize,
+    total: usize,
+}
+
+impl SectionCount {
+    fn label(self, filtering: bool) -> String {
+        if filtering {
+            format!("{}/{}", self.visible, self.total)
+        } else {
+            self.total.to_string()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SidebarSectionCounts {
+    local_branches: Option<SectionCount>,
+    remote_branches: Option<SectionCount>,
+    worktrees: Option<SectionCount>,
+    submodules: Option<SectionCount>,
+    stashes: Option<SectionCount>,
+    tags: Option<SectionCount>,
 }
 
 /// What a row's eye shows.
@@ -98,6 +125,144 @@ impl SidebarRowContext {
             .active_repo()
             .map(|repo| repo.history_state.history_focus.clone())
             .unwrap_or_default();
+        let search = &presentation.search;
+        let filtering = !search.matcher.is_empty();
+        let regex_invalid = search.matcher.regex_error().is_some();
+        let section_counts = this.active_repo().map_or_default(|repo| {
+            let head = match &repo.head_branch {
+                Loadable::Ready(head) => Some(head.as_str()),
+                _ => None,
+            };
+            let local_branches = match &repo.branches {
+                Loadable::Ready(items) => {
+                    let mut total = 0usize;
+                    let mut visible = 0usize;
+                    for branch in items.iter() {
+                        if repo.annex_refs_hidden
+                            && head != Some(branch.name.as_str())
+                            && gitcomet_core::annex::is_annex_ref(&branch.name)
+                        {
+                            continue;
+                        }
+                        total += 1;
+                        if !filtering || (!regex_invalid && search.matches_ref(&branch.name)) {
+                            visible += 1;
+                        }
+                    }
+                    Some(SectionCount { visible, total })
+                }
+                _ => None,
+            };
+            let remote_branches = match &repo.remote_branches {
+                Loadable::Ready(items) => {
+                    let mut total = 0usize;
+                    let mut visible = 0usize;
+                    for branch in items.iter() {
+                        if repo.annex_refs_hidden
+                            && gitcomet_core::annex::is_annex_ref(&branch.name)
+                        {
+                            continue;
+                        }
+                        total += 1;
+                        if !filtering
+                            || (!regex_invalid
+                                && search.matches_remote(&branch.remote, &branch.name))
+                        {
+                            visible += 1;
+                        }
+                    }
+                    Some(SectionCount { visible, total })
+                }
+                _ => None,
+            };
+            let worktrees = match &repo.worktrees {
+                Loadable::Ready(items) => {
+                    let total = items.len();
+                    let visible = if !filtering {
+                        total
+                    } else if regex_invalid {
+                        0
+                    } else {
+                        items
+                            .iter()
+                            .filter(|wt| {
+                                search.matcher.is_match(&wt.path.to_string_lossy())
+                                    || wt
+                                        .branch
+                                        .as_deref()
+                                        .is_some_and(|b| search.matcher.is_match(b))
+                            })
+                            .count()
+                    };
+                    Some(SectionCount { visible, total })
+                }
+                _ => None,
+            };
+            let submodules = match &repo.submodules {
+                Loadable::Ready(items) => {
+                    let total = items.len();
+                    let visible = if !filtering {
+                        total
+                    } else if regex_invalid {
+                        0
+                    } else {
+                        items
+                            .iter()
+                            .filter(|sm| search.matcher.is_match(&sm.path.to_string_lossy()))
+                            .count()
+                    };
+                    Some(SectionCount { visible, total })
+                }
+                _ => None,
+            };
+            let stashes = match &repo.stashes {
+                Loadable::Ready(items) => {
+                    let total = items.len();
+                    let visible = if !filtering {
+                        total
+                    } else if regex_invalid {
+                        0
+                    } else {
+                        items
+                            .iter()
+                            .filter(|stash| {
+                                search.matcher.is_match(&format!(
+                                    "stash@{{{}}}: {}",
+                                    stash.index, stash.message
+                                ))
+                            })
+                            .count()
+                    };
+                    Some(SectionCount { visible, total })
+                }
+                _ => None,
+            };
+            let tags = match &repo.tags {
+                Loadable::Ready(items) => {
+                    let total = items.len();
+                    let visible = if !filtering {
+                        total
+                    } else if regex_invalid {
+                        0
+                    } else {
+                        items
+                            .iter()
+                            .filter(|tag| search.matcher.is_match(&tag.name))
+                            .count()
+                    };
+                    Some(SectionCount { visible, total })
+                }
+                _ => None,
+            };
+            SidebarSectionCounts {
+                local_branches,
+                remote_branches,
+                worktrees,
+                submodules,
+                stashes,
+                tags,
+            }
+        });
         Self {
             repo_id,
             surface,
@@ -133,6 +298,7 @@ impl SidebarRowContext {
             } else {
                 components::ROW_HIGHLIGHT_INSET_PX
             },
+            section_counts,
         }
     }
 
@@ -299,29 +465,101 @@ impl SidebarRowContext {
         }
     }
 
-    /// A small dashed card around the message (and optional action) an empty
-    /// or unloaded section shows.
+    /// Quiet uppercase/tracked 11px section header color with guaranteed
+    /// WCAG AA contrast on both the header's own surface and `surface.chrome`.
+    fn section_header_text_color(&self, row_surface: gpui::Rgba) -> gpui::Rgba {
+        let on_row = crate::theme::readable_on(
+            self.theme.colors.foreground.secondary,
+            row_surface,
+            crate::theme::WCAG_AA_TEXT,
+        );
+        crate::theme::readable_on(
+            on_row,
+            self.theme.colors.surface.chrome,
+            crate::theme::WCAG_AA_TEXT,
+        )
+    }
+
+    fn section_header_label(&self, label: &str, row_surface: gpui::Rgba) -> gpui::Div {
+        let mut el = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .text_size(self.theme.ui_text(11.0))
+            .line_clamp(1)
+            .whitespace_nowrap()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.section_header_text_color(row_surface))
+            .child(label.to_ascii_uppercase());
+        el.style().text.letter_spacing = Some(self.px(0.6));
+        el
+    }
+
+    fn section_count_badge(
+        &self,
+        count: SectionCount,
+        row_surface: gpui::Rgba,
+        selector: Option<String>,
+    ) -> gpui::Div {
+        let pill_bg = crate::theme::composite_over(row_surface, self.theme.hover_overlay());
+        let text_color = crate::theme::readable_on(
+            self.theme.colors.foreground.secondary,
+            pill_bg,
+            crate::theme::WCAG_AA_TEXT,
+        );
+        let label = count.label(!self.filter_query.matcher.is_empty());
+        let mut pill = div()
+            .flex_none()
+            .h(self.px(16.0))
+            .min_w(self.px(18.0))
+            .px(self.px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(self.px(self.theme.radii.control))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(self.theme.colors.stroke.hairline)
+            .text_size(self.theme.ui_text(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .font_features(gitcomet_ui_kit::font_preferences::ui_tabular_font_features())
+            .text_color(text_color)
+            .child(label);
+        if let Some(selector) = selector {
+            pill = pill.debug_selector(move || selector.clone());
+        }
+        pill
+    }
+
+    /// Calm muted inline caption (and optional action) an empty or unloaded
+    /// section shows.
     fn placeholder_card(&self, id: &'static str, ix: usize, inner: gpui::Div) -> AnyElement {
+        let surface_bg = if self.is_collapsed_popover {
+            self.theme.colors.surface.raised
+        } else {
+            self.theme.colors.surface.chrome
+        };
+        let text_color = crate::theme::readable_on(
+            self.theme.colors.foreground.secondary,
+            surface_bg,
+            crate::theme::WCAG_AA_TEXT,
+        );
         div()
             .id((id, ix))
             .h(self.row_height())
             .w_full()
-            .px(self.px(self.content_inset + BRANCH_TREE_BASE_PAD_PX))
-            .pt(self.px(8.0))
-            .pb(self.px(2.0))
+            .pl(self.indent_px(0))
+            .pr(self.trailing_pad())
+            .flex()
+            .items_center()
             .child(
                 inner
-                    .size_full()
-                    .px_2()
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap(self.px(6.0))
-                    .border_1()
-                    .border_dashed()
-                    .border_color(self.theme.colors.stroke.default)
-                    .rounded(self.px(6.0))
-                    .text_size(self.theme.ui_text(13.0))
-                    .text_color(self.theme.colors.foreground.secondary),
+                    .text_size(self.theme.ui_text(12.0))
+                    .italic()
+                    .text_color(text_color),
             )
             .into_any_element()
     }

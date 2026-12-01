@@ -62,6 +62,7 @@ mod tests {
                     "view/panes/reflog/columns.rs",
                     "view/rows/conflict_resolver.rs",
                     "view/rows/conflict_resolver/three_way_rows.rs",
+                    "view/rows/diff/patch_rows.rs",
                     "view/rows/diff_text/build.rs",
                     "view/rows/markdown_document.rs",
                     "view/settings_window/render.rs",

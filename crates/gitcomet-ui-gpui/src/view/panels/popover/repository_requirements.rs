@@ -148,7 +148,9 @@ impl PopoverKind {
             | Self::UiScalePicker
             | Self::InteractiveRebaseActionMenu { .. }
             | Self::InteractiveRebaseAutosquashMenu
-            | Self::ActionBarOverflow { .. } => None,
+            | Self::ActionBarOverflow { .. }
+            | Self::CommitSubmitMenu { .. }
+            | Self::DiffToolbarOverflow { .. } => None,
         }
     }
 }
@@ -312,6 +314,8 @@ impl PopoverHost {
             | ContextMenuAction::ToggleHistoryRefGroup { .. }
             | ContextMenuAction::AddRepoMenu(_)
             | ContextMenuAction::ActionBarOverflow(_)
+            | ContextMenuAction::CommitSubmitMenu(_)
+            | ContextMenuAction::DiffToolbarOverflow(_)
             | ContextMenuAction::OpenWorktreeDiff { .. }
             | ContextMenuAction::OpenWorktreeFile { .. }
             | ContextMenuAction::OpenWorktreeFileLocation { .. }

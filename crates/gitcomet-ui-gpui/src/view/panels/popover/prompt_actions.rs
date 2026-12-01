@@ -612,7 +612,9 @@ impl PopoverHost {
             ),
             kind @ (PopoverKind::AppMenu
             | PopoverKind::AddRepoMenu
-            | PopoverKind::ActionBarOverflow { .. }) => self.context_menu_view(kind, cx),
+            | PopoverKind::ActionBarOverflow { .. }
+            | PopoverKind::CommitSubmitMenu { .. }
+            | PopoverKind::DiffToolbarOverflow { .. }) => self.context_menu_view(kind, cx),
             PopoverKind::RebaseOntoConfirm { repo_id, onto } => {
                 rebase_onto_confirm::panel(self, repo_id, onto, cx)
             }

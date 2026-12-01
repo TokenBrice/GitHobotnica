@@ -172,6 +172,7 @@ fn repo_for_popover<'a>(
         | PopoverKind::CommitFileSortMenu { .. }
         | PopoverKind::WebLinkMenu { .. }
         | PopoverKind::DiffActionMenu
+        | PopoverKind::DiffToolbarOverflow { .. }
         | PopoverKind::MergetoolSettingsMenu
         | PopoverKind::ChangeTrackingSettings
         | PopoverKind::UiScalePicker
@@ -204,6 +205,7 @@ fn repo_for_popover<'a>(
 
         // Popovers that carry an explicit repo id.
         PopoverKind::CommitPrompt { repo_id }
+        | PopoverKind::CommitSubmitMenu { repo_id }
         | PopoverKind::StashPickerPrompt { repo_id, .. }
         | PopoverKind::FileHistoryFilePicker { repo_id }
         | PopoverKind::UpstreamPicker { repo_id, .. }
@@ -450,6 +452,19 @@ fn hash_repo_for_popover<H: Hasher>(
             repo.history_rewrite_busy().hash(hasher);
         }
 
+        // Enable/disable state follows staged entries, merge/rebase state,
+        // amend eligibility, and in-flight commits.
+        PopoverKind::CommitSubmitMenu { .. } => {
+            repo.commit_in_flight.hash(hasher);
+            repo.staged_status_cache_rev().hash(hasher);
+            repo.status_cache_rev().hash(hasher);
+            repo.head_branch_rev.hash(hasher);
+            repo.branches_rev.hash(hasher);
+            crate::view::mod_helpers::merge_in_progress(repo).hash(hasher);
+            matches!(repo.rebase_in_progress, Loadable::Ready(true)).hash(hasher);
+            repo.detached_head_commit.is_some().hash(hasher);
+        }
+
         // Most prompt-style popovers don't require live state updates.
         PopoverKind::InteractiveRebaseActionMenu { .. }
         | PopoverKind::InteractiveRebaseAutosquashMenu
@@ -482,6 +497,7 @@ fn hash_repo_for_popover<H: Hasher>(
         | PopoverKind::LocalFileLinkMenu { .. }
         | PopoverKind::CommitShaLinkMenu { .. }
         | PopoverKind::DiffActionMenu
+        | PopoverKind::DiffToolbarOverflow { .. }
         | PopoverKind::MergetoolSettingsMenu
         | PopoverKind::ChangeTrackingSettings
         | PopoverKind::UiScalePicker

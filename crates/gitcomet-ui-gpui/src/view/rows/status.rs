@@ -900,6 +900,46 @@ fn status_row(
             crate::ui_scale::UiScale::current(cx).with_appearance(theme.metrics),
         ));
 
+    let discard_button = (area == DiffArea::Unstaged && !is_conflicted).then(|| {
+        let path_for_discard = Arc::clone(&path);
+        let danger_fg = theme.colors.status.danger.foreground;
+        let danger_hover_bg = crate::theme::composite_over(
+            theme.colors.surface.raised,
+            with_alpha(danger_fg, if theme.is_dark { 0.22 } else { 0.14 }),
+        );
+        components::Button::new(format!("discard_btn_{ix}"), "")
+            .start_slot(svg_icon("icons/undo.svg", danger_fg, scaled_px(12.0)))
+            .style(components::ButtonStyle::Solid)
+            .hover_bg(danger_hover_bg)
+            .on_click(theme, cx, move |this, e, window, cx| {
+                cx.stop_propagation();
+                this.focus_diff_panel(window, cx);
+                this.open_popover_at(
+                    PopoverKind::DiscardChangesConfirm {
+                        repo_id,
+                        area: DiffArea::Unstaged,
+                        path: Some((*path_for_discard).clone()),
+                    },
+                    e.position(),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            })
+            .debug_selector(move || {
+                format!(
+                    "status_discard_button_{}_{}_{}",
+                    repo_id.0,
+                    section.id_label(),
+                    ix
+                )
+            })
+            .gitcomet_tooltip(theme, "Discard changes…".into())
+            .h(components::in_row_control_height(
+                crate::ui_scale::UiScale::current(cx).with_appearance(theme.metrics),
+            ))
+    });
+
     let interaction =
         crate::view::rows::FileRowInteraction::new(theme, tint, selected, context_menu_active);
     let badge_disc = interaction.badge_disc(row_group.clone());
@@ -1020,6 +1060,7 @@ fn status_row(
                 .invisible()
                 .group_hover_style(row_group.clone(), |d| d.visible())
                 .gap(scaled_px(4.0))
+                .children(discard_button)
                 .child(stage_button),
         )
         .on_activate(

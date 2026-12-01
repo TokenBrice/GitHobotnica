@@ -1,5 +1,6 @@
 use super::super::super::path_display;
 use super::*;
+use crate::kit::click::PointerClickExt as _;
 use crate::kit::interaction as controls;
 use std::collections::BTreeSet;
 
@@ -210,20 +211,27 @@ fn sort_rows(rows: &mut [SortableRow], sort: RepoPickerSort) {
     }
 }
 
-/// A repo row rendered as `name - parent path`, mirroring the recent-repository
-/// picker so both switchers read the same way.
+/// A repo row rendered in two-line anatomy: primary repository name above a
+/// quieter parent path line. Both lines participate in search filtering.
 fn repo_picker_item(workdir: &std::path::Path) -> components::PickerPromptItem {
     match (
         workdir.file_name().and_then(|n| n.to_str()),
         workdir.parent(),
     ) {
-        (Some(name), Some(parent)) => components::PickerPromptItem::from_parts([
-            components::PickerPromptItemPart::new(name.to_owned())
+        (Some(name), Some(parent)) => {
+            let parent_display = parent.display().to_string();
+            let item =
+                components::PickerPromptItem::from_parts([components::PickerPromptItemPart::new(
+                    name.to_owned(),
+                )
                 .profile(components::TextTruncationProfile::End)
-                .flexible(false),
-            components::PickerPromptItemPart::separator(" - "),
-            components::PickerPromptItemPart::path(parent.display().to_string()),
-        ]),
+                .flexible(false)]);
+            if parent_display.is_empty() {
+                item
+            } else {
+                item.secondary_parts([components::PickerPromptItemPart::path(parent_display)])
+            }
+        }
         (Some(name), None) => {
             components::PickerPromptItem::from_parts([components::PickerPromptItemPart::new(
                 name.to_owned(),
@@ -588,6 +596,7 @@ pub(super) fn dismiss(this: &mut PopoverHost, cx: &mut gpui::Context<PopoverHost
 
 pub(super) fn toggle_sort_menu(this: &mut PopoverHost, cx: &mut gpui::Context<PopoverHost>) {
     this.repo_picker_sort_menu_open = !this.repo_picker_sort_menu_open;
+    this.repo_picker_sort_menu_placement.borrow_mut().reset();
     // The selection index is shared between the repo list and the sort menu, so
     // reset it whenever the two swap places.
     this.repo_picker_selected_index = None;
@@ -601,6 +610,7 @@ pub(super) fn apply_sort(
 ) {
     this.repo_picker_sort = sort;
     this.repo_picker_sort_menu_open = false;
+    this.repo_picker_sort_menu_placement.borrow_mut().reset();
     this.repo_picker_selected_index = None;
     persist_sort(sort);
     cx.notify();
@@ -612,38 +622,50 @@ fn sort_toggle(this: &PopoverHost, cx: &mut gpui::Context<PopoverHost>) -> impl 
     let ui_scale = super::popover_ui_scale(cx);
     let scaled_px = crate::ui_scale::scaler(ui_scale);
     let menu_open = this.repo_picker_sort_menu_open;
+    let toggle_bounds = Rc::clone(&this.repo_picker_sort_toggle_bounds);
 
     div()
-        .id("repo_picker_sort_toggle")
-        .debug_selector(|| "repo_picker_sort_toggle".to_string())
-        .flex()
-        .items_center()
-        .gap(scaled_px(4.0))
-        .h(scaled_px(24.0))
-        .px(scaled_px(8.0))
-        .rounded(px(theme.radii.control))
-        .text_size(theme.ui_text(12.0))
-        .text_color(if menu_open {
-            theme.colors.foreground.primary
-        } else {
-            theme.colors.foreground.secondary
+        .on_children_prepainted(move |bounds, _window, _cx| {
+            if let Some(first) = bounds.first().copied() {
+                toggle_bounds.set(Some(first));
+            }
         })
-        .control_interaction(
-            controls::InteractionStyle::new(theme),
-            controls::InteractionState::default().open(menu_open),
-        )
-        .child(sort_toggle_label(this.repo_picker_sort))
-        .child(crate::view::icons::svg_icon(
-            "icons/chevron_down.svg",
-            theme.colors.foreground.secondary,
-            scaled_px(12.0),
-        ))
-        .on_activate(
-            false,
-            controls::ControlActivation::Action,
-            cx.listener(|this, _e: &ClickEvent, _w, cx| {
-                toggle_sort_menu(this, cx);
-            }),
+        .child(
+            div()
+                .id("repo_picker_sort_toggle")
+                .debug_selector(|| "repo_picker_sort_toggle".to_string())
+                .flex()
+                .items_center()
+                .gap(scaled_px(4.0))
+                .h(scaled_px(24.0))
+                .px(scaled_px(8.0))
+                .rounded(px(theme.radii.control))
+                .text_size(theme.ui_text(12.0))
+                .text_color(if menu_open {
+                    theme.colors.foreground.primary
+                } else {
+                    theme.colors.foreground.secondary
+                })
+                .control_interaction(
+                    controls::InteractionStyle::new(theme),
+                    controls::InteractionState::default().open(menu_open),
+                )
+                .child(sort_toggle_label(this.repo_picker_sort))
+                .child(crate::view::icons::svg_icon(
+                    "icons/chevron_down.svg",
+                    theme.colors.foreground.secondary,
+                    scaled_px(12.0),
+                ))
+                .on_activate(
+                    false,
+                    controls::ControlActivation::Action,
+                    cx.listener(|this, _e: &ClickEvent, window, cx| {
+                        toggle_sort_menu(this, cx);
+                        if let Some(search) = this.repo_picker_search_input.clone() {
+                            window.focus(&search.read(cx).focus_handle(), cx);
+                        }
+                    }),
+                ),
         )
 }
 
@@ -651,25 +673,45 @@ fn sort_toggle_label(sort: RepoPickerSort) -> String {
     format!("Sort: {}", sort.label())
 }
 
-/// The sort options, rendered in place of the repository rows while the menu is
-/// open. Picking one collapses the menu back to the list.
-fn sort_menu(this: &PopoverHost, cx: &mut gpui::Context<PopoverHost>) -> impl IntoElement {
+fn track_pointer_for_tooltips(
+    this: &mut PopoverHost,
+    e: &MouseMoveEvent,
+    _window: &mut Window,
+    cx: &mut gpui::Context<PopoverHost>,
+) {
+    let _ = this
+        .tooltip_host
+        .update(cx, |host, cx| host.on_mouse_moved(e.position, cx));
+}
+
+/// The sort options, drawn by [`PopoverHost::render`] as a sibling floating
+/// layer above the repo picker so short lists never clip it and clicking
+/// outside dismisses only the sort menu without activating an underlying row.
+pub(super) fn sort_menu_layer(
+    this: &PopoverHost,
+    window: &Window,
+    cx: &mut gpui::Context<PopoverHost>,
+) -> Option<gpui::AnyElement> {
+    if !this.repo_picker_sort_menu_open
+        || !matches!(this.popover, Some(PopoverKind::RepoPicker { .. }))
+    {
+        return None;
+    }
+
     let theme = AppTheme::current(cx);
     let ui_scale_percent = super::popover_ui_scale(cx).percent();
+    let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
     let current = this.repo_picker_sort;
     let selected_index = this.repo_picker_selected_index;
+    let placement = Rc::clone(&this.repo_picker_sort_menu_placement);
 
-    let mut menu = div()
-        .id("repo_picker_sort_menu")
+    let mut list = div()
         .flex()
         .flex_col()
-        .w_full()
-        .p(crate::ui_scale::design_px_from_percent(
-            4.0,
-            ui_scale_percent,
-        ));
+        .w(scaled_px(184.0))
+        .p(scaled_px(4.0));
     for (ix, sort) in RepoPickerSort::ALL.into_iter().enumerate() {
-        menu = menu.child(
+        list = list.child(
             components::ContextMenuEntry::new(
                 ("repo_picker_sort_option", ix),
                 components::ContextMenuText::new(sort.label()),
@@ -681,13 +723,79 @@ fn sort_menu(this: &PopoverHost, cx: &mut gpui::Context<PopoverHost>) -> impl In
             })
             .tone(components::ContextMenuTone::Accent)
             .selected(selected_index == Some(ix))
-            .on_select(theme, ui_scale_percent, cx, move |this, _e, _w, cx| {
+            .on_select(theme, ui_scale_percent, cx, move |this, _e, window, cx| {
                 apply_sort(this, sort, cx);
+                if let Some(search) = this.repo_picker_search_input.clone() {
+                    window.focus(&search.read(cx).focus_handle(), cx);
+                }
             })
             .debug_selector(move || format!("repo_picker_sort_option_{ix}")),
         );
     }
-    menu
+
+    let anchor = if let Some(bounds) = this.repo_picker_sort_toggle_bounds.get() {
+        crate::kit::menu_placement::MenuAnchor::Trigger(bounds)
+    } else {
+        crate::kit::menu_placement::MenuAnchor::Point(point(px(0.0), px(0.0)))
+    };
+    let request = crate::kit::menu_placement::MenuRequest {
+        anchor,
+        prefer_below: true,
+        prefer_right: false,
+        gap: scaled_px(4.0),
+    };
+    let limits = super::menu_layer::menu_limits(window, scaled_px(16.0));
+    let latch_on_press = Rc::clone(&placement);
+    let latch_on_move = Rc::clone(&placement);
+    let dismiss_menu = cx.listener(|this, _e: &MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        if this.repo_picker_sort_menu_open {
+            toggle_sort_menu(this, cx);
+            if let Some(search) = this.repo_picker_search_input.clone() {
+                window.focus(&search.read(cx).focus_handle(), cx);
+            }
+        }
+    });
+
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            // Intercept clicks outside the sort menu so they dismiss only the
+            // sort menu without closing the Repo Picker or activating a row.
+            .child(
+                div()
+                    .id("repo_picker_sort_menu_scrim")
+                    .debug_selector(|| "repo_picker_sort_menu_scrim".to_string())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(gpui::rgba(0x00000000))
+                    .occlude()
+                    .on_mouse_move(cx.listener(track_pointer_for_tooltips))
+                    .on_any_pointer_click(dismiss_menu),
+            )
+            .child(crate::kit::menu_placement::menu_placement(
+                placement,
+                request,
+                limits,
+                components::popover_surface(theme)
+                    .id("repo_picker_sort_menu")
+                    .debug_selector(|| "repo_picker_sort_menu".to_string())
+                    .occlude()
+                    .on_any_mouse_down(move |_e, _w, cx| {
+                        latch_on_press.borrow_mut().latch();
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_move(move |_e, _w, _cx| latch_on_move.borrow_mut().latch())
+                    .on_mouse_move(cx.listener(track_pointer_for_tooltips))
+                    .child(components::context_menu(theme, list)),
+            ))
+            .into_any_element(),
+    )
 }
 
 pub(super) fn activate(
@@ -795,12 +903,16 @@ pub(super) fn panel(this: &mut PopoverHost, cx: &mut gpui::Context<PopoverHost>)
             .max_height(scaled_px(REPO_PICKER_LIST_MAX_HEIGHT_PX))
             // While a row menu is open the arrow keys walk its actions, so the
             // list's highlight marks the invoking row instead — without the
-            // Enter hint, which now belongs to the menu.
-            .selected_index(
+            // Enter hint, which now belongs to the menu. While the sort menu is
+            // open, suppress underlying list highlighting completely so Up/Down
+            // only highlights inside the sort menu.
+            .selected_index(if this.repo_picker_sort_menu_open {
+                None
+            } else {
                 row_menu
                     .map(|menu| menu.display_index)
-                    .or(this.repo_picker_selected_index),
-            )
+                    .or(this.repo_picker_selected_index)
+            })
             .marked_index(built.marked_index)
             .padded_query_row()
             .remove_tooltip("Remove from recently closed")
@@ -831,11 +943,8 @@ pub(super) fn panel(this: &mut PopoverHost, cx: &mut gpui::Context<PopoverHost>)
         }
         // The row a menu was opened on gets the plain highlight every other
         // right-clicked row in the app gets: no Enter hint.
-        if row_menu.is_none() {
+        if row_menu.is_none() && !this.repo_picker_sort_menu_open {
             prompt = prompt.selected_hint("Enter");
-        }
-        if this.repo_picker_sort_menu_open {
-            prompt = prompt.list_override(sort_menu(this, cx));
         }
 
         components::context_menu(

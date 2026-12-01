@@ -922,7 +922,6 @@ fn home_screen_renders_when_no_repositories_are_open(cx: &mut gpui::TestAppConte
         "home_clone_repo_action",
         "home_init_repo_action",
         "home_search",
-        "home_workspaces_list",
         "home_recent_list",
     ] {
         assert!(
@@ -934,14 +933,13 @@ fn home_screen_renders_when_no_repositories_are_open(cx: &mut gpui::TestAppConte
         cx.debug_bounds("splash_headline").is_none(),
         "the marketing headline is gone"
     );
-    let workspaces = cx
-        .debug_bounds("home_workspaces_list")
-        .expect("workspaces list");
-    let recent = cx.debug_bounds("home_recent_list").expect("recent list");
+    // With zero saved workspaces, Home auto-collapses the empty Workspaces
+    // column into a centered single-column Recent repositories launcher.
     assert!(
-        workspaces.right() <= recent.left() && (workspaces.top() - recent.top()).abs() < px(1.0),
-        "the two lists sit side by side: {workspaces:?} {recent:?}"
+        cx.debug_bounds("home_workspaces_list").is_none(),
+        "empty Workspaces column should auto-collapse on Home"
     );
+    assert!(cx.debug_bounds("home_recent_list").is_some());
 
     #[cfg(not(target_os = "macos"))]
     assert!(

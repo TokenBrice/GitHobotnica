@@ -21,6 +21,7 @@ mod clone_repo;
 mod close_guard_confirm;
 mod commit_mainline;
 mod commit_prompt;
+mod commit_submit_menu;
 pub(in super::super) mod context_menu;
 pub(in crate::view) use context_menu::compare_with_mark_label;
 mod create_branch_from_ref_prompt;
@@ -29,6 +30,7 @@ mod delete_branches_confirm;
 mod delete_permanently_confirm;
 mod delete_remote_branch_confirm;
 mod dialog_size;
+mod diff_toolbar_overflow;
 mod discard_changes_confirm;
 mod discard_folder_changes_confirm;
 mod error_details;
@@ -319,6 +321,9 @@ pub(in super::super) struct PopoverHost {
     cached_collapsed_picker_sections: std::collections::BTreeSet<String>,
     repo_picker_sort: repo_picker::RepoPickerSort,
     repo_picker_sort_menu_open: bool,
+    repo_picker_sort_toggle_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    repo_picker_sort_menu_placement:
+        Rc<std::cell::RefCell<crate::kit::menu_placement::MenuPlacementState>>,
     /// Repository row whose context menu floats over the picker, and the window
     /// position it was invoked at. The picker stays open underneath it.
     picker_row_menu: Option<picker_row_menu::PickerRowMenu>,
@@ -639,11 +644,13 @@ fn popover_is_context_menu(kind: &PopoverKind) -> bool {
             | PopoverKind::PullPicker
             | PopoverKind::PushPicker
             | PopoverKind::PreviousCommitMessagesMenu { .. }
+            | PopoverKind::CommitSubmitMenu { .. }
             | PopoverKind::RepoTabMenu { .. }
             | PopoverKind::WebLinkMenu { .. }
             | PopoverKind::LocalFileLinkMenu { .. }
             | PopoverKind::CommitShaLinkMenu { .. }
             | PopoverKind::DiffActionMenu
+            | PopoverKind::DiffToolbarOverflow { .. }
             | PopoverKind::InteractiveRebaseActionMenu { .. }
             | PopoverKind::InteractiveRebaseAutosquashMenu
             | PopoverKind::MergetoolSettingsMenu
@@ -1219,9 +1226,10 @@ pub(in super::super) fn popover_width_spec(kind: &PopoverKind) -> Option<Popover
             ..
         } => Some(LARGE_PICKER_WIDTH),
         PopoverKind::AppMenu => Some(APP_MENU_WIDTH),
-        PopoverKind::AddRepoMenu | PopoverKind::ActionBarOverflow { .. } => {
-            Some(DEFAULT_CONTEXT_MENU_WIDTH)
-        }
+        PopoverKind::AddRepoMenu
+        | PopoverKind::ActionBarOverflow { .. }
+        | PopoverKind::CommitSubmitMenu { .. }
+        | PopoverKind::DiffToolbarOverflow { .. } => Some(DEFAULT_CONTEXT_MENU_WIDTH),
         PopoverKind::TerminalShutdownConfirm(_)
         | PopoverKind::UnsavedFileEditsConfirm(_)
         | PopoverKind::CloseGuardConfirm(_)

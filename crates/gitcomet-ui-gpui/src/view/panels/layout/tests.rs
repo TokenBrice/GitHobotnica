@@ -341,15 +341,15 @@ fn status_action_labels_rewrite_the_wording() {
     );
     assert_eq!(
         status_action_count_label(StatusActionLabels::Compact, "Stage", 3),
-        "Stg (3)"
+        "3"
     );
     assert_eq!(
         status_action_count_label(StatusActionLabels::Compact, "Discard", 12),
-        "Disc (12)"
+        "12"
     );
     assert_eq!(
         status_action_count_label(StatusActionLabels::Compact, "Unstage", 1),
-        "Ustg (1)"
+        "1"
     );
     assert_eq!(
         status_action_all_label(StatusActionLabels::Full, "Unstage all changes"),

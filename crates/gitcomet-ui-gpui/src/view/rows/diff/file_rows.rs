@@ -321,6 +321,7 @@ pub(super) fn render_collapsed_diff_rows(
                         src_ix,
                         expansion_kind,
                         hidden_rows,
+                        display_src_ix.and(stage_area),
                         cx,
                     )
                 }
@@ -481,6 +482,7 @@ pub(super) fn render_collapsed_diff_rows(
                             annot_hover,
                             stage_area,
                             stage_hover,
+                            hunk_shell: None,
                         },
                         cx,
                     )
@@ -835,6 +837,7 @@ pub(super) fn render_file_diff_rows(
                     annot_hover,
                     stage_area,
                     stage_hover,
+                    hunk_shell: None,
                 },
                 cx,
             )
@@ -956,6 +959,7 @@ pub(super) fn render_collapsed_diff_split_rows(
                         src_ix,
                         expansion_kind,
                         hidden_rows,
+                        display_src_ix.and(stage_area),
                         cx,
                     )
                 }

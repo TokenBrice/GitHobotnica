@@ -146,19 +146,9 @@ pub(super) fn status_action_labels_for_width(
     }
 }
 
-/// Clipped forms of the action verbs. A bare initial was ambiguous — `S` and
-/// `U` read as the same family, and the two of them plus `D` gave no clue which
-/// button did what. These stay pronounceable at a glance.
-fn status_action_short_word(word: &'static str) -> &'static str {
-    match word {
-        "Stage" => "Stg",
-        "Discard" => "Disc",
-        "Unstage" => "Ustg",
-        other => other,
-    }
-}
-
-/// `Stage (3)` → `Stg (3)`, `Stage all changes` → `All`.
+/// Compact icon+count formatting for narrow status section headers.
+/// In `Compact` mode the caller pairs the count with an action icon (`+`, `↶`, `-`)
+/// and a full tooltip so narrow panes never show cryptic clipped abbreviations.
 pub(super) fn status_action_count_label(
     labels: StatusActionLabels,
     word: &'static str,
@@ -166,9 +156,7 @@ pub(super) fn status_action_count_label(
 ) -> String {
     match labels {
         StatusActionLabels::Full => format!("{word} ({count})"),
-        StatusActionLabels::Compact => {
-            format!("{} ({count})", status_action_short_word(word))
-        }
+        StatusActionLabels::Compact => format!("{count}"),
     }
 }
 

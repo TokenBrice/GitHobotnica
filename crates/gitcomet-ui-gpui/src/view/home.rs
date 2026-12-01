@@ -22,6 +22,7 @@ pub(super) const HOME_LIST_MAX_ROWS: usize = 8;
 pub(super) struct HomeRows {
     pub(super) workspaces: Vec<Workspace>,
     pub(super) repositories: Vec<PathBuf>,
+    pub(super) has_saved_workspaces: bool,
     inputs: Option<HomeRowsInputs>,
 }
 
@@ -206,8 +207,9 @@ impl HomeView {
             .min_w(px(0.0))
             .p(px(4.0))
             .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
             .border_1()
-            .border_color(theme.colors.stroke.subtle)
+            .border_color(theme.colors.stroke.hairline)
             .bg(theme.colors.surface.panel)
     }
 
@@ -228,7 +230,9 @@ impl HomeView {
 
     fn compute_rows(&self, cx: &App) -> HomeRows {
         let query = self.search_query.trim().to_lowercase();
-        let workspaces = home_workspaces(cx, self.workspace_id)
+        let all_workspaces = home_workspaces(cx, self.workspace_id);
+        let has_saved_workspaces = !all_workspaces.is_empty();
+        let workspaces = all_workspaces
             .into_iter()
             .filter(|workspace| {
                 let name = workspace.display_name();
@@ -253,6 +257,7 @@ impl HomeView {
         HomeRows {
             workspaces,
             repositories,
+            has_saved_workspaces,
             inputs: Some(HomeRowsInputs {
                 workspace_revision: crate::workspaces::revision(cx),
                 own: self.workspace_id,
@@ -490,6 +495,7 @@ impl HomeView {
             .items_center()
             .gap(px(10.0))
             .rounded(px(theme.radii.row))
+            .rounded_smoothing_ios()
             .control_interaction(
                 components::InteractionStyle::new(theme).selection_outline(false),
                 components::InteractionState::default().selected(selected, theme.active_overlay()),
@@ -535,6 +541,35 @@ impl HomeView {
                 let id = workspace.id;
                 let row_id: SharedString = format!("home_workspace_{id}").into();
                 let selected = this.selected == Some(ix);
+                let state = if workspace.restore_on_launch {
+                    "Open"
+                } else {
+                    "Saved"
+                };
+                let detail = format!(
+                    "{state} · {}",
+                    crate::workspaces::repository_count_label(workspace.repositories.len())
+                );
+                let dot_color = chrome::workspace_color(workspace.color);
+                let badge = div()
+                    .flex_none()
+                    .size(ui_scale.px(24.0))
+                    .rounded(ui_scale.px(theme.radii.control))
+                    .rounded_smoothing_ios()
+                    .bg(with_alpha(
+                        dot_color,
+                        if theme.is_dark { 0.16 } else { 0.12 },
+                    ))
+                    .border_1()
+                    .border_color(with_alpha(
+                        dot_color,
+                        if theme.is_dark { 0.34 } else { 0.28 },
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(ui_scale.px(8.0)).rounded_full().bg(dot_color))
+                    .into_any_element();
                 // A workspace open in another window would reappear at once.
                 let remove = (!crate::workspaces::is_open_in_a_window(cx, id)).then(|| {
                     let on_remove: Arc<components::OnRemoveFn<Self>> =
@@ -549,25 +584,14 @@ impl HomeView {
                 });
                 let trailing =
                     this.row_trailing(row_id.clone(), ix, selected, theme, ui_scale, remove, cx);
-                components::picker_row(
+                Self::row(
+                    row_id,
+                    badge,
+                    (workspace.display_name(), detail),
+                    selected,
+                    trailing,
                     theme,
-                    ui_scale,
-                    &crate::view::workspace_picker::workspace_picker_item(&workspace),
-                    components::PickerRowSpec {
-                        id: row_id.clone().into(),
-                        selector_prefix: "home",
-                        key: components::PickerRowKey::Text(id.to_string().into()),
-                        row_selector: Some(row_id.clone()),
-                        selected,
-                        marked: false,
-                        match_range: None,
-                        leading_icon: None,
-                    },
-                    Some(this.tooltip_host.clone()),
-                    cx,
                 )
-                .group(row_id)
-                .children(trailing)
                 .on_activate(
                     false,
                     controls::ControlActivation::PreserveFocus,
@@ -704,26 +728,27 @@ impl Render for HomeView {
         let scaled_px = crate::ui_scale::scaler(percent);
         self.sync_rows(cx);
         let filtering = !self.search_query.trim().is_empty();
-        let workspaces_column = self.column(
-            HomeColumn {
-                title: "Workspaces",
-                frame_id: "home_workspaces_list",
-                list_id: "home_workspaces_rows",
-                scrollbar_id: "home_workspaces_scrollbar",
-                empty_text: if filtering {
-                    "No matching workspaces."
-                } else {
-                    "No saved workspaces yet. Every window with repositories open is one."
+        let show_workspaces = self.rows.has_saved_workspaces;
+        let workspaces_column = show_workspaces.then(|| {
+            self.column(
+                HomeColumn {
+                    title: "Workspaces",
+                    frame_id: "home_workspaces_list",
+                    list_id: "home_workspaces_rows",
+                    scrollbar_id: "home_workspaces_scrollbar",
+                    empty_text: if filtering {
+                        "No matching workspaces."
+                    } else {
+                        "No saved workspaces yet. Every window with repositories open is one."
+                    },
                 },
-            },
-            self.rows.workspaces.len(),
-            // Workspace rows are the shared picker rows, repositories Home's own.
-            components::picker_row_height(crate::ui_scale::UiScale::from_percent(percent), true)
-                .into(),
-            self.workspaces_scroll.clone(),
-            Self::render_workspace_rows,
-            cx,
-        );
+                self.rows.workspaces.len(),
+                Self::row_height(theme).into(),
+                self.workspaces_scroll.clone(),
+                Self::render_workspace_rows,
+                cx,
+            )
+        });
         let repositories_column = self.column(
             HomeColumn {
                 title: "Recent repositories",
@@ -744,6 +769,7 @@ impl Render for HomeView {
         );
         div()
             .w_full()
+            .when(!show_workspaces, |el| el.max_w(scaled_px(640.0)).mx_auto())
             .flex()
             .flex_col()
             .gap(scaled_px(12.0))
@@ -762,7 +788,7 @@ impl Render for HomeView {
                     .flex()
                     .items_start()
                     .gap(scaled_px(16.0))
-                    .child(workspaces_column)
+                    .children(workspaces_column)
                     .child(repositories_column),
             )
     }
@@ -804,6 +830,13 @@ impl GitCometView {
         let scaled_px = crate::ui_scale::scaler(self.ui_scale_percent);
         let colors = theme.colors.interstitial;
         let cta_scale = crate::ui_scale::UiScale::from_percent(self.ui_scale_percent);
+        let open_shortcut = components::secondary_shortcut("O");
+        let clone_shortcut = components::alt_shortcut("C");
+        let init_shortcut = components::alt_shortcut("I");
+        let external_folder_drag_active = self
+            .external_drag_payload
+            .as_ref()
+            .is_some_and(external_drag::ClassifiedExternalPaths::has_directory);
 
         let open_button = components::interstitial_cta_button(
             "home_open_repo",
@@ -813,6 +846,11 @@ impl GitCometView {
             theme,
             cta_scale,
         )
+        .child(components::shortcut_keys_compact(
+            &open_shortcut,
+            colors.primary.text,
+            cta_scale,
+        ))
         .gitcomet_tooltip(theme, "Open an existing repository".into())
         .on_activate(
             false,
@@ -832,6 +870,11 @@ impl GitCometView {
                 theme,
                 cta_scale,
             )
+            .child(components::shortcut_keys_compact(
+                &clone_shortcut,
+                colors.secondary.text,
+                cta_scale,
+            ))
             .gitcomet_tooltip(theme, "Clone a repository from a URL".into())
             .on_activate(
                 false,
@@ -860,6 +903,11 @@ impl GitCometView {
                 theme,
                 cta_scale,
             )
+            .child(components::shortcut_keys_compact(
+                &init_shortcut,
+                colors.secondary.text,
+                cta_scale,
+            ))
             .gitcomet_tooltip(theme, "Create a new repository in a folder".into())
             .on_activate(
                 false,
@@ -884,6 +932,54 @@ impl GitCometView {
                 .child(self.open_repo_panel(cx))
         });
 
+        let dropzone_overlay = external_folder_drag_active.then(|| {
+            let accent = theme.colors.accent.solid;
+            let pill_bg = theme.colors.surface.raised;
+            let pill_fg = crate::theme::readable_on(
+                theme.colors.foreground.primary,
+                pill_bg,
+                crate::theme::WCAG_AA_TEXT,
+            );
+            div()
+                .id("home_dropzone_overlay")
+                .debug_selector(|| "home_dropzone_overlay".to_string())
+                .absolute()
+                .inset(scaled_px(12.0))
+                .rounded(scaled_px(theme.radii.panel))
+                .rounded_smoothing_ios()
+                .border_2()
+                .border_color(accent)
+                .bg(with_alpha(accent, if theme.is_dark { 0.08 } else { 0.06 }))
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(scaled_px(20.0))
+                .child(
+                    div()
+                        .px(scaled_px(12.0))
+                        .py(scaled_px(6.0))
+                        .rounded(scaled_px(theme.radii.control))
+                        .rounded_smoothing_ios()
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(accent)
+                        .shadow(gitcomet_ui_kit::elevation::elevation_shadows(
+                            theme,
+                            gitcomet_ui_kit::elevation::ElevationLevel::Floating,
+                        ))
+                        .text_size(theme.ui_text(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pill_fg)
+                        .child("Drop folder to open repository"),
+                )
+        });
+
+        let has_saved_workspaces = self.home.update(cx, |home, cx| {
+            home.sync_rows(cx);
+            home.rows.has_saved_workspaces
+        });
+        let single_column = !has_saved_workspaces;
+
         div()
             .id("repository_entry_screen")
             .debug_selector(|| "repository_entry_screen".to_string())
@@ -893,6 +989,41 @@ impl GitCometView {
             .min_h(px(0.0))
             .overflow_hidden()
             .bg(self.splash_backdrop_base())
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !modifiers.alt || modifiers.control || modifiers.platform || modifiers.shift {
+                    return;
+                }
+                let text_input_focused = this
+                    .home
+                    .read(cx)
+                    .search_input
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+                    || window.context_stack().iter().any(|context| {
+                        context.contains("TextInput") || context.contains("Terminal")
+                    });
+                if text_input_focused {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "c" => {
+                        cx.stop_propagation();
+                        this.open_popover_at(
+                            PopoverKind::CloneRepo,
+                            crate::view::conflict_markers::centered_dialog_anchor(window),
+                            window,
+                            cx,
+                        );
+                    }
+                    "i" if !this.blocks_repository_management_actions() => {
+                        cx.stop_propagation();
+                        this.prompt_init_repo(window, cx);
+                    }
+                    _ => {}
+                }
+            }))
             .on_drop(
                 cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
                     this.submit_external_drag_payload_from_home(paths.clone(), cx);
@@ -913,7 +1044,11 @@ impl GitCometView {
                     .child(
                         div()
                             .w_full()
-                            .max_w(scaled_px(HOME_MAX_WIDTH_PX))
+                            .max_w(scaled_px(if single_column {
+                                640.0
+                            } else {
+                                HOME_MAX_WIDTH_PX
+                            }))
                             .flex()
                             .flex_col()
                             .gap(scaled_px(12.0))
@@ -975,6 +1110,7 @@ impl GitCometView {
                             .child(self.home.clone()),
                     ),
             )
+            .children(dropzone_overlay)
             .into_any_element()
     }
 }

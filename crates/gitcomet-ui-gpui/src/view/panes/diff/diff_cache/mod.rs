@@ -952,6 +952,7 @@ impl DiffRenderer {
         self.diff_word_highlights.clear();
         self.diff_word_highlights_inflight = None;
         self.diff_file_stats.clear();
+        self.diff_file_header_src_indices.clear();
         self.clear_diff_text_style_caches();
         self.clear_diff_selection_state();
         self.diff_preview_is_new_file = false;
@@ -1029,6 +1030,7 @@ impl DiffRenderer {
         for (src_ix, click_kind) in self.diff_click_kinds.iter().enumerate() {
             match click_kind {
                 DiffClickKind::FileHeader => {
+                    self.diff_file_header_src_indices.push(src_ix);
                     let Some(line) = diff.lines.get(src_ix) else {
                         continue;
                     };
