@@ -17,6 +17,7 @@ pub fn diff_stat(theme: AppTheme, scale: impl Into<UiScale>, added: usize, remov
             .flex()
             .justify_end()
             .text_size(scale.ui_text(12.0))
+            .font_features(crate::font_preferences::ui_tabular_font_features())
             .text_color(color)
             .child(text)
     };
@@ -51,7 +52,8 @@ pub fn diff_stat_optional(
             .min_w(part_min_w)
             .flex()
             .justify_end()
-            .text_xs()
+            .text_size(scale.ui_text(12.0))
+            .font_features(crate::font_preferences::ui_tabular_font_features())
             .text_color(color)
             .child(text)
     };

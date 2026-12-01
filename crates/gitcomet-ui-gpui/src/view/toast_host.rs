@@ -1649,18 +1649,13 @@ impl ToastHost {
         theme: AppTheme,
         ui_scale_percent: u32,
         toast: &ToastState,
+        motion_enabled: bool,
         message: impl IntoElement,
         close: impl IntoElement,
     ) -> AnyElement {
         let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
         let leaving = toast.leaving;
-        // A new id restarts the animation state for the fade-out.
-        let (animation_id, duration) = if leaving {
-            ("toast_leaving", toast_fade_out_duration())
-        } else {
-            ("toast", toast_fade_in_duration())
-        };
-        div()
+        let card = div()
             .relative()
             .child(components::toast(
                 theme,
@@ -1674,20 +1669,38 @@ impl ToastHost {
                     .top(scaled_px(12.0))
                     .right(scaled_px(10.0))
                     .child(close),
-            )
-            .with_animation(
-                (animation_id, toast.id),
-                Animation::new(duration).with_easing(gpui::quadratic),
-                move |toast, delta| {
-                    let (opacity, slide_x) = if leaving {
-                        (1.0 - delta, -delta * TOAST_SLIDE_PX)
-                    } else {
-                        (delta, -(1.0 - delta) * TOAST_SLIDE_PX)
-                    };
-                    toast.opacity(opacity).relative().left(px(slide_x))
-                },
-            )
-            .into_any_element()
+            );
+        if !motion_enabled {
+            return if leaving {
+                card.opacity(0.0).into_any_element()
+            } else {
+                card.into_any_element()
+            };
+        }
+        // A new id restarts the animation state for the fade-out.
+        let (animation_id, duration) = if leaving {
+            ("toast_leaving", toast_fade_out_duration())
+        } else {
+            ("toast", toast_fade_in_duration())
+        };
+        let easing: fn(f32) -> f32 = if leaving {
+            crate::motion::ease_out_cubic
+        } else {
+            crate::motion::ease_out_quint
+        };
+        card.with_animation(
+            (animation_id, toast.id),
+            Animation::new(duration).with_easing(easing),
+            move |toast, delta| {
+                let (opacity, slide_x) = if leaving {
+                    (1.0 - delta, -delta * TOAST_SLIDE_PX)
+                } else {
+                    (delta, -(1.0 - delta) * TOAST_SLIDE_PX)
+                };
+                toast.opacity(opacity).relative().left(px(slide_x))
+            },
+        )
+        .into_any_element()
     }
 
     /// An error in brief: what failed, where the output starts, and Show for
@@ -1929,7 +1942,14 @@ impl Render for ToastHost {
                             notice,
                             cx,
                         );
-                        return Self::render_toast_frame(theme, ui_scale_percent, &t, body, close);
+                        return Self::render_toast_frame(
+                            theme,
+                            ui_scale_percent,
+                            &t,
+                            crate::motion::is_enabled(cx),
+                            body,
+                            close,
+                        );
                     }
                 };
                 let message_scroll = div()
@@ -2008,7 +2028,14 @@ impl Render for ToastHost {
                     )
                     .when_some(action_buttons, |this, buttons| this.child(buttons));
 
-                Self::render_toast_frame(theme, ui_scale_percent, &t, message, close)
+                Self::render_toast_frame(
+                    theme,
+                    ui_scale_percent,
+                    &t,
+                    crate::motion::is_enabled(cx),
+                    message,
+                    close,
+                )
             })
             .collect::<Vec<_>>();
         children.extend(more_errors);

@@ -214,10 +214,10 @@ impl GitCometView {
             preferences.appearance.ui_scale_percent = percent;
         });
         self.pane_resize = None;
-        self.sidebar_width_anim_seq = self.sidebar_width_anim_seq.wrapping_add(1);
-        self.details_width_anim_seq = self.details_width_anim_seq.wrapping_add(1);
         self.sidebar_width_animating = false;
         self.details_width_animating = false;
+        self.sidebar_width_anim = None;
+        self.details_width_anim = None;
 
         ui_scale::apply_to_window(window, percent);
         crate::app::ensure_window_respects_min_size(

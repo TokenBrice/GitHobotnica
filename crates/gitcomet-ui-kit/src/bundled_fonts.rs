@@ -8,6 +8,8 @@ pub use gitcomet_fonts::{
 
 const FILTERED_FONT_ALIASES: &[&str] = &[
     "Fira Code SemiBold",
+    "IBM Plex Sans Medm",
+    "IBM Plex Sans Medium",
     "IBM Plex Sans SmBld",
     "IBM Plex Sans SemiBold",
     "Lilex Italic",

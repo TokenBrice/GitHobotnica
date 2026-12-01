@@ -1,6 +1,18 @@
+use crate::elevation::{ElevationLevel, elevation_shadows};
 use crate::theme::{AppTheme, with_alpha};
 use gpui::prelude::*;
 use gpui::{Div, Stateful, div, px};
+
+pub(crate) fn modal_scrim_background(theme: AppTheme) -> gpui::Rgba {
+    with_alpha(theme.colors.shadow, if theme.is_dark { 0.35 } else { 0.22 })
+}
+
+pub(crate) fn modal_surface_background(theme: AppTheme) -> gpui::Rgba {
+    with_alpha(
+        theme.colors.surface.raised,
+        if theme.is_dark { 0.99 } else { 0.96 },
+    )
+}
 
 /// Full-window backdrop shared by modal overlays.
 ///
@@ -15,20 +27,21 @@ pub fn modal_scrim(theme: AppTheme) -> Stateful<Div> {
         .left_0()
         .size_full()
         .rounded(px(theme.radii.window))
-        .bg(with_alpha(
-            theme.colors.shadow,
-            if theme.is_dark { 0.35 } else { 0.22 },
-        ))
+        .rounded_smoothing_ios()
+        .bg(modal_scrim_background(theme))
         .occlude()
 }
 
 /// Shared visual shell for scrim-backed modal content.
 pub fn modal_surface(theme: AppTheme) -> Div {
     div()
-        .bg(theme.colors.surface.raised)
+        .bg(modal_surface_background(theme))
+        .backdrop_blur(px(16.0))
         .border_1()
         .border_color(theme.colors.stroke.default)
         .rounded(px(theme.radii.popover))
+        .rounded_smoothing_ios()
+        .shadow(elevation_shadows(theme, ElevationLevel::Modal))
         .overflow_hidden()
 }
 
@@ -44,5 +57,7 @@ pub fn popover_surface(theme: AppTheme) -> Div {
         .border_1()
         .border_color(theme.colors.stroke.default)
         .rounded(px(theme.radii.popover))
+        .rounded_smoothing_ios()
+        .shadow(elevation_shadows(theme, ElevationLevel::Popover))
         .overflow_hidden()
 }

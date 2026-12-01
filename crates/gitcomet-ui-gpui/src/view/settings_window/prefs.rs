@@ -30,6 +30,7 @@ impl SettingsWindowView {
             windows_renderer: None,
             browser_open_target: Some(self.browser_open_target.key().to_string()),
             ui_density: Some(self.appearance_metrics.density.key().to_string()),
+            motion_mode: Some(self.motion_mode.key().to_string()),
             ui_font_size_px: Some(self.appearance_metrics.ui_font_size_px),
             editor_font_size_px: Some(self.appearance_metrics.editor_font_size_px),
             markdown_preview_font_size_px: Some(
@@ -1318,5 +1319,19 @@ impl SettingsWindowView {
         }
         self.appearance_metrics.density = density;
         self.publish_appearance(cx);
+    }
+
+    pub(super) fn set_motion_mode(
+        &mut self,
+        mode: crate::motion::MotionMode,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.motion_mode == mode {
+            return;
+        }
+        self.motion_mode = mode;
+        crate::motion::set_motion_mode(mode, cx);
+        self.persist_preferences(cx);
+        cx.notify();
     }
 }

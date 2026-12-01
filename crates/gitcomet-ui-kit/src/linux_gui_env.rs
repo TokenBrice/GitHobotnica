@@ -8,6 +8,9 @@ use std::sync::OnceLock;
 const WINDOW_FRAME_ENV: &str = "GITCOMET_WINDOW_FRAME";
 const HYPRLAND_ENV: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 const SWAY_ENV: &str = "SWAYSOCK";
+const NIRI_ENV: &str = "NIRI_SOCKET";
+const RIVER_ENV: &str = "RIVER";
+const XDG_CURRENT_DESKTOP_ENV: &str = "XDG_CURRENT_DESKTOP";
 
 /// Who draws the frame around a window -- its outline and rounded corners. The
 /// app's own title bar, tabs and controls stay either way.
@@ -61,10 +64,23 @@ fn reads_session_desktop() -> bool {
 fn tiling_wm_from_sources(
     hyprland: Option<&std::ffi::OsStr>,
     sway: Option<&std::ffi::OsStr>,
+    niri: Option<&std::ffi::OsStr>,
+    river: Option<&std::ffi::OsStr>,
+    xdg_current_desktop: Option<&std::ffi::OsStr>,
 ) -> bool {
-    [hyprland, sway]
+    let has_env = [hyprland, sway, niri, river]
         .into_iter()
-        .any(|value| value.is_some_and(|value| !value.is_empty()))
+        .any(|value| value.is_some_and(|value| !value.is_empty()));
+    if has_env {
+        return true;
+    }
+    xdg_current_desktop
+        .and_then(|value| value.to_str())
+        .is_some_and(|desktop| {
+            desktop
+                .split(':')
+                .any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "niri" | "river"))
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -121,7 +137,7 @@ impl LinuxGuiEnvironment {
     }
 
     /// Whether the session runs a tiling compositor that borders, rounds,
-    /// moves and closes windows itself: Hyprland or Sway.
+    /// moves and closes windows itself: Hyprland, Sway, Niri, or River.
     pub fn is_tiling_wm() -> bool {
         static TILING_WM: OnceLock<bool> = OnceLock::new();
         reads_session_desktop()
@@ -129,6 +145,9 @@ impl LinuxGuiEnvironment {
                 tiling_wm_from_sources(
                     std::env::var_os(HYPRLAND_ENV).as_deref(),
                     std::env::var_os(SWAY_ENV).as_deref(),
+                    std::env::var_os(NIRI_ENV).as_deref(),
+                    std::env::var_os(RIVER_ENV).as_deref(),
+                    std::env::var_os(XDG_CURRENT_DESKTOP_ENV).as_deref(),
                 )
             })
     }
@@ -242,20 +261,81 @@ mod tests {
     }
 
     #[test]
-    fn hyprland_and_sway_are_tiling_compositors() {
+    fn hyprland_sway_niri_and_river_are_tiling_compositors() {
         let set = Some(std::ffi::OsStr::new("a1b2c3_1764374400_123456"));
         let empty = Some(std::ffi::OsStr::new(""));
-        assert!(tiling_wm_from_sources(set, None), "Hyprland");
+        assert!(
+            tiling_wm_from_sources(set, None, None, None, None),
+            "Hyprland"
+        );
         assert!(
             tiling_wm_from_sources(
                 None,
-                Some(std::ffi::OsStr::new("/run/user/1000/sway-ipc.sock"))
+                Some(std::ffi::OsStr::new("/run/user/1000/sway-ipc.sock")),
+                None,
+                None,
+                None,
             ),
             "Sway"
         );
-        assert!(!tiling_wm_from_sources(None, None), "a floating desktop");
         assert!(
-            !tiling_wm_from_sources(empty, empty),
+            tiling_wm_from_sources(
+                None,
+                None,
+                Some(std::ffi::OsStr::new("/run/user/1000/niri.wayland-1.sock")),
+                None,
+                None,
+            ),
+            "Niri via NIRI_SOCKET"
+        );
+        assert!(
+            tiling_wm_from_sources(None, None, None, Some(std::ffi::OsStr::new("1")), None,),
+            "River via RIVER"
+        );
+        assert!(
+            tiling_wm_from_sources(
+                None,
+                None,
+                None,
+                None,
+                Some(std::ffi::OsStr::new("wlroots:Niri")),
+            ),
+            "Niri via XDG_CURRENT_DESKTOP"
+        );
+        assert!(
+            tiling_wm_from_sources(None, None, None, None, Some(std::ffi::OsStr::new("river")),),
+            "River via XDG_CURRENT_DESKTOP"
+        );
+        assert!(
+            !tiling_wm_from_sources(
+                None,
+                None,
+                None,
+                None,
+                Some(std::ffi::OsStr::new("X-Driver")),
+            ),
+            "substring match like X-Driver must not false-positive as river"
+        );
+        assert!(
+            !tiling_wm_from_sources(
+                None,
+                None,
+                None,
+                None,
+                Some(std::ffi::OsStr::new("wlroots:X-Driver:miniri")),
+            ),
+            "non-exact colon-delimited tokens must not match niri or river"
+        );
+        assert!(
+            !tiling_wm_from_sources(None, None, None, None, Some(std::ffi::OsStr::new("GNOME")),),
+            "GNOME is a floating desktop"
+        );
+        assert!(
+            !tiling_wm_from_sources(None, None, None, None, None),
+            "a floating desktop"
+        );
+        assert!(
+            !tiling_wm_from_sources(empty, empty, empty, empty, empty),
             "an exported but empty variable names no compositor"
         );
     }

@@ -629,6 +629,7 @@ pub(crate) struct SettingsWindowView {
     pub(super) window_controls_mode: crate::kit::window_chrome::controls::WindowControlsMode,
     pub(super) browser_open_target: crate::app::BrowserOpenTarget,
     appearance_metrics: Appearance,
+    motion_mode: crate::motion::MotionMode,
     font_size_inputs: [Entity<components::TextInput>; 3],
     _font_size_subscriptions: Vec<gpui::Subscription>,
     ui_font_family: String,
@@ -1128,6 +1129,8 @@ impl SettingsWindowView {
         let ui_session = session::load();
         let ui_preferences = UiPreferences::from_session(&ui_session);
         crate::session_ui::initialize_appearance(&ui_session, cx);
+        crate::session_ui::initialize_motion(&ui_session, cx);
+        let motion_mode = crate::motion::motion_mode(cx);
         let ui_scale = crate::session_ui::ui_scale(&ui_session, cx);
         let window_controls = crate::session_ui::window_controls(&ui_session, cx);
         let browser_open_target = ui_session
@@ -1533,6 +1536,7 @@ impl SettingsWindowView {
             extension_notice: None,
             theme_mode,
             appearance_metrics,
+            motion_mode,
             font_size_inputs,
             _font_size_subscriptions: font_size_subscriptions,
             theme: theme.with_appearance(appearance_metrics),

@@ -27,6 +27,10 @@ pub(crate) fn initialize_appearance(session: &UiSession, cx: &mut App) {
     appearance::initialize(appearance_preferences(session), cx);
 }
 
+pub(crate) fn initialize_motion(session: &UiSession, cx: &mut App) {
+    crate::motion::initialize(session.motion_mode.as_deref(), cx);
+}
+
 /// The default UI scale new windows open at, seeded from the session once.
 pub(crate) fn ui_scale<C: BorrowAppContext>(session: &UiSession, cx: &mut C) -> AppUiScale {
     ui_scale::default_or_initialize(session.ui_scale_percent, cx)

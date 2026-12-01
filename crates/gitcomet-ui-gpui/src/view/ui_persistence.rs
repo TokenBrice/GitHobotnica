@@ -196,6 +196,7 @@ impl GitCometView {
                             window_controls_mode: None,
                             browser_open_target: None,
                             ui_density: Some(crate::appearance::current(cx).density.key().to_string()),
+                            motion_mode: Some(crate::motion::motion_mode(cx).key().to_string()),
                             ui_font_size_px: Some(crate::appearance::current(cx).ui_font_size_px),
                             editor_font_size_px: Some(crate::appearance::current(cx).editor_font_size_px),
                             markdown_preview_font_size_px: Some(crate::appearance::current(cx).markdown_preview_font_size_px),

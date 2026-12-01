@@ -124,7 +124,7 @@ pub fn empty_state(
         .child(
             div()
                 .text_size(theme.ui_text(18.0))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.colors.foreground.primary)
                 .child(title.into()),
         )

@@ -359,7 +359,7 @@ impl InteractionStyle {
 
         let hover = persistent.map_or(self.hover, |bg| StyleRefinement::default().bg(bg));
         let pressed = persistent.map_or(self.pressed, |bg| StyleRefinement::default().bg(bg));
-        control
+        let control = control
             .cursor(CursorStyle::PointingHand)
             .when(self.hover_feedback, |control| {
                 control.hover_style(move |mut style| {
@@ -370,7 +370,16 @@ impl InteractionStyle {
             .active_style(move |mut style| {
                 style.refine(&pressed);
                 style
+            });
+        if crate::motion::transitions_enabled() {
+            control.transitions(|t| {
+                t.bg(crate::motion::micro_motion())
+                    .border_color(crate::motion::micro_motion())
+                    .text_color(crate::motion::micro_motion())
             })
+        } else {
+            control
+        }
     }
 }
 

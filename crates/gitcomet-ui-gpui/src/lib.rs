@@ -9,8 +9,9 @@ pub use browser_requests::{
 // Foundations live in the UI kit; these keep the host's `crate::` paths.
 pub(crate) use gitcomet_ui_kit as kit;
 pub(crate) use gitcomet_ui_kit::{
-    appearance, bundled_fonts, clipboard, font_preferences, linux_gui_env, press_gesture,
-    text_runs, text_selection, text_selection_owner, ui_probe, ui_runtime, ui_scale, window_focus,
+    appearance, bundled_fonts, clipboard, elevation, font_preferences, linux_gui_env, motion,
+    press_gesture, text_runs, text_selection, text_selection_owner, ui_probe, ui_runtime, ui_scale,
+    window_focus,
 };
 mod assets;
 pub(crate) mod avatar_cache;

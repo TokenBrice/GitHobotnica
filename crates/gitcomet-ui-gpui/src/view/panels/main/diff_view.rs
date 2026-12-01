@@ -1568,15 +1568,22 @@ impl DiffRenderer {
             this.deactivate_diff_search(window, cx);
             cx.notify();
         })
-        .render(theme, ui_scale, cx)
-        .with_animation(
-            "diff_search_overlay_mount",
-            Animation::new(Duration::from_millis(120)).with_easing(gpui::quadratic),
-            |panel, delta| {
-                let slide_y = (1.0 - delta) * -8.0;
-                panel.opacity(delta).relative().top(px(slide_y))
-            },
-        );
+        .render(theme, ui_scale, cx);
+        let panel = if crate::motion::is_enabled(cx) {
+            panel
+                .with_animation(
+                    "diff_search_overlay_mount",
+                    Animation::new(crate::motion::OVERLAY_ENTER_DURATION)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |panel, delta| {
+                        let slide_y = (1.0 - delta) * -8.0;
+                        panel.opacity(delta).relative().top(px(slide_y))
+                    },
+                )
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        };
 
         let overlay_panel = div()
             .id("diff_search_overlay_panel")

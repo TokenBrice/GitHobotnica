@@ -1129,20 +1129,25 @@ impl MainPaneView {
             );
 
         if is_drag_source {
-            row_div
-                .with_animation(
-                    ("irebase_source_dim", ix),
-                    Animation::new(Duration::from_millis(120)).with_easing(gpui::ease_out_quint()),
-                    |d, delta| d.opacity(1.0 - 0.6 * delta),
-                )
-                .into_any_element()
+            if crate::motion::is_enabled(cx) {
+                row_div
+                    .with_animation(
+                        ("irebase_source_dim", ix),
+                        Animation::new(Duration::from_millis(120))
+                            .with_easing(crate::motion::ease_out_quint),
+                        |d, delta| d.opacity(1.0 - 0.6 * delta),
+                    )
+                    .into_any_element()
+            } else {
+                row_div.opacity(0.4).into_any_element()
+            }
         } else if let Some((aix, bix, ver)) = reorder_anim {
-            if ix == aix || ix == bix {
+            if (ix == aix || ix == bix) && crate::motion::is_enabled(cx) {
                 row_div
                     .with_animation(
                         format!("reorder_{ix}_{ver}"),
                         Animation::new(Duration::from_millis(200))
-                            .with_easing(gpui::ease_out_quint()),
+                            .with_easing(crate::motion::ease_out_quint),
                         |d, delta| d.opacity(delta),
                     )
                     .into_any_element()

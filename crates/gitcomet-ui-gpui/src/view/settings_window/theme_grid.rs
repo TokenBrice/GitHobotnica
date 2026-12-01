@@ -44,8 +44,8 @@ impl OrbPaint {
         let preview = |key: &str| themes.get(key).map(|option| option.preview);
         match mode {
             ThemeMode::Automatic => Some(Self::Split {
-                light: preview(crate::theme::DEFAULT_LIGHT_THEME_KEY)?,
-                dark: preview(crate::theme::DEFAULT_DARK_THEME_KEY)?,
+                light: preview(crate::theme::default_light_theme_key())?,
+                dark: preview(crate::theme::default_dark_theme_key())?,
             }),
             ThemeMode::Named(key) => preview(key).map(Self::Single),
         }

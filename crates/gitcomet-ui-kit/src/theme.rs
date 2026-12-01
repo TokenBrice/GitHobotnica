@@ -113,6 +113,10 @@ pub struct StrokeColors {
     pub default: Rgba,
     /// Necessary control boundaries; bundled light themes keep this at 3:1.
     pub control: Rgba,
+    /// Translucent structural hairline for panes, cards, and menu dividers.
+    pub hairline: Rgba,
+    /// 1px inset top specular edge highlight on elevated surfaces.
+    pub highlight: Rgba,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -412,7 +416,7 @@ pub struct Radii {
 }
 
 fn default_radius_control() -> f32 {
-    8.0
+    6.0
 }
 
 fn default_radius_popover() -> f32 {
@@ -528,14 +532,12 @@ impl AppTheme {
     pub fn default_for_window_appearance(appearance: WindowAppearance) -> Self {
         match appearance {
             WindowAppearance::Light | WindowAppearance::VibrantLight => {
-                Self::from_key(DEFAULT_LIGHT_THEME_KEY).unwrap_or_else(|| {
-                    panic!("missing default light theme `{DEFAULT_LIGHT_THEME_KEY}`")
-                })
+                let key = default_light_theme_key();
+                Self::from_key(key).unwrap_or_else(|| panic!("missing default light theme `{key}`"))
             }
             WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                Self::from_key(DEFAULT_DARK_THEME_KEY).unwrap_or_else(|| {
-                    panic!("missing default dark theme `{DEFAULT_DARK_THEME_KEY}`")
-                })
+                let key = default_dark_theme_key();
+                Self::from_key(key).unwrap_or_else(|| panic!("missing default dark theme `{key}`"))
             }
         }
     }
@@ -559,6 +561,28 @@ impl AppTheme {
         Self::from_key(DEFAULT_LIGHT_THEME_KEY)
             .unwrap_or_else(|| panic!("missing default light theme `{DEFAULT_LIGHT_THEME_KEY}`"))
     }
+}
+
+pub fn default_dark_theme_key() -> &'static str {
+    default_dark_theme_key_for(gitcomet_base::identity::current().branding())
+}
+
+pub fn default_light_theme_key() -> &'static str {
+    default_light_theme_key_for(gitcomet_base::identity::current().branding())
+}
+
+fn default_dark_theme_key_for(branding: gitcomet_base::identity::ProductBranding) -> &'static str {
+    branding
+        .default_dark_theme_key
+        .filter(|key| is_embedded_theme_key(key))
+        .unwrap_or(DEFAULT_DARK_THEME_KEY)
+}
+
+fn default_light_theme_key_for(branding: gitcomet_base::identity::ProductBranding) -> &'static str {
+    branding
+        .default_light_theme_key
+        .filter(|key| is_embedded_theme_key(key))
+        .unwrap_or(DEFAULT_LIGHT_THEME_KEY)
 }
 
 pub fn available_themes() -> Vec<ThemeOption> {
@@ -848,6 +872,10 @@ struct ThemeFileStrokeColors {
     subtle: ThemeColor,
     default: ThemeColor,
     control: ThemeColor,
+    #[serde(default)]
+    hairline: Option<ThemeColor>,
+    #[serde(default)]
+    highlight: Option<ThemeColor>,
 }
 
 #[derive(Deserialize)]
@@ -1182,6 +1210,23 @@ impl From<ThemeFile> for AppTheme {
             word_background: set.word_background.into_rgba(),
             focused_background: set.focused_background.into_rgba(),
         };
+        let foreground_colors = ForegroundColors {
+            primary: foreground.primary.into_rgba(),
+            secondary: foreground.secondary.into_rgba(),
+            disabled: foreground.disabled.into_rgba(),
+            placeholder: foreground.placeholder.into_rgba(),
+            emphasis: foreground.emphasis.into_rgba(),
+        };
+        let default_hairline = if is_dark {
+            with_alpha(foreground_colors.emphasis, 0.08)
+        } else {
+            with_alpha(foreground_colors.primary, 0.08)
+        };
+        let default_highlight = if is_dark {
+            with_alpha(foreground_colors.emphasis, 0.12)
+        } else {
+            with_alpha(gpui::rgb(0xffffff), 0.72)
+        };
         let colors = Colors {
             surface: SurfaceColors {
                 canvas: surface.canvas.into_rgba(),
@@ -1190,17 +1235,19 @@ impl From<ThemeFile> for AppTheme {
                 raised: surface.raised.into_rgba(),
                 input: surface.input.into_rgba(),
             },
-            foreground: ForegroundColors {
-                primary: foreground.primary.into_rgba(),
-                secondary: foreground.secondary.into_rgba(),
-                disabled: foreground.disabled.into_rgba(),
-                placeholder: foreground.placeholder.into_rgba(),
-                emphasis: foreground.emphasis.into_rgba(),
-            },
+            foreground: foreground_colors,
             stroke: StrokeColors {
                 subtle: stroke.subtle.into_rgba(),
                 default: stroke.default.into_rgba(),
                 control: stroke.control.into_rgba(),
+                hairline: stroke
+                    .hairline
+                    .map(ThemeColor::into_rgba)
+                    .unwrap_or(default_hairline),
+                highlight: stroke
+                    .highlight
+                    .map(ThemeColor::into_rgba)
+                    .unwrap_or(default_highlight),
             },
             interaction: InteractionColors {
                 hover_overlay: interaction.hover_overlay.into_rgba(),
@@ -1566,27 +1613,56 @@ fn theme_option_order(left: &ThemeOption, right: &ThemeOption) -> std::cmp::Orde
         .then_with(|| left.key.cmp(&right.key))
 }
 
-/// The house themes carry the product's name ("<Product> Dark").
-fn house_theme_label(key: &str, label: String) -> String {
+/// The house themes carry the product's name ("<Product> Dark") unless the
+/// product selects its own bundled default themes, in which case both those
+/// themes and the GitComet pair keep their authored labels.
+fn house_theme_label_for(
+    key: &str,
+    label: String,
+    default_dark_key: &str,
+    default_light_key: &str,
+    display_name: &str,
+) -> String {
+    if default_dark_key != DEFAULT_DARK_THEME_KEY || default_light_key != DEFAULT_LIGHT_THEME_KEY {
+        return label;
+    }
     let appearance = match key {
         DEFAULT_DARK_THEME_KEY => "Dark",
         DEFAULT_LIGHT_THEME_KEY => "Light",
         _ => return label,
     };
-    format!(
-        "{} {appearance}",
-        gitcomet_base::identity::current().display_name()
+    format!("{display_name} {appearance}")
+}
+
+fn house_theme_label(key: &str, label: String) -> String {
+    house_theme_label_for(
+        key,
+        label,
+        default_dark_theme_key(),
+        default_light_theme_key(),
+        gitcomet_base::identity::current().display_name(),
     )
 }
 
-/// GitComet's two defaults, then its alternate house palette.
-fn theme_option_rank(key: &str) -> u8 {
-    match key {
-        DEFAULT_DARK_THEME_KEY => 0,
-        DEFAULT_LIGHT_THEME_KEY => 1,
-        AMBER_DARK_THEME_KEY => 2,
-        _ => 3,
+/// The product's default dark/light themes first, then GitComet's alternate
+/// house palette when using the default pair.
+fn theme_option_rank_for(key: &str, default_dark_key: &str, default_light_key: &str) -> u8 {
+    if key == default_dark_key {
+        0
+    } else if key == default_light_key {
+        1
+    } else if default_dark_key == DEFAULT_DARK_THEME_KEY
+        && default_light_key == DEFAULT_LIGHT_THEME_KEY
+        && key == AMBER_DARK_THEME_KEY
+    {
+        2
+    } else {
+        3
     }
+}
+
+fn theme_option_rank(key: &str) -> u8 {
+    theme_option_rank_for(key, default_dark_theme_key(), default_light_theme_key())
 }
 
 fn runtime_themes() -> Arc<FxHashMap<String, RuntimeThemeSpec>> {

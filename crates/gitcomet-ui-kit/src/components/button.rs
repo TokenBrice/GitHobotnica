@@ -622,6 +622,7 @@ impl Button {
             })
             .bg(bg)
             .text_size(ui_scale.ui_text(14.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(text)
             .child(inner);
 

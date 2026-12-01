@@ -45,6 +45,7 @@ pub struct UiSession {
     pub windows_renderer: Option<String>,
     pub browser_open_target: Option<String>,
     pub ui_density: Option<String>,
+    pub motion_mode: Option<String>,
     pub ui_font_size_px: Option<u32>,
     pub editor_font_size_px: Option<u32>,
     pub markdown_preview_font_size_px: Option<u32>,
@@ -202,6 +203,8 @@ pub(crate) struct UiSessionFile {
     browser_open_target: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     ui_density: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    motion_mode: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     ui_font_size_px: Option<u32>,
     #[serde(default, deserialize_with = "lenient")]
@@ -520,6 +523,7 @@ pub fn load_from_path(path: &Path) -> UiSession {
         windows_renderer: file.windows_renderer,
         browser_open_target: file.browser_open_target,
         ui_density: file.ui_density,
+        motion_mode: file.motion_mode,
         ui_font_size_px: file.ui_font_size_px,
         editor_font_size_px: file.editor_font_size_px,
         markdown_preview_font_size_px: file.markdown_preview_font_size_px,

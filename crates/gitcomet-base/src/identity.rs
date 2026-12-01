@@ -350,6 +350,12 @@ pub struct ProductBranding {
     /// The line under the product name on the Home screen; `None` shows
     /// none. GitComet's identity sets its own.
     pub tagline: Option<&'static str>,
+    /// Bundled dark theme key used by default (and by Automatic in dark mode).
+    /// `None` uses the kit's default dark theme.
+    pub default_dark_theme_key: Option<&'static str>,
+    /// Bundled light theme key used by default (and by Automatic in light mode).
+    /// `None` uses the kit's default light theme.
+    pub default_light_theme_key: Option<&'static str>,
 }
 
 impl ProductBranding {
@@ -363,6 +369,8 @@ impl ProductBranding {
             splash_backdrop_dark_png: None,
             splash_backdrop_light_png: None,
             tagline: None,
+            default_dark_theme_key: None,
+            default_light_theme_key: None,
         }
     }
 
@@ -398,6 +406,12 @@ impl ProductBranding {
     ) -> Self {
         self.splash_backdrop_dark_png = Some(dark);
         self.splash_backdrop_light_png = Some(light);
+        self
+    }
+
+    pub const fn with_default_themes(mut self, dark: &'static str, light: &'static str) -> Self {
+        self.default_dark_theme_key = Some(dark);
+        self.default_light_theme_key = Some(light);
         self
     }
 }
@@ -953,6 +967,25 @@ mod tests {
         assert_eq!(branding.splash_backdrop_dark_png, Some(&b"dark"[..]));
         assert_eq!(branding.splash_backdrop_light_png, Some(&b"light"[..]));
         assert_eq!(branding.app_icon_png, None);
+        assert_eq!(branding.default_dark_theme_key, None);
+        assert_eq!(branding.default_light_theme_key, None);
+
+        const THEMED: ProductBranding =
+            ProductBranding::new().with_default_themes("custom_dark", "custom_light");
+        assert_eq!(THEMED.default_dark_theme_key, Some("custom_dark"));
+        assert_eq!(THEMED.default_light_theme_key, Some("custom_light"));
+        assert_eq!(
+            ProductIdentity::gitcomet()
+                .branding()
+                .default_dark_theme_key,
+            None
+        );
+        assert_eq!(
+            ProductIdentity::gitcomet()
+                .branding()
+                .default_light_theme_key,
+            None
+        );
     }
 
     #[test]

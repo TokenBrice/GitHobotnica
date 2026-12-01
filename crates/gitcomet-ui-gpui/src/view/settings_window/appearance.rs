@@ -156,6 +156,7 @@ impl SettingsWindowView {
         }
 
         card = card.child(self.density_control(cx));
+        card = card.child(self.motion_control(cx));
         card = card.child(window_controls_row);
         if self.expanded_section == Some(SettingsSection::WindowControls) {
             let mut detail =

@@ -203,6 +203,66 @@ impl TypeScale {
     pub const DISPLAY: f32 = 20.0;
 }
 
+/// Paired font size, line height (in design pixels at the default 14 px UI
+/// font), and weight for semantic UI roles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypeStyle {
+    pub size: f32,
+    pub line_height: f32,
+    pub weight: gpui::FontWeight,
+}
+
+impl TypeStyle {
+    /// Timestamps, counters, and fine print.
+    pub const CAPTION: Self = Self {
+        size: TypeScale::CAPTION,
+        line_height: 16.0,
+        weight: gpui::FontWeight::NORMAL,
+    };
+    /// Compact uppercase/tracked section labels and sidebar headers.
+    pub const SECTION_HEADER: Self = Self {
+        size: 11.0,
+        line_height: 16.0,
+        weight: gpui::FontWeight::SEMIBOLD,
+    };
+    /// Secondary lines and dense lists.
+    pub const BODY_SM: Self = Self {
+        size: TypeScale::BODY_SM,
+        line_height: 18.0,
+        weight: gpui::FontWeight::NORMAL,
+    };
+    /// Compact interactive labels, tabs, and badges.
+    pub const LABEL: Self = Self {
+        size: TypeScale::BODY_SM,
+        line_height: 18.0,
+        weight: gpui::FontWeight::MEDIUM,
+    };
+    /// Running body text.
+    pub const BODY: Self = Self {
+        size: TypeScale::BODY,
+        line_height: 20.0,
+        weight: gpui::FontWeight::NORMAL,
+    };
+    /// Standard button and control labels.
+    pub const CONTROL: Self = Self {
+        size: TypeScale::BODY,
+        line_height: 20.0,
+        weight: gpui::FontWeight::MEDIUM,
+    };
+    /// Section and dialog titles.
+    pub const TITLE: Self = Self {
+        size: TypeScale::TITLE,
+        line_height: 22.0,
+        weight: gpui::FontWeight::SEMIBOLD,
+    };
+    /// Page headings.
+    pub const DISPLAY: Self = Self {
+        size: TypeScale::DISPLAY,
+        line_height: 26.0,
+        weight: gpui::FontWeight::SEMIBOLD,
+    };
+}
+
 pub fn current(cx: &App) -> Appearance {
     cx.try_global::<Appearance>().copied().unwrap_or_default()
 }
@@ -335,6 +395,20 @@ mod tests {
         let appearance = Appearance::default();
         assert_eq!(appearance.ui_text(TypeScale::BODY), TypeScale::BODY);
         assert_eq!(FontRole::Ui.default_size() as f32, TypeScale::BODY);
+        for style in [
+            TypeStyle::SECTION_HEADER,
+            TypeStyle::CAPTION,
+            TypeStyle::BODY_SM,
+            TypeStyle::LABEL,
+            TypeStyle::BODY,
+            TypeStyle::CONTROL,
+            TypeStyle::TITLE,
+            TypeStyle::DISPLAY,
+        ] {
+            assert!(style.line_height > style.size);
+        }
+        assert_eq!(TypeStyle::CONTROL.weight, gpui::FontWeight::MEDIUM);
+        assert_eq!(TypeStyle::TITLE.weight, gpui::FontWeight::SEMIBOLD);
     }
 
     #[test]

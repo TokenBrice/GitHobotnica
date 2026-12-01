@@ -1,3 +1,4 @@
+use crate::elevation::{ElevationLevel, elevation_shadows};
 use crate::theme::{AppTheme, StatusColorSet};
 use crate::ui_scale::UiScale;
 use gpui::prelude::*;
@@ -84,6 +85,8 @@ pub fn toast(
         .border_1()
         .border_color(border)
         .rounded(px(theme.radii.popover))
+        .rounded_smoothing_ios()
+        .shadow(elevation_shadows(theme, ElevationLevel::Floating))
         .text_size(theme.ui_text(14.0))
         .text_color(theme.colors.foreground.primary)
         .child(badge)

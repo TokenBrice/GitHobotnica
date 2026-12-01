@@ -1,7 +1,7 @@
 use crate::bundled_fonts;
 use gpui::{App, BorrowAppContext, FontFeatures, TextSystem, Window};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const UI_SYSTEM_FONT_FAMILY: &str = ".SystemUIFont";
 pub const DEFAULT_UI_FONT_FAMILY: &str = bundled_fonts::IBM_PLEX_SANS_FONT_FAMILY;
@@ -124,6 +124,24 @@ pub fn applied_font_features(use_font_ligatures: bool) -> FontFeatures {
     } else {
         FontFeatures::disable_ligatures()
     }
+}
+
+/// OpenType features enabling tabular numerals (`tnum`) alongside the caller's
+/// ligature preference.
+pub fn tabular_numerals_features(use_ligatures: bool) -> FontFeatures {
+    if use_ligatures {
+        FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+    } else {
+        FontFeatures(Arc::new(vec![("calt".into(), 0), ("tnum".into(), 1)]))
+    }
+}
+
+static UI_TABULAR_FONT_FEATURES: LazyLock<FontFeatures> =
+    LazyLock::new(|| tabular_numerals_features(DEFAULT_USE_FONT_LIGATURES));
+
+/// Tabular-numerals features for UI counters, badges, and statistics.
+pub fn ui_tabular_font_features() -> FontFeatures {
+    UI_TABULAR_FONT_FEATURES.clone()
 }
 
 pub fn current<C>(cx: &mut C) -> AppFontPreferences
@@ -573,6 +591,8 @@ mod tests {
             "  ".to_string(),
             "Fira Code SemiBold".to_string(),
             "Fira Code".to_string(),
+            "IBM Plex Sans Medm".to_string(),
+            "IBM Plex Sans Medium".to_string(),
             "IBM Plex Sans SmBld".to_string(),
             "IBM Plex Sans".to_string(),
             "JetBrains Mono".to_string(),
@@ -647,5 +667,22 @@ mod tests {
             FontFeatures::disable_ligatures()
         );
         assert_eq!(applied_font_features(true), FontFeatures::default());
+    }
+
+    #[test]
+    fn tabular_numerals_features_enables_tnum_and_respects_ligatures() {
+        let with_ligs = tabular_numerals_features(true);
+        assert_eq!(with_ligs.tag_value_list(), &[("tnum".into(), 1)]);
+
+        let without_ligs = tabular_numerals_features(false);
+        assert_eq!(
+            without_ligs.tag_value_list(),
+            &[("calt".into(), 0), ("tnum".into(), 1)]
+        );
+        assert_eq!(ui_tabular_font_features(), without_ligs);
+        assert!(
+            Arc::ptr_eq(&ui_tabular_font_features().0, &ui_tabular_font_features().0),
+            "ui_tabular_font_features should reuse a cached LazyLock Arc"
+        );
     }
 }

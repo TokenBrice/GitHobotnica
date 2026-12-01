@@ -79,6 +79,14 @@ fn cta_interaction(colors: CallToActionColors, theme: AppTheme) -> InteractionSt
         .focus_ring(inset_outline(colors.text, 1.0 + FOCUS_RING_WIDTH_PX))
 }
 
+/// Frosted panel fill used by [`interstitial`] cards.
+pub(crate) fn interstitial_card_background(theme: AppTheme) -> gpui::Rgba {
+    with_alpha(
+        theme.colors.surface.panel,
+        if theme.is_dark { 0.96 } else { 0.97 },
+    )
+}
+
 /// `backdrop` fills the surface behind the card (the product's artwork);
 /// `base` paints under it.
 pub fn interstitial(
@@ -115,13 +123,16 @@ pub fn interstitial(
                 .relative()
                 .w_full()
                 .max_w(ui_scale.px(INTERSTITIAL_CARD_MAX_WIDTH_PX))
-                .bg(with_alpha(
-                    theme.colors.surface.panel,
-                    if theme.is_dark { 0.96 } else { 0.98 },
-                ))
+                .bg(interstitial_card_background(theme))
+                .backdrop_blur(px(20.0))
                 .border_1()
                 .border_color(border_glow)
                 .rounded(px(theme.radii.panel))
+                .rounded_smoothing_ios()
+                .shadow(crate::elevation::elevation_shadows(
+                    theme,
+                    crate::elevation::ElevationLevel::Modal,
+                ))
                 .p_4()
                 .child(content),
         )

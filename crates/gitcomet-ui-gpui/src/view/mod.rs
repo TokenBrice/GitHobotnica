@@ -498,7 +498,6 @@ const ROW_MARK_ICON_PX: f32 = 14.0;
 
 const PANE_RESIZE_HANDLE_PX: f32 = 8.0;
 const PANE_COLLAPSED_PX: f32 = 34.0;
-const PANE_COLLAPSE_ANIM_MS: u64 = 120;
 /// Fade-in/out duration for the collapsed-sidebar section popover.
 const COLLAPSED_POPOVER_FADE_MS: u64 = 110;
 const SIDEBAR_MIN_PX: f32 = 200.0;
@@ -509,8 +508,6 @@ const DIFF_SPLIT_COL_MIN_PX: f32 = 160.0;
 
 const DIFF_TEXT_LAYOUT_CACHE_MAX_ENTRIES: usize = 4000;
 const DIFF_TEXT_LAYOUT_CACHE_PRUNE_OVERAGE: usize = 256;
-const TOAST_FADE_IN_MS: u64 = 180;
-const TOAST_FADE_OUT_MS: u64 = 220;
 const TOAST_SLIDE_PX: f32 = 12.0;
 const TERMINAL_PANEL_DEFAULT_HEIGHT_PX: f32 = 220.0;
 const TERMINAL_PANEL_RESIZE_HANDLE_PX: f32 = 6.0;

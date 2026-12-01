@@ -51,6 +51,7 @@ impl Render for GitCometView {
             // that child when resizing crosses a breakpoint.
             self.action_bar.update(cx, |_bar, cx| cx.notify());
         }
+        self.step_side_pane_width_animations(window, cx);
         self.clamp_pane_widths_to_window();
         if self.last_window_size != self.ui_window_size_last_seen {
             self.ui_window_size_last_seen = self.last_window_size;
@@ -986,9 +987,9 @@ impl GitCometView {
                         SidePane::Sidebar => this.sidebar_width,
                         SidePane::Details => this.details_width,
                     };
-                    let (width, anim_seq, animating) = this.side_pane_width_anim(handle);
-                    *anim_seq = anim_seq.wrapping_add(1);
+                    let (width, animating, active_anim) = this.side_pane_width_anim_state(handle);
                     *animating = false;
+                    *active_anim = None;
                     *width = committed;
                     let minimum = match handle {
                         SidePane::Sidebar => this.sidebar_min_width(),

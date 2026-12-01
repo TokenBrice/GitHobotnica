@@ -629,6 +629,7 @@ impl GitCometView {
         }
         .initialize(cx);
         crate::session_ui::initialize_appearance(&ui_session, cx);
+        crate::session_ui::initialize_motion(&ui_session, cx);
         ui_preferences.appearance.metrics = crate::appearance::current(cx);
         crate::session_ui::ui_scale(&ui_session, cx);
         // This window's scale: the default, unless the window has its own zoom.
@@ -1337,10 +1338,10 @@ impl GitCometView {
             details_width: initial_details_width,
             sidebar_render_width: initial_sidebar_render_width,
             details_render_width: initial_details_width,
-            sidebar_width_anim_seq: 0,
-            details_width_anim_seq: 0,
             sidebar_width_animating: false,
             details_width_animating: false,
+            sidebar_width_anim: None,
+            details_width_anim: None,
             pane_resize: None,
             last_mouse_pos: point(px(0.0), px(0.0)),
             pending_terminal_shutdown_prompt: None,
@@ -1502,49 +1503,14 @@ impl GitCometView {
 
     /// Evaluate a CSS-style `cubic-bezier(x1, y1, x2, y2)` timing function at
     /// progress `t` in `[0, 1]`. Endpoints P0=(0,0) and P3=(1,1) are implicit.
-    ///
-    /// The curve is parametric in `s`, so for a given time `t` we first solve
-    /// `bezier_x(s) = t` (a few Newton-Raphson steps — the x-curve is monotonic
-    /// for the control points we use) and then read off `bezier_y(s)`.
+    #[cfg(test)]
     pub(super) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
-        if t <= 0.0 {
-            return 0.0;
-        }
-        if t >= 1.0 {
-            return 1.0;
-        }
-
-        // B(s) = 3(1-s)^2 s c1 + 3(1-s) s^2 c2 + s^3, with c0 = 0, c3 = 1.
-        let bezier = |c1: f32, c2: f32, s: f32| {
-            let inv = 1.0 - s;
-            3.0 * inv * inv * s * c1 + 3.0 * inv * s * s * c2 + s * s * s
-        };
-        // B'(s) = 3(1-s)^2 c1 + 6(1-s) s (c2 - c1) + 3 s^2 (1 - c2).
-        let bezier_prime = |c1: f32, c2: f32, s: f32| {
-            let inv = 1.0 - s;
-            3.0 * inv * inv * c1 + 6.0 * inv * s * (c2 - c1) + 3.0 * s * s * (1.0 - c2)
-        };
-
-        let mut s = t;
-        for _ in 0..8 {
-            let x = bezier(x1, x2, s) - t;
-            if x.abs() < 1e-4 {
-                break;
-            }
-            let dx = bezier_prime(x1, x2, s);
-            if dx.abs() < 1e-6 {
-                break;
-            }
-            s = (s - x / dx).clamp(0.0, 1.0);
-        }
-
-        bezier(y1, y2, s)
+        crate::motion::cubic_bezier(x1, y1, x2, y2, t)
     }
 
-    /// Easing for pane collapse/expand: a "fast-out, slow-in" cubic bezier
-    /// (the Material standard curve) that reads smoothly in both directions.
+    /// Easing for pane collapse/expand (`cubic-bezier(0.16, 1.0, 0.3, 1.0)`).
     pub(super) fn pane_collapse_ease(t: f32) -> f32 {
-        Self::cubic_bezier(0.4, 0.0, 0.2, 1.0, t)
+        crate::motion::pane_ease(t)
     }
 
     /// Enter submits the auth prompt and Escape cancels it, from either field.
@@ -1566,98 +1532,120 @@ impl GitCometView {
         cx.notify();
     }
 
-    /// The render width, animation sequence and animating flag of `pane`.
-    pub(super) fn side_pane_width_anim(
+    /// The render width, animating flag, and active vsync interpolation state
+    /// of `pane`.
+    pub(super) fn side_pane_width_anim_state(
         &mut self,
         pane: SidePane,
-    ) -> (&mut Pixels, &mut u64, &mut bool) {
+    ) -> (&mut Pixels, &mut bool, &mut Option<SidePaneWidthAnimation>) {
         match pane {
             SidePane::Sidebar => (
                 &mut self.sidebar_render_width,
-                &mut self.sidebar_width_anim_seq,
                 &mut self.sidebar_width_animating,
+                &mut self.sidebar_width_anim,
             ),
             SidePane::Details => (
                 &mut self.details_render_width,
-                &mut self.details_width_anim_seq,
                 &mut self.details_width_animating,
+                &mut self.details_width_anim,
             ),
         }
     }
 
-    /// Eases `pane`'s render width to `target`; a newer call cancels this one.
+    /// Eases `pane`'s render width to `target` on the window's vsync loop; a
+    /// newer call replaces any active interpolation.
     fn animate_side_pane_render_width_to(
         &mut self,
         pane: SidePane,
         target: Pixels,
         cx: &mut gpui::Context<Self>,
     ) {
-        let (width, anim_seq, animating) = self.side_pane_width_anim(pane);
+        let now = cx.background_executor().now();
+        let motion_enabled = crate::motion::is_enabled(cx);
+        let (width, animating, active_anim) = self.side_pane_width_anim_state(pane);
         let start_f: f32 = (*width).into();
         let target_f: f32 = target.into();
-        *anim_seq = anim_seq.wrapping_add(1);
-        let seq = *anim_seq;
         if (start_f - target_f).abs() <= 0.5 {
             *width = target;
             *animating = false;
+            *active_anim = None;
             return;
         }
 
-        if !crate::ui_runtime::current().uses_pane_animations() {
+        if !motion_enabled {
             *width = target;
             *animating = false;
+            *active_anim = None;
             self.refresh_main_pane_after_panel_animation(cx);
             cx.notify();
             return;
         }
 
         *animating = true;
-        let started = Instant::now();
-        let duration = Duration::from_millis(PANE_COLLAPSE_ANIM_MS);
+        *active_anim = Some(SidePaneWidthAnimation {
+            start: start_f,
+            target: target_f,
+            started: now,
+            duration: crate::motion::PANE_DURATION,
+        });
+        cx.notify();
+    }
 
-        cx.spawn(
-            async move |view: WeakEntity<GitCometView>, cx: &mut gpui::AsyncApp| loop {
-                smol::Timer::after(Duration::from_millis(16)).await;
+    /// Advances any active side-pane width animations against the current frame
+    /// timestamp and requests another vsync frame only while motion remains in
+    /// flight (zero idle frames once settled).
+    pub(super) fn step_side_pane_width_animations(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let motion_enabled = crate::motion::is_enabled(cx);
+        let now = cx.background_executor().now();
+        let mut still_animating = false;
+        let mut finished_any = false;
 
-                let mut t =
-                    started.elapsed().as_secs_f32() / duration.as_secs_f32().max(f32::EPSILON);
-                if !t.is_finite() {
-                    t = 1.0;
-                }
-                let t = t.clamp(0.0, 1.0);
+        for pane in [SidePane::Sidebar, SidePane::Details] {
+            let (width, animating, active_anim) = self.side_pane_width_anim_state(pane);
+            if !*animating {
+                *active_anim = None;
+                continue;
+            }
+            let Some(state) = *active_anim else {
+                *animating = false;
+                continue;
+            };
+            if !motion_enabled {
+                *width = px(state.target);
+                *animating = false;
+                *active_anim = None;
+                finished_any = true;
+                continue;
+            }
+
+            let mut t = now.saturating_duration_since(state.started).as_secs_f32()
+                / state.duration.as_secs_f32().max(f32::EPSILON);
+            if !t.is_finite() {
+                t = 1.0;
+            }
+            let t = t.clamp(0.0, 1.0);
+            if t >= 1.0 {
+                *width = px(state.target);
+                *animating = false;
+                *active_anim = None;
+                finished_any = true;
+            } else {
                 let eased = Self::pane_collapse_ease(t);
-                let mut done = t >= 1.0;
+                *width = px(state.start + (state.target - state.start) * eased);
+                still_animating = true;
+            }
+        }
 
-                let _ = view.update(cx, |this, cx| {
-                    let (width, anim_seq, animating) = this.side_pane_width_anim(pane);
-                    if *anim_seq != seq {
-                        done = true;
-                        return;
-                    }
-
-                    let mut changed = false;
-                    let next_width = px(start_f + (target_f - start_f) * eased);
-                    if *width != next_width {
-                        *width = next_width;
-                        changed = true;
-                    }
-                    if t >= 1.0 {
-                        *width = px(target_f);
-                        *animating = false;
-                        this.refresh_main_pane_after_panel_animation(cx);
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-
-                if done {
-                    break;
-                }
-            },
-        )
-        .detach();
+        if finished_any {
+            self.refresh_main_pane_after_panel_animation(cx);
+        }
+        if still_animating {
+            window.request_animation_frame();
+        }
     }
 
     /// Brings the History view to the main canvas, from a document or a
@@ -1792,9 +1780,14 @@ impl GitCometView {
         let Some(section) = self.sidebar_collapsed_popover.take() else {
             return;
         };
-        self.sidebar_collapsed_popover_closing = Some(section);
         self.sidebar_collapsed_popover_anim_seq =
             self.sidebar_collapsed_popover_anim_seq.wrapping_add(1);
+        if !crate::motion::is_enabled(cx) {
+            self.sidebar_collapsed_popover_closing = None;
+            cx.notify();
+            return;
+        }
+        self.sidebar_collapsed_popover_closing = Some(section);
         let seq = self.sidebar_collapsed_popover_anim_seq;
         cx.notify();
 

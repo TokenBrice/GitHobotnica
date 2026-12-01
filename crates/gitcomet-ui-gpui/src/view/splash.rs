@@ -602,6 +602,11 @@ impl GitCometView {
             .flex_col()
             .min_h(px(0.0))
             .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
+            .shadow(crate::elevation::elevation_shadows(
+                theme,
+                crate::elevation::ElevationLevel::Popover,
+            ))
             .border_1()
             .border_color(theme.colors.stroke.default)
             .bg(theme.colors.surface.raised)
@@ -641,7 +646,7 @@ impl GitCometView {
         // its (definite) height, and the panel is anchored to its top. Positioned
         // to match the content card's frame (top flush, bottom margin) so the gaps
         // read symmetric.
-        div()
+        let container = div()
             .absolute()
             .left(self.sidebar_render_width)
             .ml(scaled_px(6.0))
@@ -650,15 +655,28 @@ impl GitCometView {
             .w(scaled_px(COLLAPSED_POPOVER_WIDTH_PX))
             .flex()
             .flex_col()
-            .child(panel)
-            // Fade in on open, out on close. `anim_seq` changes each transition so
-            // the animation restarts (and plays the opposite direction) each time.
+            .child(panel);
+        if !crate::motion::is_enabled(cx) {
+            return if fade_in {
+                container.into_any_element()
+            } else {
+                gpui::Empty.into_any_element()
+            };
+        }
+        let easing: fn(f32) -> f32 = if fade_in {
+            crate::motion::ease_out_quint
+        } else {
+            crate::motion::ease_out_cubic
+        };
+        // Fade in on open, out on close. `anim_seq` changes each transition so
+        // the animation restarts (and plays the opposite direction) each time.
+        container
             .with_animation(
                 ("collapsed_sidebar_popover_fade", anim_seq),
                 gpui::Animation::new(std::time::Duration::from_millis(
                     super::COLLAPSED_POPOVER_FADE_MS,
                 ))
-                .with_easing(gpui::quadratic),
+                .with_easing(easing),
                 move |el, delta| el.opacity(if fade_in { delta } else { 1.0 - delta }),
             )
             .into_any_element()
@@ -791,8 +809,11 @@ impl GitCometView {
                     let popover_render = self
                         .sidebar_collapsed
                         .then(|| {
-                            self.sidebar_collapsed_popover
-                                .or(self.sidebar_collapsed_popover_closing)
+                            self.sidebar_collapsed_popover.or_else(|| {
+                                crate::motion::is_enabled(cx)
+                                    .then_some(self.sidebar_collapsed_popover_closing)
+                                    .flatten()
+                            })
                         })
                         .flatten();
                     let popover_anim_seq = self.sidebar_collapsed_popover_anim_seq;

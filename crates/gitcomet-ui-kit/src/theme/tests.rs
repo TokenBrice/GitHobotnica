@@ -1045,8 +1045,8 @@ fn built_in_amber_dark_theme_loads_from_embedded_json() {
     assert_eq!(theme.colors.diff.added.foreground, gpui::rgba(0x5fa779ff));
     assert_eq!(theme.syntax.keyword, gpui::rgba(0xe3a64bff));
     assert_eq!(theme.syntax.function, gpui::rgba(0x6cb8e8ff));
-    assert_eq!(theme.radii.panel, 8.0);
-    assert_eq!(theme.radii.row, 4.0);
+    assert_eq!(theme.radii.panel, 10.0);
+    assert_eq!(theme.radii.row, 6.0);
     assert_eq!(
         theme_label(AMBER_DARK_THEME_KEY),
         Some("Amber Dark".to_string())
@@ -1061,10 +1061,16 @@ fn built_in_hobotnica_themes_load_and_meet_aa() {
 
     assert!(dark.is_dark);
     assert!(!light.is_dark);
-    assert_eq!(dark.colors.surface.canvas, gpui::rgba(0x0c0d10ff));
-    assert_eq!(dark.colors.surface.panel, gpui::rgba(0x12141aff));
-    assert_eq!(dark.colors.surface.chrome, gpui::rgba(0x181b23ff));
+    assert_eq!(dark.colors.surface.canvas, gpui::rgba(0x0b0c0fff));
+    assert_eq!(dark.colors.surface.panel, gpui::rgba(0x111318ff));
+    assert_eq!(dark.colors.surface.chrome, gpui::rgba(0x151820ff));
+    assert_eq!(dark.colors.surface.raised, gpui::rgba(0x1d212bff));
+    assert_eq!(dark.colors.surface.input, gpui::rgba(0x14171fff));
     assert_eq!(dark.colors.stroke.default, gpui::rgba(0x313744ff));
+    assert_eq!(dark.colors.stroke.hairline, gpui::rgba(0xffffff14));
+    assert_eq!(dark.colors.stroke.highlight, gpui::rgba(0xffffff1f));
+    assert_eq!(light.colors.stroke.hairline, gpui::rgba(0x1a1c2214));
+    assert_eq!(light.colors.stroke.highlight, gpui::rgba(0xffffffb8));
     assert_eq!(dark.colors.accent.solid, gpui::rgba(0xf59e0bff));
     assert_eq!(dark.colors.accent.foreground, gpui::rgba(0xfbbf24ff));
     assert_eq!(dark.colors.status.info.foreground, gpui::rgba(0x38bdf8ff));
@@ -1171,11 +1177,11 @@ fn bundled_dark_themes_share_the_darker_canvas_and_compact_radii() {
             gpui::rgba(0x0d0f13ff),
             "{key}"
         );
-        assert_eq!(theme.radii.panel, 8.0, "{key}");
-        assert_eq!(theme.radii.row, 4.0, "{key}");
-        assert_eq!(theme.radii.control, 4.0, "{key}");
-        assert_eq!(theme.radii.popover, 8.0, "{key}");
-        assert_eq!(theme.radii.window, 8.0, "{key}");
+        assert_eq!(theme.radii.panel, 10.0, "{key}");
+        assert_eq!(theme.radii.row, 6.0, "{key}");
+        assert_eq!(theme.radii.control, 6.0, "{key}");
+        assert_eq!(theme.radii.popover, 10.0, "{key}");
+        assert_eq!(theme.radii.window, 12.0, "{key}");
     }
 }
 
@@ -2443,4 +2449,183 @@ fn render_code_never_builds_its_own_theme() {
         offenders.is_empty(),
         "these must take the theme they are handed: {offenders:?}"
     );
+}
+
+#[test]
+fn product_branding_default_themes_rank_first_and_preserve_authored_labels() {
+    use gitcomet_base::identity::ProductBranding;
+
+    let default_branding = ProductBranding::new();
+    assert_eq!(
+        super::default_dark_theme_key_for(default_branding),
+        DEFAULT_DARK_THEME_KEY
+    );
+    assert_eq!(
+        super::default_light_theme_key_for(default_branding),
+        DEFAULT_LIGHT_THEME_KEY
+    );
+    assert_eq!(
+        super::house_theme_label_for(
+            DEFAULT_DARK_THEME_KEY,
+            "GitComet Dark".into(),
+            DEFAULT_DARK_THEME_KEY,
+            DEFAULT_LIGHT_THEME_KEY,
+            "Example"
+        ),
+        "Example Dark"
+    );
+    assert_eq!(
+        super::theme_option_rank_for(
+            AMBER_DARK_THEME_KEY,
+            DEFAULT_DARK_THEME_KEY,
+            DEFAULT_LIGHT_THEME_KEY
+        ),
+        2
+    );
+
+    let custom_branding =
+        ProductBranding::new().with_default_themes("hobotnica_dark", "hobotnica_light");
+    let dark_key = super::default_dark_theme_key_for(custom_branding);
+    let light_key = super::default_light_theme_key_for(custom_branding);
+    assert_eq!(dark_key, "hobotnica_dark");
+    assert_eq!(light_key, "hobotnica_light");
+    assert_eq!(
+        super::theme_option_rank_for(dark_key, dark_key, light_key),
+        0
+    );
+    assert_eq!(
+        super::theme_option_rank_for(light_key, dark_key, light_key),
+        1
+    );
+    assert_eq!(
+        super::theme_option_rank_for(DEFAULT_DARK_THEME_KEY, dark_key, light_key),
+        3
+    );
+    assert_eq!(
+        super::house_theme_label_for(
+            DEFAULT_DARK_THEME_KEY,
+            "GitComet Dark".into(),
+            dark_key,
+            light_key,
+            "Custom Fork"
+        ),
+        "GitComet Dark"
+    );
+    assert_eq!(
+        super::house_theme_label_for(
+            "hobotnica_dark",
+            "Hobotnica Dark".into(),
+            dark_key,
+            light_key,
+            "Custom Fork"
+        ),
+        "Hobotnica Dark"
+    );
+
+    // Unknown keys fall back to the kit's bundled defaults.
+    let unknown_branding =
+        ProductBranding::new().with_default_themes("no_such_dark", "no_such_light");
+    assert_eq!(
+        super::default_dark_theme_key_for(unknown_branding),
+        DEFAULT_DARK_THEME_KEY
+    );
+    assert_eq!(
+        super::default_light_theme_key_for(unknown_branding),
+        DEFAULT_LIGHT_THEME_KEY
+    );
+}
+
+#[test]
+fn stroke_hairline_and_highlight_auto_derive_when_omitted_and_respect_overrides() {
+    let dark = AppTheme::gitcomet_dark();
+    assert_eq!(
+        dark.colors.stroke.hairline,
+        with_alpha(dark.colors.foreground.emphasis, 0.08)
+    );
+    assert_eq!(
+        dark.colors.stroke.highlight,
+        with_alpha(dark.colors.foreground.emphasis, 0.12)
+    );
+
+    let light = AppTheme::gitcomet_light();
+    assert_eq!(
+        light.colors.stroke.hairline,
+        with_alpha(light.colors.foreground.primary, 0.08)
+    );
+    assert_eq!(
+        light.colors.stroke.highlight,
+        with_alpha(gpui::rgb(0xffffff), 0.72)
+    );
+
+    let mut fixture = test_theme_bundle_value(DEFAULT_DARK_THEME_KEY);
+    fixture["themes"][0]["colors"]["stroke"]["hairline"] = serde_json::json!("#11223344");
+    fixture["themes"][0]["colors"]["stroke"]["highlight"] = serde_json::json!("#55667788");
+    let custom = AppTheme::from_json_str(
+        &serde_json::to_string(&fixture).expect("fixture should serialize"),
+    )
+    .expect("custom stroke hairline/highlight should parse");
+    assert_eq!(custom.colors.stroke.hairline, gpui::rgba(0x11223344));
+    assert_eq!(custom.colors.stroke.highlight, gpui::rgba(0x55667788));
+}
+
+#[test]
+fn frosted_modal_and_interstitial_surfaces_meet_wcag_aa_contrast_across_all_bundled_themes() {
+    let mut failures = Vec::new();
+    let white = gpui::rgb(0xffffff);
+    let black = gpui::rgb(0x000000);
+
+    for (key, _) in bundled_theme_keys() {
+        let theme = AppTheme::from_key(&key).expect("bundled theme should load");
+        let scrim = crate::components::modal_scrim_background(theme);
+        let modal_bg = crate::components::modal_surface_background(theme);
+        let interstitial_bg = crate::components::interstitial_card_background(theme);
+
+        // Modal sits over the scrim, which itself composites over canvas or worst-case
+        // light/dark underlying content (e.g. bright selection/highlight or black).
+        let modal_backdrops = [
+            (
+                "scrim@canvas",
+                composite_over(theme.colors.surface.canvas, scrim),
+            ),
+            ("scrim@white", composite_over(white, scrim)),
+            ("scrim@black", composite_over(black, scrim)),
+        ];
+        for (backdrop_name, backdrop) in modal_backdrops {
+            let composited = composite_over(backdrop, modal_bg);
+            for (fg_name, fg) in [
+                ("primary", theme.colors.foreground.primary),
+                ("secondary", theme.colors.foreground.secondary),
+            ] {
+                let ratio = contrast_ratio(fg, composited);
+                if ratio < 4.5 {
+                    failures.push(format!(
+                        "{key} modal_surface {fg_name} over {backdrop_name}: {ratio:.2} < 4.50"
+                    ));
+                }
+            }
+        }
+
+        // Interstitial sits directly over contrasting backdrop artwork (canvas, white, black).
+        let interstitial_backdrops = [
+            ("canvas", theme.colors.surface.canvas),
+            ("white", white),
+            ("black", black),
+        ];
+        for (backdrop_name, backdrop) in interstitial_backdrops {
+            let composited = composite_over(backdrop, interstitial_bg);
+            for (fg_name, fg) in [
+                ("primary", theme.colors.foreground.primary),
+                ("secondary", theme.colors.foreground.secondary),
+            ] {
+                let ratio = contrast_ratio(fg, composited);
+                if ratio < 4.5 {
+                    failures.push(format!(
+                        "{key} interstitial {fg_name} over {backdrop_name}: {ratio:.2} < 4.50"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

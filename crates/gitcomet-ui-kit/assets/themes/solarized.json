@@ -301,12 +301,12 @@
         "lifetime": "#8288ddff"
       },
       "radii": {
-        "panel": 8.0,
+        "panel": 10.0,
         "pill": 999.0,
-        "row": 4.0,
-        "control": 4.0,
-        "popover": 8.0,
-        "window": 8.0
+        "row": 6.0,
+        "control": 6.0,
+        "popover": 10.0,
+        "window": 12.0
       }
     },
     {
@@ -602,12 +602,12 @@
         "lifetime": "#6367b9ff"
       },
       "radii": {
-        "panel": 8.0,
+        "panel": 10.0,
         "pill": 999.0,
-        "row": 4.0,
-        "control": 4.0,
-        "popover": 8.0,
-        "window": 8.0
+        "row": 6.0,
+        "control": 6.0,
+        "popover": 10.0,
+        "window": 12.0
       }
     }
   ],

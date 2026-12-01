@@ -15,6 +15,7 @@ impl Render for SettingsWindowView {
                 });
             }
         }
+        self.motion_mode = crate::motion::motion_mode(cx);
         self.theme = self.theme.with_appearance(metrics);
         let theme = self.theme;
         crate::theme::set_window_theme(cx, window.window_handle().window_id(), theme);
@@ -822,6 +823,38 @@ impl SettingsWindowView {
             );
         }
         density
+    }
+
+    pub(super) fn motion_control(&mut self, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let mut motion = div()
+            .debug_selector(|| "settings_window_motion_controls".to_string())
+            .w_full()
+            .px_2()
+            .pt_1()
+            .pb_3()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(settings_row_separator_color(theme))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(theme.ui_text(14.0))
+                    .child("Motion"),
+            );
+        for value in crate::motion::MotionMode::ALL {
+            motion = motion.child(
+                components::Button::new(format!("settings_motion_{}", value.key()), value.label())
+                    .selected(self.motion_mode == value)
+                    .on_click(theme, cx, move |this, _, _, cx| {
+                        this.set_motion_mode(value, cx)
+                    }),
+            );
+        }
+        motion
     }
 
     pub(super) fn font_size_controls(&mut self, cx: &mut gpui::Context<Self>) -> gpui::Div {

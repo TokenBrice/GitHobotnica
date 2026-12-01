@@ -1306,10 +1306,10 @@ impl ThemeMode {
         match raw {
             "automatic" => Some(Self::Automatic),
             "light" => Some(Self::Named(
-                crate::theme::DEFAULT_LIGHT_THEME_KEY.to_string(),
+                crate::theme::default_light_theme_key().to_string(),
             )),
             "dark" => Some(Self::Named(
-                crate::theme::DEFAULT_DARK_THEME_KEY.to_string(),
+                crate::theme::default_dark_theme_key().to_string(),
             )),
             _ if known(raw) => Some(Self::Named(raw.to_string())),
             _ => None,

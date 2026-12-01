@@ -7,11 +7,11 @@
       "appearance": "dark",
       "colors": {
         "surface": {
-          "canvas": "#0c0d10ff",
-          "chrome": "#181b23ff",
-          "panel": "#12141aff",
-          "raised": "#1c1f28ff",
-          "input": "#20232dff"
+          "canvas": "#0b0c0fff",
+          "chrome": "#151820ff",
+          "panel": "#111318ff",
+          "raised": "#1d212bff",
+          "input": "#14171fff"
         },
         "foreground": {
           "primary": "#eceae4ff",
@@ -26,7 +26,9 @@
         "stroke": {
           "subtle": "#ffffff0d",
           "default": "#313744ff",
-          "control": "#313744ff"
+          "control": "#313744ff",
+          "hairline": "#ffffff14",
+          "highlight": "#ffffff1f"
         },
         "interaction": {
           "hover_overlay": {
@@ -113,9 +115,9 @@
           }
         },
         "editor": {
-          "background": "#0c0d10ff",
+          "background": "#0b0c0fff",
           "foreground": "#eceae4ff",
-          "gutter_background": "#0c0d10ff",
+          "gutter_background": "#0b0c0fff",
           "line_number": "#8e93a0ff",
           "cursor": {
             "hex": "#fbbf24ff",
@@ -188,7 +190,7 @@
           }
         },
         "tooltip": {
-          "background": "#1c1f28ff",
+          "background": "#1d212bff",
           "foreground": "#eceae4ff"
         },
         "scrollbar": {
@@ -353,12 +355,12 @@
         "lifetime": "#5cc8faff"
       },
       "radii": {
-        "panel": 8.0,
+        "panel": 10.0,
         "pill": 999.0,
-        "row": 4.0,
-        "control": 4.0,
-        "popover": 8.0,
-        "window": 8.0
+        "row": 6.0,
+        "control": 6.0,
+        "popover": 10.0,
+        "window": 12.0
       }
     },
     {
@@ -386,7 +388,9 @@
         "stroke": {
           "subtle": "#1a1c221a",
           "default": "#cfc9bcff",
-          "control": "#7a7466ff"
+          "control": "#7a7466ff",
+          "hairline": "#1a1c2214",
+          "highlight": "#ffffffb8"
         },
         "interaction": {
           "hover_overlay": {
@@ -632,12 +636,12 @@
         "lifetime": "#0b5f86ff"
       },
       "radii": {
-        "panel": 8.0,
+        "panel": 10.0,
         "pill": 999.0,
-        "row": 4.0,
-        "control": 4.0,
-        "popover": 8.0,
-        "window": 8.0
+        "row": 6.0,
+        "control": 6.0,
+        "popover": 10.0,
+        "window": 12.0
       }
     }
   ],

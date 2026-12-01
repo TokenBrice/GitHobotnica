@@ -5,11 +5,11 @@ use gitcomet_core::services::InteractiveRebaseAction;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(super) fn toast_fade_in_duration() -> Duration {
-    Duration::from_millis(TOAST_FADE_IN_MS)
+    crate::motion::OVERLAY_ENTER_DURATION
 }
 
 pub(super) fn toast_fade_out_duration() -> Duration {
-    Duration::from_millis(TOAST_FADE_OUT_MS)
+    crate::motion::OVERLAY_EXIT_DURATION
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -546,6 +546,14 @@ pub(super) fn main_diff_rendered_preview_toggle_kind(
 pub(super) enum SidePane {
     Sidebar,
     Details,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SidePaneWidthAnimation {
+    pub(super) start: f32,
+    pub(super) target: f32,
+    pub(super) started: Instant,
+    pub(super) duration: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1166,10 +1174,10 @@ pub struct GitCometView {
     pub(super) details_width: Pixels,
     pub(super) sidebar_render_width: Pixels,
     pub(super) details_render_width: Pixels,
-    pub(super) sidebar_width_anim_seq: u64,
-    pub(super) details_width_anim_seq: u64,
     pub(super) sidebar_width_animating: bool,
     pub(super) details_width_animating: bool,
+    pub(super) sidebar_width_anim: Option<SidePaneWidthAnimation>,
+    pub(super) details_width_anim: Option<SidePaneWidthAnimation>,
     pub(super) pane_resize: Option<PaneResizeState>,
 
     pub(super) last_mouse_pos: Point<Pixels>,

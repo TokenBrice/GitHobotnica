@@ -13,6 +13,10 @@ pub const IBM_PLEX_SANS_REGULAR_BYTES: &[u8] =
     include_bytes!("../assets/ibm_plex_sans/IBMPlexSans-Regular.ttf");
 const IBM_PLEX_SANS_ITALIC_BYTES: &[u8] =
     include_bytes!("../assets/ibm_plex_sans/IBMPlexSans-Italic.ttf");
+const IBM_PLEX_SANS_MEDIUM_BYTES: &[u8] =
+    include_bytes!("../assets/ibm_plex_sans/IBMPlexSans-Medium.ttf");
+const IBM_PLEX_SANS_MEDIUM_ITALIC_BYTES: &[u8] =
+    include_bytes!("../assets/ibm_plex_sans/IBMPlexSans-MediumItalic.ttf");
 const IBM_PLEX_SANS_SEMIBOLD_BYTES: &[u8] =
     include_bytes!("../assets/ibm_plex_sans/IBMPlexSans-SemiBold.ttf");
 const IBM_PLEX_SANS_SEMIBOLD_ITALIC_BYTES: &[u8] =
@@ -41,6 +45,8 @@ pub const BUNDLED_FONT_BYTES: &[&[u8]] = &[
     FIRA_CODE_BOLD_BYTES,
     IBM_PLEX_SANS_REGULAR_BYTES,
     IBM_PLEX_SANS_ITALIC_BYTES,
+    IBM_PLEX_SANS_MEDIUM_BYTES,
+    IBM_PLEX_SANS_MEDIUM_ITALIC_BYTES,
     IBM_PLEX_SANS_SEMIBOLD_BYTES,
     IBM_PLEX_SANS_SEMIBOLD_ITALIC_BYTES,
     IBM_PLEX_SANS_BOLD_BYTES,
@@ -52,3 +58,25 @@ pub const BUNDLED_FONT_BYTES: &[&[u8]] = &[
     LILEX_BOLD_BYTES,
     LILEX_BOLD_ITALIC_BYTES,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_fonts_include_valid_ibm_plex_sans_medium_faces() {
+        for bytes in [
+            IBM_PLEX_SANS_MEDIUM_BYTES,
+            IBM_PLEX_SANS_MEDIUM_ITALIC_BYTES,
+        ] {
+            assert!(
+                bytes.len() > 100_000,
+                "unexpectedly small TTF: {}",
+                bytes.len()
+            );
+            // TrueType sfnt version tag: 0x00010000
+            assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x00]);
+            assert!(BUNDLED_FONT_BYTES.contains(&bytes));
+        }
+    }
+}

@@ -106,7 +106,8 @@ impl SegmentedMeasure {
         self.segments
             .iter()
             .map(|segment| {
-                let run = self.style.to_run(segment.label.len());
+                let mut run = self.style.to_run(segment.label.len());
+                run.font.weight = gpui::FontWeight::MEDIUM;
                 let label = window
                     .text_system()
                     .shape_line(segment.label.clone(), font_size, &[run])
@@ -323,6 +324,7 @@ impl SegmentedControl {
                     gpui::rgba(0x00000000)
                 })
                 .text_size(theme.ui_text(FONT_SIZE_PX))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(text)
                 .control_interaction(
                     style,
@@ -486,12 +488,30 @@ mod tests {
         };
         assert!(is_raised(cx, "picker_inline"));
         assert!(!is_raised(cx, "picker_split"));
+        let inline_before = cx.debug_bounds("picker_inline").unwrap().size.width;
+        let split_before = cx.debug_bounds("picker_split").unwrap().size.width;
+        let track_before = cx.debug_bounds("picker").unwrap().size.width;
         let split = cx.debug_bounds("picker_split").unwrap();
         cx.simulate_click(split.center(), gpui::Modifiers::default());
         crate::test_support::redraw(cx);
         assert_eq!(cx.update(|_, app| view.read(app).selected), 1);
         assert!(is_raised(cx, "picker_split"));
         assert!(!is_raised(cx, "picker_inline"));
+        assert_eq!(
+            cx.debug_bounds("picker_inline").unwrap().size.width,
+            inline_before,
+            "unselecting a segment must not shift its width"
+        );
+        assert_eq!(
+            cx.debug_bounds("picker_split").unwrap().size.width,
+            split_before,
+            "selecting a segment must not shift its width"
+        );
+        assert_eq!(
+            cx.debug_bounds("picker").unwrap().size.width,
+            track_before,
+            "selection changes must not cause horizontal track jitter"
+        );
     }
 
     #[gpui::test]

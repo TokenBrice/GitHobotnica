@@ -17,6 +17,7 @@ const REPOSITORY: &str = "https://github.com/TokenBrice/GitHobotnica";
 
 const BRANDING: ProductBranding = ProductBranding::new()
     .with_tagline("GitComet with GitHub built in")
+    .with_default_themes("hobotnica_dark", "hobotnica_light")
     .with_app_icon_png(include_bytes!("../assets/app-icon.png"))
     .with_window_icon_png(include_bytes!("../assets/window-icon.png"))
     .with_logo_svg(include_bytes!("../assets/logo.svg"))
@@ -62,4 +63,16 @@ fn main() -> ! {
         .about("GitComet with GitHub pull requests, reviews, checks and issues. Based on GitComet by AutoExplore Oy.")
         .extension(githobotnica_github::GitHubExtension)
         .run_cli_and_exit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_selects_hobotnica_default_themes() {
+        let branding = identity().branding();
+        assert_eq!(branding.default_dark_theme_key, Some("hobotnica_dark"));
+        assert_eq!(branding.default_light_theme_key, Some("hobotnica_light"));
+    }
 }

@@ -3604,6 +3604,26 @@ fn an_unknown_density_survives_the_session_round_trip() {
 }
 
 #[test]
+fn motion_mode_round_trips_through_ui_settings() {
+    let dir_guard = tempfile::tempdir().expect("create tempdir");
+    let path = dir_guard.path().join("session.json");
+    assert_eq!(load_from_path(&path).motion_mode, None);
+
+    for mode in ["system", "full", "reduced"] {
+        persist_ui_settings_to_path(
+            UiSettings {
+                motion_mode: Some(mode.into()),
+                ..UiSettings::default()
+            },
+            &path,
+        )
+        .unwrap();
+
+        assert_eq!(load_from_path(&path).motion_mode.as_deref(), Some(mode));
+    }
+}
+
+#[test]
 fn appearance_settings_round_trip_and_partial_writes_preserve_independent_sizes() {
     let dir_guard = tempfile::tempdir().expect("create tempdir");
     let path = dir_guard.path().join("session.json");

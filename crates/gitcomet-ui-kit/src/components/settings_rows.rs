@@ -191,7 +191,7 @@ fn card_title(title: SharedString, theme: AppTheme) -> Div {
     div()
         .px_2()
         .text_size(theme.ui_text(18.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.colors.foreground.primary)
         .child(title)
 }
@@ -248,7 +248,7 @@ pub fn settings_subsection_heading(
         .pt(ui_scale.px(24.0))
         .pb_2()
         .text_size(theme.ui_text(14.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.colors.foreground.primary)
         .child(title.into())
 }

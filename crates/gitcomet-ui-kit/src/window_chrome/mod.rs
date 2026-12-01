@@ -471,6 +471,12 @@ pub fn window_frame(
         let corners = rounded_corners(tiling);
         let radius = px(theme.radii.window);
         let round = !cfg!(target_os = "macos");
+        let floating = !tiling.top && !tiling.right && !tiling.bottom && !tiling.left;
+        let any_rounded = round
+            && (corners.top_left
+                || corners.top_right
+                || corners.bottom_right
+                || corners.bottom_left);
         inner = inner
             .when(outline, |d| {
                 d.border_color(window_frame_outline_color(theme))
@@ -482,7 +488,17 @@ pub fn window_frame(
             .when(round && corners.top_left, |d| d.rounded_tl(radius))
             .when(round && corners.top_right, |d| d.rounded_tr(radius))
             .when(round && corners.bottom_right, |d| d.rounded_br(radius))
-            .when(round && corners.bottom_left, |d| d.rounded_bl(radius));
+            .when(round && corners.bottom_left, |d| d.rounded_bl(radius))
+            .when(any_rounded, |d| d.rounded_smoothing_ios())
+            .when(
+                floating && cfg!(any(target_os = "linux", target_os = "freebsd")),
+                |d| {
+                    d.shadow(crate::elevation::elevation_shadows(
+                        theme,
+                        crate::elevation::ElevationLevel::WindowCsd,
+                    ))
+                },
+            );
     }
 
     inner = inner.child(content);

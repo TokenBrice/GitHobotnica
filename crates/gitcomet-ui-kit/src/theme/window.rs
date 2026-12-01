@@ -50,7 +50,8 @@ impl AppTheme {
         cx.current_window_id()
             .and_then(|id| Self::for_window(cx, id))
             .unwrap_or_else(|| {
-                AppTheme::gitcomet_dark().with_appearance(crate::appearance::current(cx))
+                AppTheme::default_for_window_appearance(gpui::WindowAppearance::Dark)
+                    .with_appearance(crate::appearance::current(cx))
             })
     }
 
@@ -131,7 +132,8 @@ mod tests {
             // Outside a window update there is no current window.
             assert_eq!(
                 AppTheme::current(cx),
-                AppTheme::gitcomet_dark().with_appearance(crate::appearance::current(cx))
+                AppTheme::default_for_window_appearance(gpui::WindowAppearance::Dark)
+                    .with_appearance(crate::appearance::current(cx))
             );
             forget_window_theme(cx, first);
             assert_eq!(AppTheme::for_window(cx, first), None);

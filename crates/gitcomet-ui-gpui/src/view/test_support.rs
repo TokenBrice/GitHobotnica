@@ -151,8 +151,8 @@ pub(crate) fn set_sidebar_width_for_test(
 ) {
     view.set_sidebar_width_from_pixels(width);
     view.sidebar_render_width = width;
-    view.sidebar_width_anim_seq = view.sidebar_width_anim_seq.wrapping_add(1);
     view.sidebar_width_animating = false;
+    view.sidebar_width_anim = None;
     cx.notify();
 }
 

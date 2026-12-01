@@ -56,9 +56,13 @@ pub use context_menu::{
 };
 pub use diff_stat::{diff_stat, diff_stat_optional};
 pub use interactive_row::{InteractiveRowExt, InteractiveRowState, InteractiveRowStyle};
+#[cfg(test)]
+pub(crate) use interstitial::interstitial_card_background;
 pub use interstitial::{INTERSTITIAL_CARD_MAX_WIDTH_PX, interstitial, interstitial_cta_button};
 pub use list_layout::{ListLayout, list_layout_button};
 pub use modal::{modal_scrim, modal_surface, popover_surface};
+#[cfg(test)]
+pub(crate) use modal::{modal_scrim_background, modal_surface_background};
 pub use navigation::{BarTab, selectable_field};
 pub use painted_when::{PaintedWhen, painted_when};
 pub use panel_header::{PanelHeader, PanelHeaderMeasure};

@@ -476,7 +476,7 @@ impl<V: 'static> QuickSearchBar<V> {
             on_newline,
             navigation,
             on_close,
-            floating: _,
+            floating,
         } = self;
         let id = |suffix: &str| -> SharedString { format!("{prefix}_{suffix}").into() };
         let selector = |suffix: &str| {
@@ -507,6 +507,13 @@ impl<V: 'static> QuickSearchBar<V> {
             .gap(ui_scale.px(GAP_PX))
             .px(ui_scale.px(PAD_X_PX))
             .rounded(px(theme.radii.control))
+            .rounded_smoothing_ios()
+            .when(floating, |d| {
+                d.shadow(crate::elevation::elevation_shadows(
+                    theme,
+                    crate::elevation::ElevationLevel::Floating,
+                ))
+            })
             .border_1()
             .border_color(if status.is_error() {
                 theme.colors.status.danger.foreground
@@ -609,6 +616,7 @@ impl<V: 'static> QuickSearchBar<V> {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(theme.ui_text(12.0))
+                    .font_features(crate::font_preferences::ui_tabular_font_features())
                     .text_color(label_color)
                     .debug_selector(selector("match_label"))
                     .child(status.label()),
