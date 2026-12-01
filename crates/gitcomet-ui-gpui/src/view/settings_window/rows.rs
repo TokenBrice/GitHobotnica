@@ -296,14 +296,13 @@ impl SettingsWindowView {
             copy_button,
             theme,
         );
+        let no_separator = gpui::rgba(0x00000000);
+        let sections = self.runtime_info.environment.sections();
+        let last_section_ix = sections
+            .iter()
+            .rposition(|section| !section.rows.is_empty());
         let mut shown = FxHashSet::default();
-        for (index, section) in self
-            .runtime_info
-            .environment
-            .sections()
-            .into_iter()
-            .enumerate()
-        {
+        for (index, section) in sections.into_iter().enumerate() {
             card = card.child(
                 div()
                     .px_2()
@@ -312,7 +311,8 @@ impl SettingsWindowView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(section.title),
             );
-            for row in section.rows {
+            let row_count = section.rows.len();
+            for (row_ix, row) in section.rows.into_iter().enumerate() {
                 let id: SharedString = if index == 0 {
                     format!("settings_window_{}", row.key)
                 } else {
@@ -321,7 +321,11 @@ impl SettingsWindowView {
                 .into();
                 let input = self.environment_value_input(id.clone(), row.value, cx);
                 shown.insert(id.clone());
-                card = card.child(self.info_row(id, row.label, input, theme));
+                let is_last_row = last_section_ix == Some(index) && row_ix + 1 == row_count;
+                card = card.child(
+                    self.info_row(id, row.label, input, theme)
+                        .when(is_last_row, |row| row.border_color(no_separator)),
+                );
             }
         }
         // Graphics sections follow the open windows.
@@ -1311,6 +1315,37 @@ impl SettingsWindowView {
             );
         }
 
+        let has_query = !self.search_query.is_empty();
+        let search_row = div()
+            .id("settings_window_nav_search")
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.search_input.clone()),
+            )
+            .when(has_query, |row| {
+                row.child(
+                    components::Button::new("settings_window_search_clear", "")
+                        .start_slot(svg_icon(
+                            "icons/generic_close.svg",
+                            theme.colors.foreground.secondary,
+                            self.row_scale(theme).px(12.0),
+                        ))
+                        .style(components::ButtonStyle::Transparent)
+                        .on_click(theme, cx, |this, _, _, cx| {
+                            this.clear_search(cx);
+                        })
+                        .debug_selector(|| "settings_window_search_clear".to_string())
+                        .gitcomet_tooltip(theme, "Clear search".into()),
+                )
+            });
+
         div()
             .id("settings_window_nav")
             .debug_selector(|| "settings_window_nav".to_string())
@@ -1323,13 +1358,7 @@ impl SettingsWindowView {
             .gap_2()
             .p_2()
             .bg(theme.colors.surface.chrome)
-            .child(
-                div()
-                    .id("settings_window_nav_search")
-                    .flex_none()
-                    .w_full()
-                    .child(self.search_input.clone()),
-            )
+            .child(search_row)
             .child(list)
     }
 }

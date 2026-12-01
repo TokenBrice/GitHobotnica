@@ -155,6 +155,72 @@ fn settings_window_blur_requires_deliberate_input_focus(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn settings_search_shortcut_focuses_when_unfocused_and_escape_respects_other_inputs(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(SettingsWindowView::new);
+    cx.update(|window, app| {
+        window.activate();
+        assert!(
+            window.focused(app).is_none(),
+            "settings window should open without stealing input focus"
+        );
+    });
+    crate::test_support::refresh_and_draw(cx);
+
+    let find_shortcut = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    cx.simulate_keystrokes(find_shortcut);
+    cx.run_until_parked();
+    crate::test_support::refresh_and_draw(cx);
+
+    cx.update(|window, app| {
+        let search_focus = view.read(app).search_input.read(app).focus_handle();
+        assert!(
+            search_focus.is_focused(window),
+            "Cmd/Ctrl+F must focus search even when nothing was focused"
+        );
+    });
+
+    cx.simulate_keystrokes("font");
+    cx.run_until_parked();
+    cx.update(|_, app| assert_eq!(view.read(app).search_query, "font"));
+
+    // Focusing another editable text input and pressing Escape must NOT clobber search_query.
+    cx.update(|window, app| {
+        let other = view.read(app).auto_fetch_interval_input.clone();
+        window.focus(&other.read(app).focus_handle(), app);
+        let _ = window.draw(app);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(
+            view.read(app).search_query,
+            "font",
+            "Escape inside another editable text input must not clear Settings search"
+        );
+    });
+
+    // When nothing (or search itself) is focused, unmodified Escape clears search_query.
+    cx.update(|window, app| {
+        window.blur(app);
+        let _ = window.draw(app);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(
+            view.read(app).search_query.is_empty(),
+            "Escape when unfocused should clear active Settings search"
+        );
+    });
+}
+
+#[gpui::test]
 fn settings_window_sets_platform_title(cx: &mut gpui::TestAppContext) {
     let (store, events) = AppStore::new_test(std::sync::Arc::new(TestBackend));
     let (_main_view, cx) =
@@ -930,6 +996,72 @@ fn settings_window_renders_every_category_within_a_bounded_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[gpui::test]
+fn settings_search_filters_rows_shows_empty_state_and_clears(cx: &mut gpui::TestAppContext) {
+    cx.update(open_settings_window);
+    let settings_window = cx.update(|app| {
+        app.windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<SettingsWindowView>())
+            .expect("settings window should be open")
+    });
+    let settings_view = settings_window.root(cx).unwrap();
+    let mut settings_cx = gpui::VisualTestContext::from_window(*settings_window.deref(), cx);
+    crate::test_support::refresh_and_draw(&mut settings_cx);
+
+    // Search for "motion": shows quick-jump matching rows and clear button.
+    let search_input = settings_view.read_with(&settings_cx, |view, _| view.search_input.clone());
+    settings_cx.update(|_, app| {
+        search_input.update(app, |input, cx| input.set_text("reduced motion", cx));
+    });
+    crate::test_support::refresh_and_draw(&mut settings_cx);
+    assert!(
+        settings_cx
+            .debug_bounds("settings_window_search_results")
+            .is_some(),
+        "expected matching settings quick-jump card"
+    );
+    assert!(
+        settings_cx
+            .debug_bounds("settings_window_search_clear")
+            .is_some(),
+        "expected clear button when search query is non-empty"
+    );
+    assert_eq!(
+        settings_view.read_with(&settings_cx, |view, _| view.selected_category),
+        SettingsCategory::Appearance
+    );
+
+    // Non-matching query displays the empty-search state with clear CTA.
+    settings_cx.update(|_, app| {
+        search_input.update(app, |input, cx| input.set_text("zzzz_no_such_setting", cx));
+    });
+    crate::test_support::refresh_and_draw(&mut settings_cx);
+    assert!(
+        settings_cx
+            .debug_bounds("settings_window_search_empty")
+            .is_some(),
+        "expected empty search state card when no settings match"
+    );
+
+    // Clicking the clear button resets the search query and hides the empty state.
+    let clear_bounds = settings_cx
+        .debug_bounds("settings_window_search_clear")
+        .expect("clear button bounds");
+    settings_cx.simulate_click(clear_bounds.center(), gpui::Modifiers::default());
+    crate::test_support::refresh_and_draw(&mut settings_cx);
+    assert!(
+        settings_view.read_with(&settings_cx, |view, _| view.search_query.is_empty()),
+        "clear button should reset search_query"
+    );
+    assert!(
+        settings_cx
+            .debug_bounds("settings_window_search_empty")
+            .is_none(),
+        "empty state should disappear after clearing search"
+    );
 }
 
 fn assert_debug_bounds_within(

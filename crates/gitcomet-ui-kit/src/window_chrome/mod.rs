@@ -220,12 +220,44 @@ pub fn window_surface_bounds(window: &Window) -> Bounds<Pixels> {
 pub fn titlebar_control_button(
     id: &'static str,
     icon_path: &'static str,
+    theme: AppTheme,
     idle_color: gpui::Rgba,
     hover_color: gpui::Rgba,
 ) -> gpui::Div {
     let hitbox_width = px(TITLE_BAR_BUTTON_WIDTH_PX);
     let visual_size = px(TITLE_BAR_BUTTON_HEIGHT_PX);
     let icon_size = px(TITLE_BAR_ICON_SIZE_PX);
+    let hover_plate_bg = if hover_color == theme.colors.status.danger.foreground {
+        crate::theme::with_alpha(
+            theme.colors.status.danger.foreground,
+            if theme.is_dark { 0.18 } else { 0.14 },
+        )
+    } else {
+        theme.hover_overlay()
+    };
+    let plate = div()
+        .id((gpui::ElementId::from(id), "plate"))
+        .size(visual_size)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.radii.control))
+        .rounded_smoothing_ios()
+        .bg(gpui::transparent_black())
+        .group_hover_style(id, move |s| s.bg(hover_plate_bg))
+        .when(crate::motion::transitions_enabled(), |d| {
+            let micro = crate::motion::micro_motion();
+            d.transitions(move |t| t.bg(micro))
+        })
+        .child(
+            gpui::svg()
+                .path(icon_path)
+                .w(icon_size)
+                .h(icon_size)
+                .flex_shrink_0()
+                .text_color(idle_color)
+                .group_hover_style(id, move |s| s.text_color(hover_color)),
+        );
 
     div()
         .h_full()
@@ -253,24 +285,7 @@ pub fn titlebar_control_button(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .size(visual_size)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            // Hovering anywhere in the hitbox recolors the
-                            // glyph itself — deliberately no background plate.
-                            gpui::svg()
-                                .path(icon_path)
-                                .w(icon_size)
-                                .h(icon_size)
-                                .flex_shrink_0()
-                                .text_color(idle_color)
-                                .group_hover_style(id, move |s| s.text_color(hover_color)),
-                        ),
-                ),
+                .child(plate),
         )
 }
 

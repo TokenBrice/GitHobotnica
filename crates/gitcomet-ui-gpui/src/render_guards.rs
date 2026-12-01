@@ -270,14 +270,15 @@ mod tests {
     #[test]
     fn element_opacity_stays_on_its_allowlist() {
         let mut allowed: Vec<(String, usize)> = [
-            // A panel, popover or toast fading while it mounts or leaves.
+            // A panel, popover, palette or toast fading while it mounts or leaves.
+            ("view/command_palette.rs", 1),
             ("view/panels/main/diff_view.rs", 1),
             ("view/panes/history/find.rs", 1),
             ("view/splash.rs", 1),
-            ("view/toast_host.rs", 1),
-            // Rebase rows: the dropped row's dim and the drag source's fade both
-            // stay on; the reordered pair fades in.
-            ("view/panes/main/interactive_rebase.rs", 3),
+            ("view/toast_host.rs", 2),
+            // Rebase rows: the dropped row's dim and the drag source's fade
+            // (animated and reduced-motion) stay on; the reordered pair fades in.
+            ("view/panes/main/interactive_rebase.rs", 4),
             // History rows dimmed by a find miss or an extension annotation.
             ("view/rows/history/mod.rs", 3),
         ]

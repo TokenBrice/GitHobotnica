@@ -189,6 +189,7 @@ fn repo_for_popover<'a>(
         | PopoverKind::PushPicker
         | PopoverKind::AppMenu
         | PopoverKind::AddRepoMenu
+        | PopoverKind::ActionBarOverflow { .. }
         | PopoverKind::RebaseReword { .. }
         | PopoverKind::InteractiveRebaseActionMenu { .. }
         | PopoverKind::InteractiveRebaseAutosquashMenu
@@ -489,6 +490,7 @@ fn hash_repo_for_popover<H: Hasher>(
         | PopoverKind::ConflictResolverOutputMenu { .. }
         | PopoverKind::AppMenu
         | PopoverKind::AddRepoMenu
+        | PopoverKind::ActionBarOverflow { .. }
         | PopoverKind::TerminalShutdownConfirm(_)
         | PopoverKind::CloseGuardConfirm(_)
         | PopoverKind::UnsavedFileEditsConfirm(_)

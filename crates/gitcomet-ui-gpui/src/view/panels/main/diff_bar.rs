@@ -247,6 +247,15 @@ impl DiffRenderer {
             .collect()
     }
 
+    /// Whether the host window's unified `BottomStatusBar` absorbs contextual
+    /// diff telemetry (encoding, line endings, tab width, wrap, collapsed diff
+    /// stats) so the main workspace avoids stacking two bottom footers.
+    /// Standalone focused diff/mergetool windows and hosted extension panes do
+    /// not share the host status bar and keep the full `diff_bottom_bar`.
+    pub(in crate::view) fn uses_host_status_bar_footer(&self) -> bool {
+        self.hosted_decor.is_none() && renders_full_chrome(self.view_mode)
+    }
+
     /// The diff's bottom bar: the file arrows and "3 of 43 files" on the
     /// left, format chips centred, and actions at the right. File-history
     /// controls sit beside file navigation. `None` when it would be empty.
@@ -258,12 +267,18 @@ impl DiffRenderer {
     ) -> Option<AnyElement> {
         let theme = self.theme;
         let scale = crate::ui_scale::UiScale::current(cx);
+        let absorbed_by_host_footer = self.uses_host_status_bar_footer();
         let nav = self.diff_bar_nav(repo_id, cx);
         let image_chips = self.image_format_chips(cx);
         let image_toolbar = image_chips.is_some();
-        let chips = image_chips.or_else(|| self.text_format_chips(cx));
+        let chips = image_chips.or_else(|| {
+            (!absorbed_by_host_footer)
+                .then(|| self.text_format_chips(cx))
+                .flatten()
+        });
         let viewer_nav = self.diff_viewer_nav_cluster(theme, cx);
-        let stats = (self.diff_view == DiffViewMode::Split
+        let stats = (!absorbed_by_host_footer
+            && self.diff_view == DiffViewMode::Split
             && self.is_collapsed_diff_projection_active())
         .then(|| self.collapsed_diff_total_file_stat())
         .flatten();

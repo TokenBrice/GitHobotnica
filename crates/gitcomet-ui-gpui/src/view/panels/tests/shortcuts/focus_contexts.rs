@@ -472,8 +472,11 @@ fn diff_view_toolbar_toggle_restores_diff_panel_focus(cx: &mut gpui::TestAppCont
     let resize_bounds = cx
         .debug_bounds("pane_resize_details")
         .expect("expected overlaid details resize handle");
-    assert_eq!(file_header_bounds.right(), details_bounds.left());
-    assert_eq!(resize_bounds.center().x, details_bounds.left());
+    // Main card's 1px right border plus the 4px chrome gutter separates the
+    // diff header from the details card, with the resize grip centered in the
+    // 4px gutter.
+    assert_eq!(details_bounds.left() - file_header_bounds.right(), px(5.0));
+    assert_eq!(resize_bounds.center().x, details_bounds.left() - px(2.0));
 }
 
 #[gpui::test]

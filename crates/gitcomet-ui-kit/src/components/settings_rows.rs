@@ -105,11 +105,7 @@ pub fn settings_option_row(
 }
 
 pub fn settings_row_separator_color(theme: AppTheme) -> Rgba {
-    mix_rgba(
-        theme.colors.surface.canvas,
-        theme.colors.stroke.subtle,
-        if theme.is_dark { 0.14 } else { 0.10 },
-    )
+    theme.colors.stroke.hairline
 }
 
 pub fn settings_dropdown_background(theme: AppTheme) -> Rgba {
@@ -175,7 +171,7 @@ fn row_label(id: &SharedString, label: SharedString, theme: AppTheme) -> Div {
         )
 }
 
-fn card_shell(id: SharedString) -> Stateful<Div> {
+fn card_shell(id: SharedString, theme: AppTheme) -> Stateful<Div> {
     let debug = id.to_string();
     div()
         .id(id)
@@ -184,7 +180,14 @@ fn card_shell(id: SharedString) -> Stateful<Div> {
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(px(theme.radii.panel))
+        .rounded_smoothing_ios()
+        .bg(theme.colors.surface.panel)
+        .border_1()
+        .border_color(theme.colors.stroke.hairline)
 }
 
 fn card_title(title: SharedString, theme: AppTheme) -> Div {
@@ -196,23 +199,23 @@ fn card_title(title: SharedString, theme: AppTheme) -> Div {
         .child(title)
 }
 
-/// A titled group of rows.
+/// A titled tonal card of settings rows.
 pub fn settings_card(
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
     theme: AppTheme,
 ) -> Stateful<Div> {
-    card_shell(id.into()).child(card_title(title.into(), theme).pb_2())
+    card_shell(id.into(), theme).child(card_title(title.into(), theme).pb_2())
 }
 
-/// A card whose title row ends in one compact action.
+/// A tonal card whose title row ends in one compact action.
 pub fn settings_card_with_action(
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
     action: impl IntoElement,
     theme: AppTheme,
 ) -> Stateful<Div> {
-    card_shell(id.into()).child(
+    card_shell(id.into(), theme).child(
         div()
             .w_full()
             .min_w(px(0.0))
@@ -228,7 +231,7 @@ pub fn settings_card_with_action(
                     .whitespace_nowrap()
                     .overflow_hidden(),
             )
-            .child(div().flex_none().pr_2().child(action)),
+            .child(div().flex_none().child(action)),
     )
 }
 
@@ -265,6 +268,7 @@ pub fn settings_detail_container(id: impl Into<SharedString>, theme: AppTheme) -
         .flex()
         .flex_col()
         .rounded(px(theme.radii.row))
+        .rounded_smoothing_ios()
         .border_1()
         .border_color(settings_dropdown_border_color(theme))
         .bg(settings_dropdown_background(theme))

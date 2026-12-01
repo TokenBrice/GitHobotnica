@@ -70,6 +70,7 @@ fn main_window_control(
         gpui::WindowButton::Minimize => titlebar_control_button(
             "win_min_btn",
             "icons/generic_minimize.svg",
+            theme,
             theme.colors.foreground.secondary,
             theme.colors.foreground.primary,
         )
@@ -95,6 +96,7 @@ fn main_window_control(
             titlebar_control_button(
                 "win_max_btn",
                 icon,
+                theme,
                 theme.colors.foreground.secondary,
                 theme.colors.foreground.primary,
             )
@@ -116,6 +118,7 @@ fn main_window_control(
         gpui::WindowButton::Close => titlebar_control_button(
             "win_close_btn",
             "icons/generic_close.svg",
+            theme,
             theme.colors.foreground.secondary,
             theme.colors.status.danger.foreground,
         )
@@ -133,10 +136,6 @@ fn main_window_control(
         )
         .into_any_element(),
     }
-}
-
-fn lighten(color: gpui::Rgba, amount: f32) -> gpui::Rgba {
-    mix_rgba(color, gpui::rgba(0xFFFFFFFF), amount)
 }
 
 /// A workspace's dot and tint colour. Fixed per option, never theme-derived,
@@ -163,22 +162,15 @@ pub(in crate::view) fn workspace_color(
     }
 }
 
-/// The title bar's fill. The active window lifts it off the workspace surface;
-/// an inactive one drops back to it. Repo tabs sit on this color, so anything
-/// that has to blend into the bar (the label fade, for one) asks here.
+/// The title bar's fill: unified onto calm `surface.chrome` so the title bar,
+/// action bar, and outer workspace frame read as one continuous shell.
+/// Workspace group colours softly tint the bar when configured.
 pub(in crate::view) fn title_bar_background(
     theme: AppTheme,
     window_is_active: bool,
     group_color: Option<gitcomet_state::session::WorkspaceColor>,
 ) -> gpui::Rgba {
-    let base = if window_is_active {
-        lighten(
-            theme.colors.surface.panel,
-            if theme.is_dark { 0.06 } else { 0.03 },
-        )
-    } else {
-        theme.colors.surface.panel
-    };
+    let base = theme.colors.surface.chrome;
     let Some(group_color) = group_color else {
         return base;
     };
@@ -335,13 +327,6 @@ impl Render for TitleBarView {
         );
         let app_menu_hover_bg = theme.titlebar_hover_overlay();
         let app_menu_active_bg = theme.titlebar_active_overlay();
-        // Matches `ButtonStyle::Transparent`'s hover border exactly, so the
-        // hand-rolled repo-picker div and the `Button`s either side of it grow
-        // the same outline under the cursor.
-        let titlebar_hover_border = with_alpha(
-            theme.colors.foreground.secondary,
-            if theme.is_dark { 0.40 } else { 0.30 },
-        );
         let workspace = crate::workspaces::with_workspace_for_window(
             cx,
             window.window_handle().window_id(),
@@ -411,21 +396,14 @@ impl Render for TitleBarView {
                     .justify_center()
                     .gap(px(6.0))
                     .rounded(px(theme.radii.control))
-                    // Reserved at rest so gaining the hover outline does not
-                    // shift the chevron by a pixel.
-                    .border_1()
-                    .border_color(gpui::transparent_black())
+                    .rounded_smoothing_ios()
                     // Stay lit in the pressed/open color while the picker popover
                     // is open, mirroring the app-menu button.
                     .tab_index(0)
                     .control_interaction(
                         InteractionStyle::new(theme)
                             .persistent_background(app_menu_open_bg)
-                            .hover(
-                                StyleRefinement::default()
-                                    .bg(app_menu_hover_bg)
-                                    .border_color(titlebar_hover_border),
-                            )
+                            .hover(StyleRefinement::default().bg(app_menu_hover_bg))
                             .pressed(StyleRefinement::default().bg(app_menu_active_bg)),
                         InteractionState::default().open(repo_picker_open),
                     )
@@ -573,9 +551,8 @@ impl Render for TitleBarView {
         };
         let has_left_controls = !left_controls.is_empty();
 
-        // Leading and trailing clusters center on the full bar height; tab
-        // labels compensate for their bottom fusion (see `Tab::render`) so
-        // icons and tab text share the bar's true midline.
+        // Leading, trailing, and floating-capsule repository tabs all center on
+        // the full bar height so icons and tab text share the bar's true midline.
         let leading = div()
             .flex()
             .items_center()
@@ -600,8 +577,8 @@ impl Render for TitleBarView {
                 d.child(repo_picker_toggle)
             });
 
-        // Browser-style: when repositories are open, the repo tabs live in the
-        // title bar's middle. Keep a fixed draggable strip beside them so the
+        // Floating-capsule repository tabs live in the title bar's middle when
+        // repositories are open. Keep a fixed draggable strip beside them so the
         // window can still be moved by the empty title-bar area.
         let repo_tabs = if repo_tabs_enabled {
             self.root_view
@@ -650,20 +627,6 @@ impl Render for TitleBarView {
             .when_some(frame_rounding, |d, rounding| {
                 d.when(rounding.top_left, |d| d.rounded_tl(rounding.radius))
                     .when(rounding.top_right, |d| d.rounded_tr(rounding.radius))
-            })
-            // The bar/content boundary line. Painted before the tabs so the
-            // active tab (flush with the bar bottom, filled with the content
-            // strip color) covers its segment and fuses into the action bar.
-            .when(repo_tabs_enabled, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(1.0))
-                        .bg(components::Tab::outline_color(theme)),
-                )
             })
             .child(drag_surface)
             .child(leading)

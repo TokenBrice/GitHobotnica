@@ -2314,9 +2314,11 @@ impl SettingsWindowView {
             );
         }
 
+        let no_separator = gpui::rgba(0x00000000);
+        let guide_url = signature_guide_url();
         let signing_tools = self.runtime_info.signing_tools.as_ref();
         let large_file_tools = self.runtime_info.large_file_tools.as_ref();
-        for (row_id, detail_id, label, description, info) in [
+        for (tool_ix, (row_id, detail_id, label, description, info)) in [
             (
                 "settings_window_gpg_runtime",
                 "settings_window_gpg_runtime_detail",
@@ -2345,14 +2347,15 @@ impl SettingsWindowView {
                 GIT_ANNEX_DESCRIPTION,
                 git_annex_info(large_file_tools),
             ),
-        ] {
-            git_executable_card = git_executable_card.child(self.signing_tool_row(
-                row_id,
-                label,
-                description,
-                &info,
-                theme,
-            ));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let is_last_row = guide_url.is_none() && tool_ix == 3;
+            git_executable_card = git_executable_card.child(
+                self.signing_tool_row(row_id, label, description, &info, theme)
+                    .when(is_last_row, |row| row.border_color(no_separator)),
+            );
             if let Some(detail) = info.detail {
                 git_executable_card = git_executable_card.child(
                     div()
@@ -2366,7 +2369,7 @@ impl SettingsWindowView {
             }
         }
 
-        if let Some(url) = signature_guide_url() {
+        if let Some(url) = guide_url {
             git_executable_card = git_executable_card.child(
                 self.link_row(
                     "settings_window_signature_guide",
@@ -2374,6 +2377,7 @@ impl SettingsWindowView {
                     "docs/commit-signatures.md".into(),
                     theme,
                 )
+                .border_color(no_separator)
                 .on_activate(
                     false,
                     controls::ControlActivation::Action,
@@ -2389,6 +2393,52 @@ impl SettingsWindowView {
     fn links_card(&self, theme: AppTheme, cx: &mut gpui::Context<Self>) -> Stateful<gpui::Div> {
         let no_separator = gpui::rgba(0x00000000);
         self.card("settings_window_links", "Links", theme)
+            .when_some(crate::view::website_url(), |card, url| {
+                card.child(
+                    self.link_row("settings_window_website", "Website", url_label(url), theme)
+                        .on_activate(
+                            false,
+                            controls::ControlActivation::Action,
+                            move |_, _, cx| {
+                                crate::view::platform_open::open_url_later(url, cx);
+                            },
+                        ),
+                )
+            })
+            .when_some(crate::view::community_url(), |card, url| {
+                card.child(
+                    self.link_row(
+                        "settings_window_community",
+                        "Community",
+                        url_label(url),
+                        theme,
+                    )
+                    .on_activate(
+                        false,
+                        controls::ControlActivation::Action,
+                        move |_, _, cx| {
+                            crate::view::platform_open::open_url_later(url, cx);
+                        },
+                    ),
+                )
+            })
+            .when_some(crate::view::releases_url(), |card, url| {
+                card.child(
+                    self.link_row(
+                        "settings_window_releases",
+                        "Release notes",
+                        url_label(url),
+                        theme,
+                    )
+                    .on_activate(
+                        false,
+                        controls::ControlActivation::Action,
+                        move |_, _, cx| {
+                            crate::view::platform_open::open_url_later(url, cx);
+                        },
+                    ),
+                )
+            })
             .when_some(themes_guide_url(), |card, url| {
                 card.child(
                     self.link_row(

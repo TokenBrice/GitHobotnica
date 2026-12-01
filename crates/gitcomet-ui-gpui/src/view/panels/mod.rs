@@ -39,6 +39,17 @@ pub(in crate::view) enum AppMenuAction {
     ExtensionCommand {
         id: SharedString,
     },
+    /// Open an identity-configured product or community URL in the browser.
+    OpenUrl {
+        url: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::view) enum ActionBarOverflowAction {
+    CreateBranch,
+    CreateStash,
+    ToggleTerminal,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -130,6 +141,7 @@ pub(in crate::view) enum ContextMenuAction {
     },
     AppMenu(AppMenuAction),
     AddRepoMenu(AddRepoMenuAction),
+    ActionBarOverflow(ActionBarOverflowAction),
     SelectDiff {
         repo_id: RepoId,
         target: DiffTarget,

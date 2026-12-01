@@ -955,10 +955,8 @@ impl GitCometView {
             return div().id(id).w(px(0.0)).h_full();
         }
 
-        // Only the details divider shows an idle hairline: it separates two
-        // regions inside the content card. The sidebar handle sits on the
-        // bare canvas and stays invisible until hovered or dragged.
-        let idle_line = matches!(handle, SidePane::Details);
+        // Both pane handles sit inside calm `surface.chrome` gutters and stay
+        // invisible until hovered or dragged, revealing the animated grip.
         let dragging = self.pane_resize.is_some_and(|state| state.handle == handle);
         div()
             .id(id)
@@ -973,7 +971,7 @@ impl GitCometView {
                 id,
                 components::ResizeGripAxis::Vertical,
                 dragging,
-                idle_line.then_some(theme.colors.stroke.subtle),
+                None,
             ))
             .on_resize_drag(handle)
             .on_mouse_down(

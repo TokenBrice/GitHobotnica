@@ -2913,7 +2913,7 @@ fn file_preview_search_scrolls_sideways_to_a_match_far_along_a_line(cx: &mut gpu
     let (view, cx) = cx.add_window_view(|window, cx| {
         super::super::GitCometView::new(store, events, None, window, cx)
     });
-    cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
+    cx.simulate_resize(gpui::size(px(1024.0), px(600.0)));
 
     let repo_id = gitcomet_state::model::RepoId(4712);
     let workdir = std::env::temp_dir().join(format!(

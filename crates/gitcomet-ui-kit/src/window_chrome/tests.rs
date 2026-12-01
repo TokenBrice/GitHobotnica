@@ -45,6 +45,7 @@ fn titlebar_buttons_do_not_double_set_hover_style() {
             let _ = titlebar_control_button(
                 "test_btn_1",
                 "icons/generic_minimize.svg",
+                theme,
                 theme.colors.foreground.secondary,
                 theme.colors.foreground.primary,
             );
@@ -56,6 +57,7 @@ fn titlebar_buttons_do_not_double_set_hover_style() {
             let _ = titlebar_control_button(
                 "test_btn_2",
                 "icons/generic_close.svg",
+                theme,
                 theme.colors.foreground.secondary,
                 theme.colors.status.danger.foreground,
             );

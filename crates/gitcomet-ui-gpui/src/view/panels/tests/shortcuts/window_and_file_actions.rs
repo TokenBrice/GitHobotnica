@@ -186,19 +186,18 @@ fn bottom_status_bar_free_badge_opens_editions_page_and_updates_tooltip_on_hover
 
     open_repo_for_bottom_status_bar_test(cx, &view, RepoId(710), "bottom_status_free_badge");
 
-    let badge_bounds = cx
-        .debug_bounds("bottom_status_bar_free_badge")
-        .expect("expected bottom status bar free badge bounds");
-    let badge_center = badge_bounds.center();
-
-    cx.simulate_mouse_move(badge_center, None, Modifiers::default());
-    crate::view::test_support::wait_for_native_tooltip(cx);
-    assert_eq!(
-        crate::view::test_support::tooltip_text(cx, &view),
-        Some("See GitComet editions".into())
+    // External/edition links moved out of the bottom status bar into AppMenu and Settings -> Links.
+    assert!(
+        cx.debug_bounds("bottom_status_bar_free_badge").is_none(),
+        "expected FREE badge to be removed from the quiet bottom status bar"
     );
+    open_popover_for_test(cx, &view, PopoverKind::AppMenu);
+    draw_and_drain_test_window(cx);
 
-    cx.simulate_click(badge_center, Modifiers::default());
+    let editions_bounds = cx
+        .debug_bounds("app_menu_editions")
+        .expect("expected Editions link in AppMenu");
+    cx.simulate_click(editions_bounds.center(), Modifiers::default());
     draw_and_drain_test_window(cx);
 
     assert_eq!(
@@ -207,7 +206,7 @@ fn bottom_status_bar_free_badge_opens_editions_page_and_updates_tooltip_on_hover
     );
     assert!(
         !popover_is_open(cx, &view),
-        "expected the free badge click to leave popovers closed"
+        "expected clicking Editions to close the app menu popover"
     );
 }
 
@@ -219,21 +218,28 @@ fn bottom_status_bar_pro_link_renders_and_opens_editions_page(cx: &mut gpui::Tes
     });
 
     open_repo_for_bottom_status_bar_test(cx, &view, RepoId(710), "bottom_status_pro_link");
-
-    let link_bounds = cx
-        .debug_bounds("bottom_status_bar_pro_link")
-        .expect("expected the Pro link to render without panicking");
-    cx.simulate_mouse_move(link_bounds.center(), None, Modifiers::default());
-    crate::view::test_support::wait_for_native_tooltip(cx);
-    assert_eq!(
-        crate::view::test_support::tooltip_text(cx, &view),
-        Some("See GitComet Pro".into())
+    assert!(
+        cx.debug_bounds("bottom_status_bar_pro_link").is_none(),
+        "expected Pro link to be relocated out of BottomStatusBar"
     );
 
-    cx.simulate_click(link_bounds.center(), Modifiers::default());
-    draw_and_drain_test_window(cx);
+    // Editions upgrade link lives in Settings -> Links as well as AppMenu.
+    let (_settings, settings_cx) =
+        cx.add_window_view(crate::view::settings_window::SettingsWindowView::new);
+    crate::view::test_support::redraw(settings_cx);
+    let links_nav = settings_cx
+        .debug_bounds("settings_window_nav_links")
+        .expect("expected Links nav item in Settings");
+    settings_cx.simulate_click(links_nav.center(), Modifiers::default());
+    crate::view::test_support::redraw(settings_cx);
+
+    let upgrade_bounds = settings_cx
+        .debug_bounds("settings_window_professional_edition_upgrade")
+        .expect("expected editions upgrade link in Settings -> Links");
+    settings_cx.simulate_click(upgrade_bounds.center(), Modifiers::default());
+    crate::view::test_support::redraw(settings_cx);
     assert_eq!(
-        cx.opened_url(),
+        settings_cx.opened_url(),
         Some(crate::view::editions_url().unwrap().to_string())
     );
 }
@@ -247,17 +253,16 @@ fn bottom_status_bar_free_badge_scales_with_ui_zoom(cx: &mut gpui::TestAppContex
 
     open_repo_for_bottom_status_bar_test(cx, &view, RepoId(711), "bottom_status_free_badge_zoom");
 
-    let default_width = debug_width(cx, "bottom_status_bar_free_badge");
+    let default_width = debug_width(cx, "bottom_status_bar_version");
 
     set_ui_scale_percent_for_test(cx, &view, 200);
     draw_and_drain_test_window(cx);
 
-    // Unlike the title bar it used to live in, the bottom bar is uncached and
-    // sized from design pixels, so the badge tracks UI zoom with its neighbours.
-    let zoomed_width = debug_width(cx, "bottom_status_bar_free_badge");
+    // The bottom bar version link is sized from design pixels, so it tracks UI zoom.
+    let zoomed_width = debug_width(cx, "bottom_status_bar_version");
     assert!(
         zoomed_width > default_width * 1.5,
-        "expected the FREE badge to grow with UI zoom (default={default_width}, zoomed={zoomed_width})"
+        "expected the version link to grow with UI zoom (default={default_width}, zoomed={zoomed_width})"
     );
 }
 
@@ -270,10 +275,15 @@ fn bottom_status_bar_branding_opens_discord_and_release_notes(cx: &mut gpui::Tes
 
     open_repo_for_bottom_status_bar_test(cx, &view, RepoId(712), "bottom_status_branding");
 
-    let discord_bounds = cx
-        .debug_bounds("bottom_status_bar_discord")
-        .expect("expected bottom status bar discord badge bounds");
-    cx.simulate_click(discord_bounds.center(), Modifiers::default());
+    assert!(cx.debug_bounds("bottom_status_bar_discord").is_none());
+    assert!(cx.debug_bounds("bottom_status_bar_brand").is_none());
+
+    open_popover_for_test(cx, &view, PopoverKind::AppMenu);
+    draw_and_drain_test_window(cx);
+    let community_bounds = cx
+        .debug_bounds("app_menu_community")
+        .expect("expected Community link in AppMenu");
+    cx.simulate_click(community_bounds.center(), Modifiers::default());
     draw_and_drain_test_window(cx);
     assert_eq!(
         cx.opened_url(),
@@ -289,14 +299,6 @@ fn bottom_status_bar_branding_opens_discord_and_release_notes(cx: &mut gpui::Tes
         cx.opened_url(),
         Some(crate::view::releases_url().unwrap().to_string())
     );
-
-    let brand_bounds = cx
-        .debug_bounds("bottom_status_bar_brand")
-        .expect("expected the GitComet wordmark to be visible in the bottom bar");
-    assert!(
-        version_bounds.origin.x > brand_bounds.origin.x,
-        "expected the version number to sit at the bar's trailing end, right of the wordmark"
-    );
 }
 
 #[gpui::test]
@@ -308,19 +310,24 @@ fn bottom_status_bar_brand_opens_the_website_and_shows_a_tooltip(cx: &mut gpui::
 
     open_repo_for_bottom_status_bar_test(cx, &view, RepoId(713), "bottom_status_brand_link");
 
-    let brand_bounds = cx
-        .debug_bounds("bottom_status_bar_brand_link")
-        .expect("expected the GitComet mark and wordmark to share one link");
-    let brand_center = brand_bounds.center();
+    assert!(cx.debug_bounds("bottom_status_bar_brand_link").is_none());
 
-    cx.simulate_mouse_move(brand_center, None, Modifiers::default());
+    let version_bounds = cx
+        .debug_bounds("bottom_status_bar_version")
+        .expect("expected the version link in BottomStatusBar");
+    cx.simulate_mouse_move(version_bounds.center(), None, Modifiers::default());
     crate::view::test_support::wait_for_native_tooltip(cx);
     assert_eq!(
         crate::view::test_support::tooltip_text(cx, &view),
-        Some("Open gitcomet.dev".into())
+        Some(format!("View {} releases", crate::view::product_name()).into())
     );
 
-    cx.simulate_click(brand_center, Modifiers::default());
+    open_popover_for_test(cx, &view, PopoverKind::AppMenu);
+    draw_and_drain_test_window(cx);
+    let website_bounds = cx
+        .debug_bounds("app_menu_website")
+        .expect("expected Website link in AppMenu");
+    cx.simulate_click(website_bounds.center(), Modifiers::default());
     draw_and_drain_test_window(cx);
 
     assert_eq!(
@@ -329,7 +336,7 @@ fn bottom_status_bar_brand_opens_the_website_and_shows_a_tooltip(cx: &mut gpui::
     );
     assert!(
         !popover_is_open(cx, &view),
-        "expected the wordmark click to leave popovers closed"
+        "expected the website menu click to close the popover"
     );
 }
 

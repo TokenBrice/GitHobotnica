@@ -3,7 +3,10 @@ use super::*;
 use crate::kit::interaction as controls;
 use crate::view::components::{ControlInteractionExt, InteractionState, InteractionStyle};
 use crate::view::gitcomet_view_requests::{RootRequest, RootRequests as _};
+use crate::view::mod_helpers::TextFormatMenuSection;
 use gitcomet_extension_api::{BarItemLocation, BuiltinBarItem};
+use rustc_hash::FxHasher;
+use std::hash::{Hash, Hasher};
 
 /// Slimmer than the tab-bar slot the bottom bar used to borrow; it hosts the
 /// pane collapse toggles, the window's zoom control and the branding strip on
@@ -44,37 +47,6 @@ fn details_toggle_icon_path(collapsed: bool) -> &'static str {
     }
 }
 
-/// Shared shape for the branding links on the bar's trailing end. No plate and
-/// no outline — beside the wordmark and the version number these read as links,
-/// and a badge each would turn the corner into a row of buttons. Hover is
-/// carried entirely by the supplied tint, which the Discord glyph picks up through
-/// `group_hover` on this element's group.
-fn status_bar_chip(
-    id: &'static str,
-    hover_color: gpui::Rgba,
-    ui_scale_percent: u32,
-    theme: AppTheme,
-) -> gpui::Stateful<gpui::Div> {
-    let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
-
-    div()
-        .id(id)
-        .group(id)
-        .debug_selector(move || id.to_string())
-        .h(status_bar_item_height(ui_scale_percent, theme))
-        .px(scaled_px(4.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .tab_index(0)
-        .control_interaction(
-            InteractionStyle::link(theme)
-                .hover(StyleRefinement::default().text_color(hover_color))
-                .pressed(StyleRefinement::default().text_color(hover_color)),
-            InteractionState::default(),
-        )
-}
-
 /// One box height for every chip and text item, so their glyphs snap to the
 /// same pixel row.
 fn status_bar_item_height(ui_scale_percent: u32, theme: AppTheme) -> Pixels {
@@ -89,6 +61,9 @@ pub(in super::super) struct BottomStatusBarView {
     state: Arc<AppState>,
     _ui_model_subscription: gpui::Subscription,
     root_view: WeakEntity<GitCometView>,
+    diff_renderer: Option<WeakEntity<DiffRenderer>>,
+    _diff_renderer_subscription: Option<gpui::Subscription>,
+    diff_footer_fingerprint: u64,
     active_context_menu_invoker: Option<SharedString>,
     minimized_hook_activity_repos: rustc_hash::FxHashSet<RepoId>,
     /// Extension status items in registration order, built once the window
@@ -101,6 +76,51 @@ pub(in super::super) struct BottomStatusBarView {
 }
 
 impl BottomStatusBarView {
+    fn diff_telemetry_fingerprint(pane: &DiffRenderer) -> u64 {
+        let mut hasher = FxHasher::default();
+        let active = pane.uses_host_status_bar_footer() && pane.rendered_diff_target().is_some();
+        active.hash(&mut hasher);
+        if !active {
+            return hasher.finish();
+        }
+        pane.diff_word_wrap.hash(&mut hasher);
+        if let Some(status) = pane.text_format_status() {
+            true.hash(&mut hasher);
+            status.encoding_label.hash(&mut hasher);
+            status.encoding_tooltip.hash(&mut hasher);
+            status.encoding_warning.hash(&mut hasher);
+            status.line_ending_label.hash(&mut hasher);
+            status.line_ending_tooltip.hash(&mut hasher);
+            status.editable.hash(&mut hasher);
+            status.tab_label.hash(&mut hasher);
+            status.tab_tooltip.hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+        let stats = (pane.diff_view == DiffViewMode::Split
+            && pane.is_collapsed_diff_projection_active())
+        .then(|| pane.collapsed_diff_total_file_stat())
+        .flatten();
+        stats.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub(in crate::view) fn attach_diff_renderer(
+        &mut self,
+        diff_renderer: &Entity<DiffRenderer>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.diff_footer_fingerprint = Self::diff_telemetry_fingerprint(diff_renderer.read(cx));
+        self.diff_renderer = Some(diff_renderer.downgrade());
+        self._diff_renderer_subscription = Some(cx.observe(diff_renderer, |this, pane, cx| {
+            let next = Self::diff_telemetry_fingerprint(pane.read(cx));
+            if next != this.diff_footer_fingerprint {
+                this.diff_footer_fingerprint = next;
+                cx.notify();
+            }
+        }));
+    }
+
     pub(in super::super) fn new(
         ui_model: Entity<AppUiModel>,
         root_view: WeakEntity<GitCometView>,
@@ -124,6 +144,9 @@ impl BottomStatusBarView {
             state,
             _ui_model_subscription: subscription,
             root_view,
+            diff_renderer: None,
+            _diff_renderer_subscription: None,
+            diff_footer_fingerprint: 0,
             active_context_menu_invoker: None,
             minimized_hook_activity_repos: Default::default(),
             extension_items: Vec::new(),
@@ -234,6 +257,19 @@ impl BottomStatusBarView {
         );
     }
 
+    fn open_popover_at(
+        &mut self,
+        kind: impl Into<PopoverRequest>,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let kind: PopoverRequest = kind.into();
+        let _ = self
+            .root_view
+            .request(RootRequest::OpenPopoverAt(kind, anchor), Some(window), cx);
+    }
+
     fn open_popover_centered(
         &mut self,
         kind: impl Into<PopoverRequest>,
@@ -245,6 +281,238 @@ impl BottomStatusBarView {
             Some(window),
             cx,
         );
+    }
+
+    /// Contextual diff telemetry absorbed from `diff_bottom_bar` into the
+    /// single unified 26px bottom status bar when a repository diff is active.
+    fn render_diff_telemetry(
+        &self,
+        theme: AppTheme,
+        ui_scale_percent: u32,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.active_view != gitcomet_extension_api::ViewTarget::History {
+            return None;
+        }
+        let root_shows_workspace = self.root_view.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            renders_full_chrome(root.view_mode)
+                && !root.is_home_screen_active()
+                && !root.is_startup_repository_loading_screen_active()
+                && !root.documents_active
+        });
+        if !root_shows_workspace {
+            return None;
+        }
+        let diff_renderer = self.diff_renderer.as_ref()?.upgrade()?;
+        let (status, wrapped, stats) = {
+            let pane = diff_renderer.read(cx);
+            if !pane.uses_host_status_bar_footer() || pane.rendered_diff_target().is_none() {
+                return None;
+            }
+            let status = pane.text_format_status();
+            let stats = (pane.diff_view == DiffViewMode::Split
+                && pane.is_collapsed_diff_projection_active())
+            .then(|| pane.collapsed_diff_total_file_stat())
+            .flatten();
+            if status.is_none() && stats.is_none() {
+                return None;
+            }
+            (status, pane.diff_word_wrap, stats)
+        };
+
+        let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
+        let item_height = status_bar_item_height(ui_scale_percent, theme);
+        let format_strip = status.map(|status| {
+            let format_chip = |id: &'static str,
+                               label: SharedString,
+                               tooltip: SharedString,
+                               warning: bool,
+                               section: TextFormatMenuSection,
+                               cx: &mut gpui::Context<Self>| {
+                let invoker: SharedString = id.into();
+                let active = self
+                    .active_context_menu_invoker
+                    .as_ref()
+                    .is_some_and(|open| open == &invoker);
+                let color = if warning {
+                    theme.colors.status.warning.foreground
+                } else {
+                    theme.colors.foreground.secondary
+                };
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(2.0))
+                    .px(scaled_px(4.0))
+                    .h(item_height)
+                    .rounded(px(theme.radii.row))
+                    .rounded_smoothing_ios()
+                    .tab_index(0)
+                    .control_interaction(
+                        InteractionStyle::header(theme),
+                        InteractionState::default().open(active),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(theme.ui_text(11.0))
+                            .text_color(color)
+                            .child(if warning {
+                                SharedString::from(format!("⚠ {label}"))
+                            } else {
+                                label
+                            }),
+                    )
+                    .child(svg_icon(
+                        "icons/chevron_down.svg",
+                        theme.colors.foreground.secondary,
+                        scaled_px(9.0),
+                    ))
+                    .gitcomet_tooltip(theme, tooltip)
+                    .on_activate(
+                        false,
+                        controls::ControlActivation::Action,
+                        cx.listener(move |this, e: &ClickEvent, window, cx| {
+                            this.open_popover_at(
+                                PopoverKind::TextFormatMenu { section }.invoked_by(invoker.clone()),
+                                e.position(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+            };
+
+            let encoding = format_chip(
+                "text_format_encoding",
+                status.encoding_label,
+                status.encoding_tooltip,
+                status.encoding_warning,
+                TextFormatMenuSection::Encoding,
+                cx,
+            );
+            let line_ending = status.line_ending_label.map(|label| {
+                format_chip(
+                    "text_format_line_ending",
+                    label,
+                    status.line_ending_tooltip,
+                    false,
+                    TextFormatMenuSection::LineEnding,
+                    cx,
+                )
+            });
+            let tab = format_chip(
+                "text_format_tab_size",
+                status.tab_label,
+                status.tab_tooltip,
+                false,
+                TextFormatMenuSection::TabSize,
+                cx,
+            );
+            let wrap_color = if wrapped {
+                theme.colors.accent.foreground
+            } else {
+                theme.colors.foreground.secondary
+            };
+            let wrap_toggle = div()
+                .id("bottom_status_bar_diff_wrap")
+                .debug_selector(|| "bottom_status_bar_diff_wrap".to_string())
+                .flex()
+                .items_center()
+                .gap(scaled_px(3.0))
+                .px(scaled_px(5.0))
+                .h(item_height)
+                .rounded(px(theme.radii.row))
+                .rounded_smoothing_ios()
+                .tab_index(0)
+                .control_interaction(
+                    InteractionStyle::header(theme),
+                    InteractionState::default()
+                        .selected(wrapped, theme.colors.interaction.selected_background),
+                )
+                .child(svg_icon(
+                    "icons/line_break.svg",
+                    wrap_color,
+                    scaled_px(11.0),
+                ))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(theme.ui_text(11.0))
+                        .text_color(wrap_color)
+                        .child("Wrap"),
+                )
+                .gitcomet_tooltip(
+                    theme,
+                    if wrapped {
+                        "Word wrap enabled — click to disable".into()
+                    } else {
+                        "Word wrap disabled — click to enable".into()
+                    },
+                )
+                .on_activate(
+                    false,
+                    controls::ControlActivation::Action,
+                    cx.listener(move |this, _e: &ClickEvent, _window, cx| {
+                        let _ = this.root_view.update(cx, |root, cx| {
+                            root.set_diff_word_wrap(!wrapped, cx);
+                        });
+                    }),
+                );
+
+            div()
+                .id("text_format_strip")
+                .debug_selector(|| "text_format_strip".to_string())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(scaled_px(4.0))
+                .child(encoding)
+                .children(line_ending)
+                .child(tab)
+                .child(wrap_toggle)
+        });
+
+        let stats_el = stats.map(|(added, removed)| {
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(scaled_px(5.0))
+                .px(scaled_px(4.0))
+                .text_size(theme.ui_text(11.0))
+                .child(
+                    div()
+                        .debug_selector(|| "diff_bar_removed_stat".to_string())
+                        .text_color(theme.colors.diff.removed.foreground)
+                        .child(format!("-{removed}")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "diff_bar_added_stat".to_string())
+                        .text_color(theme.colors.diff.added.foreground)
+                        .child(format!("+{added}")),
+                );
+            row.style().text.font_features =
+                Some(crate::font_preferences::tabular_numerals_features(false));
+            row
+        });
+
+        Some(
+            div()
+                .id("bottom_status_bar_diff_telemetry")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(scaled_px(4.0))
+                .px(scaled_px(6.0))
+                .children(stats_el)
+                .children(format_strip)
+                .into_any_element(),
+        )
     }
 }
 
@@ -437,134 +705,11 @@ impl BarItemOwner for BottomStatusBarView {
             )
             .debug_selector(|| "bottom_hook_activity".to_string());
 
-        // Branding strip: the edition badge moved down here from the title bar,
-        // where it crowded the repository tabs.
+        // External/community links (Website, Community, Editions) live in the
+        // App Menu and Settings → About; the bottom status footer keeps only a
+        // quiet release-notes version label (unless an extension provides an
+        // edition strip).
         let name = crate::view::product_name();
-        let discord_badge = crate::view::community_url().map(|url| {
-            status_bar_chip(
-                "bottom_status_bar_discord",
-                theme.colors.accent.foreground,
-                ui_scale_percent,
-                theme,
-            )
-            .child(
-                gpui::svg()
-                    .path("icons/discord.svg")
-                    .w(scaled_px(12.0))
-                    .h(scaled_px(12.0))
-                    .flex_shrink_0()
-                    .text_color(theme.colors.foreground.secondary)
-                    .group_hover_style("bottom_status_bar_discord", move |s| {
-                        s.text_color(theme.colors.accent.foreground)
-                    }),
-            )
-            .on_activate(
-                false,
-                controls::ControlActivation::Action,
-                cx.listener(move |_this, _e: &ClickEvent, _window, cx| {
-                    cx.stop_propagation();
-                    crate::view::platform_open::open_url_later(url, cx);
-                }),
-            )
-            .gitcomet_tooltip(theme, format!("Join the {name} Discord").into())
-        });
-
-        let editions = crate::view::editions_url();
-        let free_badge = editions.map(|url| {
-            status_bar_chip(
-                "bottom_status_bar_free_badge",
-                theme.colors.accent.foreground,
-                ui_scale_percent,
-                theme,
-            )
-            .text_size(theme.ui_text(11.0))
-            .line_height(scaled_px(theme.metrics.ui_text(12.0)))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(if theme.is_dark {
-                with_alpha(theme.colors.foreground.primary, 0.72)
-            } else {
-                theme.colors.foreground.secondary
-            })
-            .on_activate(
-                false,
-                controls::ControlActivation::Action,
-                cx.listener(move |_this, _e: &ClickEvent, _window, cx| {
-                    cx.stop_propagation();
-                    crate::view::platform_open::open_url_later(url, cx);
-                }),
-            )
-            .gitcomet_tooltip(theme, format!("See {name} editions").into())
-            .child("FREE")
-        });
-
-        let pro_link = editions.map(|url| {
-            status_bar_chip(
-                "bottom_status_bar_pro_link",
-                theme.colors.accent.foreground,
-                ui_scale_percent,
-                theme,
-            )
-            .text_size(theme.ui_text(11.0))
-            .line_height(scaled_px(theme.metrics.ui_text(12.0)))
-            .text_color(theme.colors.foreground.secondary)
-            .on_activate(
-                false,
-                controls::ControlActivation::Action,
-                cx.listener(move |_this, _e: &ClickEvent, _window, cx| {
-                    cx.stop_propagation();
-                    crate::view::platform_open::open_url_later(url, cx);
-                }),
-            )
-            .gitcomet_tooltip(theme, format!("See {name} Pro").into())
-            .child("Get Pro!")
-        });
-
-        // GPUI paints an SVG as a mask tinted by the text color, so the mark's
-        // own brand blue never reaches the screen. Apply that blue explicitly
-        // so the mark keeps its brand color regardless of the theme.
-        //
-        // The color lives on the link itself and the wordmark inherits it, so
-        // one `.hover_style()` on this stateful element tints the text. A style on the
-        // stateless child could not do it: gpui only repaints on hover for
-        // elements that carry state, so the child's own hover would compute a
-        // tint that never reaches the screen.
-        let brand = div()
-            .id("bottom_status_bar_brand_link")
-            .debug_selector(|| "bottom_status_bar_brand_link".to_string())
-            .h(status_bar_item_height(ui_scale_percent, theme))
-            .flex()
-            .items_center()
-            .gap(scaled_px(4.0))
-            .text_color(theme.colors.foreground.secondary)
-            .tab_index(0)
-            .control_interaction(InteractionStyle::link(theme), InteractionState::default())
-            .child(brand_mark(scaled_px(14.0)))
-            .child(
-                div()
-                    .debug_selector(|| "bottom_status_bar_brand".to_string())
-                    .h(status_bar_item_height(ui_scale_percent, theme))
-                    .flex()
-                    .items_center()
-                    .text_size(theme.ui_text(11.0))
-                    .line_height(scaled_px(theme.metrics.ui_text(12.0)))
-                    .child(name),
-            )
-            .when_some(crate::view::website_url(), |brand, url| {
-                brand
-                    .on_activate(
-                        false,
-                        controls::ControlActivation::Action,
-                        cx.listener(move |_this, _e: &ClickEvent, _window, cx| {
-                            cx.stop_propagation();
-                            crate::view::platform_open::open_url_later(url, cx);
-                        }),
-                    )
-                    .gitcomet_tooltip(
-                        theme,
-                        format!("Open {}", url.trim_start_matches("https://")).into(),
-                    )
-            });
-
         let version_label: SharedString =
             format!("v{}", gitcomet_core::identity::current().version()).into();
         let version_link = div()
@@ -677,17 +822,11 @@ impl BarItemOwner for BottomStatusBarView {
             .children(self.edition_strip.clone())
             .when(self.edition_strip.is_none(), |row| {
                 row.child(
-                    // Branding chips want more air between them than the
-                    // toggles, which read as one control group.
                     div()
                         .flex()
                         .items_center()
                         .gap(scaled_px(6.0))
-                        .pl(scaled_px(6.0))
-                        .children(discord_badge)
-                        .children(free_badge)
-                        .children(pro_link)
-                        .child(brand)
+                        .pl(scaled_px(4.0))
                         .child(version_link)
                         .when(cfg!(debug_assertions), |row| {
                             row.child(
@@ -698,6 +837,7 @@ impl BarItemOwner for BottomStatusBarView {
                                     .items_center()
                                     .text_size(theme.ui_text(10.0))
                                     .line_height(scaled_px(theme.metrics.ui_text(12.0)))
+                                    .text_color(theme.colors.foreground.secondary)
                                     .child("DEV"),
                             )
                         }),
@@ -717,6 +857,7 @@ impl Render for BottomStatusBarView {
         let mut items = self.bar_items(false, window, cx);
         let theme = AppTheme::current(cx);
         let scale = crate::ui_scale::UiScale::current(cx);
+        let diff_telemetry = self.render_diff_telemetry(theme, scale.percent(), cx);
         div()
             .id("bottom_status_bar")
             .debug_selector(|| "bottom_status_bar".into())
@@ -747,6 +888,7 @@ impl Render for BottomStatusBarView {
                     ))
                     .children(items.take(BarItemLocation::StatusBarStart)),
             )
+            .children(diff_telemetry)
             .child(
                 div()
                     .flex()
@@ -759,33 +901,6 @@ impl Render for BottomStatusBarView {
                     ))
                     .children(items.take(BarItemLocation::StatusBarEnd)),
             )
-    }
-}
-
-/// The product's mark beside its name: a branded mark keeps its own colours;
-/// GitComet's is the blue mask on the app icon's dark plate, so it looks the
-/// same on light and dark themes.
-fn brand_mark(size: Pixels) -> AnyElement {
-    if gitcomet_core::identity::current()
-        .branding()
-        .mark_svg
-        .is_some()
-    {
-        gpui::img("brand/mark.svg")
-            .size(size)
-            .flex_none()
-            .into_any_element()
-    } else {
-        div()
-            .size(size)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(size * 0.22)
-            .bg(gpui::rgb(0x00131d))
-            .child(svg_icon("brand/mark.svg", gpui::rgb(0x5ac1fe), size * 0.78))
-            .into_any_element()
     }
 }
 

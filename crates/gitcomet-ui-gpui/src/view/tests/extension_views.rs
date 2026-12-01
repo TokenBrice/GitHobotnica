@@ -262,9 +262,9 @@ fn back_and_forward_route_to_the_selected_view(cx: &mut gpui::TestAppContext) {
     assert_eq!(back.get(), 2, "History navigates for itself");
 }
 
-/// The repository's views are tabs at the head of the action bar's right
-/// group, as tall as the bar: History and each view, the selected one
-/// underlined. No strip sits above the main area any more.
+/// The repository's views are tabs in the action bar's center zone, as tall as
+/// the bar: History and each view, sharing a single sliding accent indicator.
+/// No strip sits above the main area any more.
 #[gpui::test]
 fn the_views_are_tabs_in_the_action_bar(cx: &mut gpui::TestAppContext) {
     let registry = Registry::build(vec![Box::new(ReviewExtension)]).unwrap();
@@ -273,6 +273,9 @@ fn the_views_are_tabs_in_the_action_bar(cx: &mut gpui::TestAppContext) {
     test_support::redraw(cx);
     assert!(cx.debug_bounds("repository_view_strip").is_none());
     let bar = cx.debug_bounds("action_bar").expect("the action bar");
+    let left = cx
+        .debug_bounds("left_action_group")
+        .expect("its left group");
     let right = cx
         .debug_bounds("right_action_group")
         .expect("its right group");
@@ -280,8 +283,8 @@ fn the_views_are_tabs_in_the_action_bar(cx: &mut gpui::TestAppContext) {
         .debug_bounds("repository_view_tabs")
         .expect("the view tabs");
     assert!(
-        tabs.left() >= right.left() && tabs.right() <= right.right(),
-        "the tabs belong to the right group: {tabs:?} in {right:?}"
+        tabs.left() >= left.right() && tabs.right() <= right.left(),
+        "the tabs sit in the center zone between left and right groups: {tabs:?} between {left:?} and {right:?}"
     );
     let branch = cx.debug_bounds("create_branch").expect("Branch");
     assert!(tabs.right() <= branch.left(), "the tabs lead it");
@@ -294,11 +297,16 @@ fn the_views_are_tabs_in_the_action_bar(cx: &mut gpui::TestAppContext) {
         assert_eq!(tab.size.height, bar.size.height, "{selector} fills the bar");
         assert!(cx.debug_bounds(label).is_some(), "{label}");
     }
+    let history_tab = cx
+        .debug_bounds("repository_view_history")
+        .expect("history tab");
+    let indicator = cx
+        .debug_bounds("repository_view_tabs_indicator")
+        .expect("sliding bar tab indicator");
     assert!(
-        cx.debug_bounds("repository_view_history_underline")
-            .is_some()
+        indicator.left() >= history_tab.left() && indicator.right() <= history_tab.right(),
+        "indicator starts under History: {indicator:?} vs {history_tab:?}"
     );
-    assert!(cx.debug_bounds("repository_view_0_underline").is_none());
     assert!(
         cx.debug_bounds("repository_view_more").is_none(),
         "no view is listed under More"
@@ -307,10 +315,13 @@ fn the_views_are_tabs_in_the_action_bar(cx: &mut gpui::TestAppContext) {
     click_debug_selector(cx, "repository_view_0");
     test_support::redraw(cx);
     assert!(cx.debug_bounds("example_review_view").is_some());
-    assert!(cx.debug_bounds("repository_view_0_underline").is_some());
+    let review_tab = cx.debug_bounds("repository_view_0").expect("review tab");
+    let indicator = cx
+        .debug_bounds("repository_view_tabs_indicator")
+        .expect("sliding bar tab indicator");
     assert!(
-        cx.debug_bounds("repository_view_history_underline")
-            .is_none()
+        indicator.left() >= review_tab.left() && indicator.right() <= review_tab.right(),
+        "indicator moves under the selected view tab: {indicator:?} vs {review_tab:?}"
     );
 }
 
@@ -389,8 +400,15 @@ fn views_under_more_share_one_tab_that_names_the_selected_one(cx: &mut gpui::Tes
     assert!(cx.debug_bounds("repository_view_2").is_none());
     assert!(cx.debug_bounds("repository_view_more_label").is_some());
     assert!(cx.debug_bounds("repository_view_more_end_icon").is_some());
-    assert!(cx.debug_bounds("repository_view_more_underline").is_none());
+    let history = cx.debug_bounds("repository_view_history").expect("History");
     let more = cx.debug_bounds("repository_view_more").expect("More");
+    let indicator = cx
+        .debug_bounds("repository_view_tabs_indicator")
+        .expect("sliding bar tab indicator");
+    assert!(
+        indicator.left() >= history.left() && indicator.right() <= history.right(),
+        "indicator starts under History: {indicator:?} vs {history:?}"
+    );
 
     click_debug_selector(cx, "repository_view_more");
     cx.run_until_parked();
@@ -417,18 +435,28 @@ fn views_under_more_share_one_tab_that_names_the_selected_one(cx: &mut gpui::Tes
         cx.debug_bounds("context_menu_beta").is_none(),
         "the menu closed"
     );
-    assert!(cx.debug_bounds("repository_view_more_underline").is_some());
-    assert!(cx.debug_bounds("repository_view_more_icon").is_some());
+    let more = cx.debug_bounds("repository_view_more").expect("More");
+    let indicator = cx
+        .debug_bounds("repository_view_tabs_indicator")
+        .expect("sliding bar tab indicator");
     assert!(
-        cx.debug_bounds("repository_view_history_underline")
-            .is_none()
+        indicator.left() >= more.left() && indicator.right() <= more.right(),
+        "indicator moves under More: {indicator:?} vs {more:?}"
     );
+    assert!(cx.debug_bounds("repository_view_more_icon").is_some());
 
     // History again: More stops naming the view.
     click_debug_selector(cx, "repository_view_history");
     test_support::redraw(cx);
     assert!(cx.debug_bounds("gamma_view").is_none());
-    assert!(cx.debug_bounds("repository_view_more_underline").is_none());
+    let history = cx.debug_bounds("repository_view_history").expect("History");
+    let indicator = cx
+        .debug_bounds("repository_view_tabs_indicator")
+        .expect("sliding bar tab indicator");
+    assert!(
+        indicator.left() >= history.left() && indicator.right() <= history.right(),
+        "indicator returns under History: {indicator:?} vs {history:?}"
+    );
     assert!(cx.debug_bounds("repository_view_more_icon").is_none());
 }
 

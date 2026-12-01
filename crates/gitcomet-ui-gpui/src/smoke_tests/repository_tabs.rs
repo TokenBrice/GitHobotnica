@@ -407,10 +407,14 @@ fn titlebar_only_reserves_visible_repository_controls_from_window_drag(
     let repo_tab_viewport = cx.update(|_window, app| {
         crate::view::test_support::repo_tab_strip_viewport(view.read(app), app)
     });
-    assert_eq!(
-        (repo_tab_viewport.top(), repo_tab_viewport.bottom()),
-        (repo_tab_bounds.top(), repo_tab_bounds.bottom()),
-        "expected the scrollable tab strip hitbox to match the visible tab row"
+    // The scrollable tab strip spans the full title bar height so active
+    // floating capsule tabs have vertical clearance for their drop shadows
+    // without clipping, while the strip itself does not block window drags
+    // above the visible tabs (verified below).
+    assert!(
+        repo_tab_viewport.top() < repo_tab_bounds.top()
+            && repo_tab_viewport.bottom() > repo_tab_bounds.bottom(),
+        "expected the scrollable tab strip to leave vertical clearance around the visible tab row: viewport={repo_tab_viewport:?}, tab={repo_tab_bounds:?}"
     );
     let mut controls = vec![
         (

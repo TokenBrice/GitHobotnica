@@ -1,4 +1,3 @@
-use super::tab::TAB_HEIGHT_PX;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
@@ -249,9 +248,9 @@ impl TabBar {
         let tabs = div()
             .id((id.clone(), "tabs"))
             .flex()
-            .items_end()
+            .items_center()
             .w_full()
-            .h(px(TAB_HEIGHT_PX))
+            .h_full()
             .overflow_x_scroll()
             .scrollbar_width(px(0.0))
             .when_some(scroll.as_ref(), |this, scroll| {
@@ -262,7 +261,7 @@ impl TabBar {
         let viewport = div()
             .relative()
             .flex()
-            .items_end()
+            .items_center()
             .flex_1()
             .min_w(px(0.0))
             .h_full()

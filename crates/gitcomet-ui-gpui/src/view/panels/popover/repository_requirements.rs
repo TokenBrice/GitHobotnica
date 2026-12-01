@@ -147,7 +147,8 @@ impl PopoverKind {
             | Self::ChangeTrackingSettings
             | Self::UiScalePicker
             | Self::InteractiveRebaseActionMenu { .. }
-            | Self::InteractiveRebaseAutosquashMenu => None,
+            | Self::InteractiveRebaseAutosquashMenu
+            | Self::ActionBarOverflow { .. } => None,
         }
     }
 }
@@ -293,6 +294,7 @@ impl PopoverHost {
                 | AppMenuAction::OpenInCodeEditor { .. }
                 | AppMenuAction::CheckForUpdates
                 | AppMenuAction::ShowReflog { .. }
+                | AppMenuAction::OpenUrl { .. }
                 | AppMenuAction::Quit
                 | AppMenuAction::CloseWindow,
             ) => None,
@@ -309,6 +311,7 @@ impl PopoverHost {
             | ContextMenuAction::SetTabSize { .. }
             | ContextMenuAction::ToggleHistoryRefGroup { .. }
             | ContextMenuAction::AddRepoMenu(_)
+            | ContextMenuAction::ActionBarOverflow(_)
             | ContextMenuAction::OpenWorktreeDiff { .. }
             | ContextMenuAction::OpenWorktreeFile { .. }
             | ContextMenuAction::OpenWorktreeFileLocation { .. }

@@ -74,10 +74,9 @@ pub fn panel_tab(
         .px(ui_scale.px(PANEL_TAB_PAD_X_PX))
         .h(super::control_height(ui_scale))
         .rounded(px(theme.radii.row))
+        .rounded_smoothing_ios()
         .control_interaction(
-            InteractionStyle::new(theme)
-                .resting_background(theme.colors.surface.panel)
-                .selection_outline(false),
+            InteractionStyle::new(theme).selection_outline(false),
             InteractionState::default()
                 .selected(selected, theme.colors.interaction.selected_background),
         )

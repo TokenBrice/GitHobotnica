@@ -5,6 +5,7 @@ use gitcomet_core::services::InteractiveRebaseAction;
 use gitcomet_ui_kit::focus_order::{self, TabScope};
 use std::rc::Rc;
 
+mod action_bar_overflow;
 mod add_repo_menu;
 mod add_to_gitignore_prompt;
 mod annex_prompt;
@@ -634,6 +635,7 @@ fn popover_is_context_menu(kind: &PopoverKind) -> bool {
             }
             | PopoverKind::AppMenu
             | PopoverKind::AddRepoMenu
+            | PopoverKind::ActionBarOverflow { .. }
             | PopoverKind::PullPicker
             | PopoverKind::PushPicker
             | PopoverKind::PreviousCommitMessagesMenu { .. }
@@ -1217,7 +1219,9 @@ pub(in super::super) fn popover_width_spec(kind: &PopoverKind) -> Option<Popover
             ..
         } => Some(LARGE_PICKER_WIDTH),
         PopoverKind::AppMenu => Some(APP_MENU_WIDTH),
-        PopoverKind::AddRepoMenu => Some(DEFAULT_CONTEXT_MENU_WIDTH),
+        PopoverKind::AddRepoMenu | PopoverKind::ActionBarOverflow { .. } => {
+            Some(DEFAULT_CONTEXT_MENU_WIDTH)
+        }
         PopoverKind::TerminalShutdownConfirm(_)
         | PopoverKind::UnsavedFileEditsConfirm(_)
         | PopoverKind::CloseGuardConfirm(_)

@@ -28,6 +28,11 @@ impl BarItems {
             .push((self.location(item), Some(element.into_any_element())));
     }
 
+    pub(super) fn push_at(&mut self, location: BarItemLocation, element: impl IntoElement) {
+        self.items
+            .push((location, Some(element.into_any_element())));
+    }
+
     pub(super) fn location(&self, item: BuiltinBarItem) -> BarItemLocation {
         self.registry.as_ref().map_or_else(
             || item.default_location(),

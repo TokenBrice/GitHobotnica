@@ -1056,12 +1056,14 @@ fn comfortable_stage_and_commit_targets_fit_rows_at_laptop_and_4k_sizes(
                 });
             });
             draw_and_drain_test_window(cx);
-            let minimum = px(32.0 * percent as f32 / 100.0);
-            for selector in [
-                "stage_all_button",
-                "commit_button",
-                "status_row_79_unstaged_0",
-                "status_row_79_staged_0",
+            let control_minimum =
+                px(components::CONTROL_HEIGHT_COMFORTABLE_PX * percent as f32 / 100.0);
+            let row_minimum = px(32.0 * percent as f32 / 100.0);
+            for (selector, minimum) in [
+                ("stage_all_button", control_minimum),
+                ("commit_button", control_minimum),
+                ("status_row_79_unstaged_0", row_minimum),
+                ("status_row_79_staged_0", row_minimum),
             ] {
                 let bounds = cx
                     .debug_bounds(selector)

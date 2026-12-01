@@ -1790,3 +1790,46 @@ fn command_palette_enables_abort_merge_during_a_merge(cx: &mut gpui::TestAppCont
         );
     });
 }
+
+#[gpui::test]
+fn command_palette_surfaces_mru_commands_and_keyboard_navigation_footer(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_store, view, cx) = open_palette_on_ready_repo(cx, false);
+
+    assert!(
+        cx.debug_bounds("command_palette_footer").is_some(),
+        "expected keyboard hint footer in the command palette"
+    );
+
+    // Run a command via search + Enter so it is recorded in session MRU.
+    cx.simulate_input("commit");
+    test_support::redraw(cx);
+    cx.simulate_keystrokes("enter");
+    test_support::redraw(cx);
+    assert!(!command_palette_is_open(cx, &view));
+
+    // Dismiss the commit prompt and reopen the palette with an empty query.
+    cx.simulate_keystrokes("escape");
+    test_support::redraw(cx);
+    cx.update(|window, app| {
+        view.update(app, |root, cx| root.open_command_palette(window, cx));
+    });
+    test_support::redraw(cx);
+    assert!(command_palette_is_open(cx, &view));
+
+    // Arrow Down selects the very first command — which should now be the MRU command!
+    cx.simulate_keystrokes("down");
+    test_support::redraw(cx);
+    cx.simulate_keystrokes("enter");
+    test_support::redraw(cx);
+    cx.update(|_window, app| {
+        assert!(
+            matches!(
+                test_support::popover_kind(view.read(app), app),
+                Some(PopoverKind::CommitPrompt { repo_id: RepoId(1) })
+            ),
+            "expected Arrow Down + Enter on empty query to run the most recent command"
+        );
+    });
+}

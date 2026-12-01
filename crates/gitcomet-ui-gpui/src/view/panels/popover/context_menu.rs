@@ -651,6 +651,18 @@ impl PopoverHost {
                 .and_then(|dialog| dialog.menu.clone()),
             PopoverKind::AppMenu => Some(app_menu::model(self)),
             PopoverKind::AddRepoMenu => Some(add_repo_menu::model()),
+            PopoverKind::ActionBarOverflow {
+                include_branch,
+                include_stash,
+                include_terminal,
+                terminal_label,
+            } => Some(action_bar_overflow::model(
+                self,
+                *include_branch,
+                *include_stash,
+                *include_terminal,
+                terminal_label,
+            )),
             PopoverKind::PullPicker => Some(pull::model(self)),
             PopoverKind::PushPicker => Some(push::model(self)),
             PopoverKind::PreviousCommitMessagesMenu { repo_id } => {

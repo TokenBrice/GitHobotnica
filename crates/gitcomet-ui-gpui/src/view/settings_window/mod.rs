@@ -480,96 +480,6 @@ impl SettingsCategory {
             Self::Links => "settings_window_nav_links",
         }
     }
-
-    /// Lowercase text (title plus the labels of the settings on the page) used
-    /// to decide whether a category matches the nav search query.
-    fn search_haystack(self) -> &'static str {
-        match self {
-            Self::General => {
-                "general date format external code editor date timezone \
-                 command line cli gitcomet open repository window integrations"
-            }
-            Self::Appearance => {
-                "appearance theme themes color colour scheme dark light automatic custom \
-                 interface default ui scale zoom density compact comfortable spacious window controls \
-                 title bar minimize maximize tiling typography ui font editor font ligatures \
-                 font size markdown preview"
-            }
-            Self::Workspaces => {
-                "workspaces workspace window group rename name title bar color colour theme \
-                 override delete open repositories"
-            }
-            Self::SecurityPrivacy => {
-                "security privacy allowed remote protocols https http ssh git file ftp ftps \
-                 git+ssh ssh+git remote markdown images load image tracking pixels updates \
-                 automatically check updates startup"
-            }
-            Self::Terminal => "terminal external terminal button opens status bar",
-            Self::ChangeTracking => {
-                "change tracking untracked files open next file automatically stage unstage discard last change"
-            }
-            Self::Diff => {
-                "diff engine difftastic structural line by line mode scroll sync show whitespace changes reveal whitespace characters \
-                 word wrap show line numbers unified split"
-            }
-            Self::FileEditing => {
-                "file editing edit file auto save autosave save automatically editor"
-            }
-            Self::GitLog => {
-                "git log default history mode history columns relative dates show tags graph gradient fade glow \
-                 author sha files tab follows selected commit browse repository file browsing start exit \
-                 verify commit signatures verification signing key trust hidden refs namespaces \
-                 checkpoints pull requests notes agent tools"
-            }
-            Self::Remotes => {
-                "remotes remote fetch pull prune deleted branches automatically automatic fetch auto fetch background interval minutes ghost \
-                 automatically fetch tags remote tags"
-            }
-            Self::LargeFiles => {
-                "large files git lfs git-annex annex synced branches adjusted branch pull push \
-                 sync content"
-            }
-            Self::Tags => "tags default tag type lightweight annotated",
-            Self::Maintenance => {
-                "maintenance recommend repository gc garbage collection repack pack packs \
-                 loose objects optimize optimise housekeeping"
-            }
-            Self::GitExecutable => {
-                "executables git executable custom path system path version gpg gnupg \
-                 openpgp x.509 ssh-keygen openssh commit signature verification verified trust key guide"
-            }
-            Self::Environment => {
-                "environment build operating system app version cpu memory gpu graphics driver renderer hardware software kernel wayland x11"
-            }
-            Self::Links => {
-                "links theme guide github license open source licenses professional edition \
-                 upgrade waitlist"
-            }
-        }
-    }
-
-    fn matches_query(self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-        #[cfg(target_os = "windows")]
-        if self == Self::General
-            && "graphics renderer directx 11 directx 12 dx11 dx12 compatibility".contains(&query)
-        {
-            return true;
-        }
-        self.search_haystack().contains(query.as_str())
-            || (matches!(self, Self::Appearance) && theme_names_match(&query))
-    }
-}
-
-/// Theme names come from the theme list, so custom and newly bundled themes
-/// are found too. Keys match as well, for names with accents ("frappe").
-fn theme_names_match(query: &str) -> bool {
-    crate::theme::available_themes().iter().any(|option| {
-        option.label.to_lowercase().contains(query) || option.key.replace('_', " ").contains(query)
-    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -745,6 +655,7 @@ pub(crate) struct SettingsWindowView {
     _appearance_subscription: gpui::Subscription,
     _activation_subscription: gpui::Subscription,
     _search_input_subscription: gpui::Subscription,
+    _keystroke_interceptor: gpui::Subscription,
     _workspace_name_input_subscription: gpui::Subscription,
     // Safe only because workspace reads no longer lease the global (a leasing
     // read would notify this observer from every title-bar render).
@@ -1529,6 +1440,43 @@ impl SettingsWindowView {
                 });
             }
         });
+        let keystroke_view = cx.weak_entity();
+        let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != probe_window {
+                return;
+            }
+            let Some(view) = keystroke_view.upgrade() else {
+                return;
+            };
+            if event.keystroke.modifiers == gpui::Modifiers::secondary_key()
+                && event.keystroke.key.eq_ignore_ascii_case("f")
+            {
+                let handled = view.update(cx, |this, cx| {
+                    if this.extension_dialog.is_some() {
+                        return false;
+                    }
+                    this.focus_search(window, cx);
+                    true
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            } else if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                let handled = view.update(cx, |this, cx| {
+                    if this.extension_dialog.is_some()
+                        || this.search_query.is_empty()
+                        || this.other_text_input_is_focused(window, cx)
+                    {
+                        return false;
+                    }
+                    this.clear_search(cx);
+                    true
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            }
+        });
         Self {
             extension_window: extension_host::SettingsExtensions::new(window, theme, cx),
             window_gates: super::window_gates::WindowGates::new(cx),
@@ -1654,6 +1602,7 @@ impl SettingsWindowView {
             _appearance_subscription: appearance_subscription,
             _activation_subscription: activation_subscription,
             _search_input_subscription: search_input_subscription,
+            _keystroke_interceptor: keystroke_interceptor,
             _workspace_name_input_subscription: workspace_name_input_subscription,
             _workspaces_observer: workspaces_observer,
             selected_workspace,
@@ -1665,6 +1614,22 @@ impl SettingsWindowView {
             #[cfg(test)]
             external_editor_browse_notify_count: 0,
         }
+    }
+
+    fn other_text_input_is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.font_size_inputs
+            .iter()
+            .chain([
+                &self.terminal_external_program_input,
+                &self.terminal_external_args_input,
+                &self.auto_fetch_interval_input,
+                &self.hidden_ref_prefix_input,
+                &self.git_executable_input,
+                &self.external_editor_custom_path_input,
+                &self.external_editor_custom_arguments_input,
+                &self.workspace_name_input,
+            ])
+            .any(|input| input.read(cx).focus_handle().is_focused(window))
     }
 
     fn select_category(&mut self, category: SettingsCategory, cx: &mut gpui::Context<Self>) {
@@ -1773,6 +1738,7 @@ mod prefs;
 mod render;
 mod rows;
 mod runtime;
+mod search;
 mod theme_grid;
 mod workspaces;
 

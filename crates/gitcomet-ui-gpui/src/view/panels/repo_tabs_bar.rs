@@ -115,7 +115,7 @@ const REPO_TAB_CLOSE_FADE_WIDTH_PX: f32 = 16.0;
 const REPO_TAB_INCOMING_MAX_SHOWN: usize = 99;
 pub(in crate::view) const REPO_TAB_SIDE_PADDING_PX: f32 = 14.0;
 const REPO_TAB_HOVER_BOX_X_OVERHANG_PX: f32 = 4.0;
-const REPO_TAB_HOVER_BOX_Y_OVERHANG_PX: f32 = 3.0;
+const REPO_TAB_HOVER_BOX_Y_OVERHANG_PX: f32 = 2.0;
 const REPO_TAB_HOVER_BOX_RADIUS_PX: f32 = 4.0;
 /// The label plate, overhang included, has to fit the tab it sits in, and it
 /// has to cover the close button it shares a hover surface with. Both sides are
@@ -252,7 +252,8 @@ impl Element for RepoTabSlide {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
+        let animate = crate::motion::is_enabled(cx);
         let offset_x = window.with_element_state(
             global_id.expect("repo tab slide requires a stable element id"),
             |state: Option<RepoTabSlideState>, window| {
@@ -268,6 +269,11 @@ impl Element for RepoTabSlide {
                     state.from_offset_x = offset_x;
                     state.started_at = now;
                     offset_x
+                } else if !animate {
+                    state.layout_x = bounds.left();
+                    state.from_offset_x = px(0.0);
+                    state.started_at = now - REPO_TAB_SLIDE_DURATION;
+                    px(0.0)
                 } else if state.layout_x != bounds.left() {
                     let current_offset_x = state.offset_at(now);
                     let previous_visual_x = state.layout_x + current_offset_x;
@@ -279,7 +285,7 @@ impl Element for RepoTabSlide {
                     state.offset_at(now)
                 };
 
-                if self.drag_left.is_none() && offset_x != px(0.0) {
+                if animate && self.drag_left.is_none() && offset_x != px(0.0) {
                     window.request_animation_frame();
                 }
 
@@ -855,9 +861,9 @@ impl Render for RepoTabsBarView {
         let spinner = |id: (&'static str, u64), color: gpui::Rgba| {
             svg_spinner(id, color, px(REPO_TAB_STATUS_SIZE_PX))
         };
-        // Tabs are transparent, so a label fading out has to land on whatever
-        // is actually behind it: the bar for an idle tab, the content strip
-        // for the active one.
+        // Inactive tabs sit directly on the title-bar strip, while active tabs
+        // render as raised floating capsules (`surface.raised`); a fading label
+        // needs to blend into whichever surface is behind it.
         let workspace_color = crate::workspaces::with_workspace_for_window(
             cx,
             window.window_handle().window_id(),
@@ -941,13 +947,16 @@ impl Render for RepoTabsBarView {
                         invoker.as_ref() == format!("repo_tab_{}", next_repo_id.0)
                     })
             });
+            let is_hovered = self.hovered_repo_tab == Some(repo_id);
+            let next_is_hovered = next_repo_id.is_some() && next_repo_id == self.hovered_repo_tab;
             let show_inactive_separator = !is_active
                 && !context_menu_active
+                && !is_hovered
                 && next_repo_id.is_some()
                 && next_repo_id != active
-                && !next_context_menu_active;
+                && !next_context_menu_active
+                && !next_is_hovered;
             let context_menu_invoker_for_right_click = context_menu_invoker.clone();
-            let is_hovered = self.hovered_repo_tab == Some(repo_id);
             let is_pressed = self.pressed_repo_tab == Some(repo_id);
             let label = repo_tab_labels[ix].clone();
             let incoming_label = incoming_labels[ix].clone();
@@ -957,7 +966,7 @@ impl Render for RepoTabsBarView {
                 strip_bg,
                 controls::InteractionState::default().selected(
                     is_active || context_menu_active,
-                    theme.colors.surface.chrome,
+                    theme.colors.surface.raised,
                 ),
                 if is_pressed {
                     controls::InteractionFeedback::Pressed
@@ -1043,9 +1052,8 @@ impl Render for RepoTabsBarView {
                 .h(px(REPO_TAB_CONTENT_HEIGHT_PX))
                 .gap(px(REPO_TAB_LABEL_GAP_PX))
                 .min_w(px(0.0))
-                // Idle tabs highlight only their compact content box. The
-                // plate overhang adds breathing room around the initials and
-                // label without changing tab measurement or hit geometry.
+                // Inner content box bounds marker; the floating capsule `Tab`
+                // paints the active/hover surface with smooth transitions.
                 .child(
                     div()
                         .debug_selector(move || format!("repo_tab_hover_box_{}", repo_id.0))
@@ -1054,8 +1062,7 @@ impl Render for RepoTabsBarView {
                         .bottom(px(-REPO_TAB_HOVER_BOX_Y_OVERHANG_PX))
                         .left(px(-REPO_TAB_HOVER_BOX_X_OVERHANG_PX))
                         .right(px(-REPO_TAB_HOVER_BOX_X_OVERHANG_PX))
-                        .rounded(px(REPO_TAB_HOVER_BOX_RADIUS_PX))
-                        .bg(label_bg),
+                        .rounded(px(REPO_TAB_HOVER_BOX_RADIUS_PX)),
                 )
                 .child(
                     div()
@@ -1151,16 +1158,13 @@ impl Render for RepoTabsBarView {
                             })
                             .absolute()
                             // Paint in the margin the two neighbouring tabs
-                            // share, so the divider sits in their gap rather
-                            // than on either tab shape.
+                            // share, so the quiet hairline divider sits in
+                            // their gap rather than on either capsule.
                             .right(px(-components::Tab::HORIZONTAL_MARGIN_PX))
                             .top(px(7.0))
                             .w(px(1.0))
-                            .h(px(16.0))
-                            .bg(with_alpha(
-                                components::Tab::outline_color(theme),
-                                if theme.is_dark { 0.55 } else { 0.50 },
-                            )),
+                            .h(px(14.0))
+                            .bg(theme.colors.stroke.hairline),
                     )
                 })
                 .debug_selector(move || format!("repo_tab_{}", repo_id.0))

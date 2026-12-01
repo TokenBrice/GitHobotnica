@@ -1353,13 +1353,19 @@ fn the_diff_controls_name_their_keys(cx: &mut gpui::TestAppContext) {
     draw_and_drain_test_window(cx);
 
     let bar = cx.debug_bounds("diff_bottom_bar").unwrap();
+    let status_bar = cx
+        .debug_bounds("bottom_status_bar")
+        .expect("the host bottom status bar");
     let format = cx
         .debug_bounds("text_format_strip")
         .expect("the format items");
     let stage = cx.debug_bounds("diff_bar_stage_frame").unwrap();
     assert!(
-        (f32::from(bar.center().x - format.center().x)).abs() < 1.0,
-        "format items centred: {format:?} in {bar:?}"
+        format.left() >= status_bar.left()
+            && format.right() <= status_bar.right()
+            && format.top() >= status_bar.top()
+            && format.bottom() <= status_bar.bottom(),
+        "format items sit in bottom_status_bar: {format:?} in {status_bar:?}"
     );
     assert!(
         (f32::from(bar.right() - stage.right()) - 8.0).abs() < 1.0,

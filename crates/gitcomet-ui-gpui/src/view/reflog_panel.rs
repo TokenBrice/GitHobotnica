@@ -5,18 +5,13 @@ use crate::kit::interaction::{self as controls, ControlInteractionExt as _};
 /// active) content. Matches the terminal panel's own floor so the resize
 /// handle behaves identically regardless of which content is showing.
 const REFLOG_PANEL_MIN_HEIGHT_PX: f32 = 120.0;
-/// Height of the Terminal/Reflog switcher shown above the bottom panel's
-/// content once more than one of its panels is open for the active repo.
-const BOTTOM_PANEL_TAB_BAR_HEIGHT_PX: f32 = 30.0;
-/// Comfortable lifts the tabs to a control height; the bar keeps its 4px
-/// above and below.
-const BOTTOM_PANEL_TAB_BAR_COMFORTABLE_HEIGHT_PX: f32 = 40.0;
+/// Vertical padding around the bottom-panel tab switcher's tabs (4px above and
+/// 4px below), so the strip always clears a full `control_height` tab at every
+/// density and UI font size.
+const BOTTOM_PANEL_TAB_BAR_PAD_Y_PX: f32 = 4.0;
 
 fn bottom_panel_tab_bar_height(ui_scale: crate::ui_scale::UiScale) -> gpui::Pixels {
-    ui_scale.row_height(
-        BOTTOM_PANEL_TAB_BAR_HEIGHT_PX,
-        BOTTOM_PANEL_TAB_BAR_COMFORTABLE_HEIGHT_PX,
-    )
+    components::control_height(ui_scale) + ui_scale.px(BOTTOM_PANEL_TAB_BAR_PAD_Y_PX * 2.0)
 }
 
 impl GitCometView {

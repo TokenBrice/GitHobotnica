@@ -622,16 +622,30 @@ mod badges {
                 left_group.right() <= right_group.left(),
                 "action groups must not overlap at {width}px {density:?}: {left_group:?}, {right_group:?}"
             );
-            for selector in [
-                "global_nav",
-                "worktree_badge",
-                "branch_badge",
-                "upstream_badge",
-                "pull",
-                "push",
-                "create_branch",
-                "stash",
-            ] {
+            let is_compact = width <= compact_max;
+            let selectors: &[&str] = if is_compact {
+                &[
+                    "global_nav",
+                    "worktree_badge",
+                    "branch_badge",
+                    "upstream_badge",
+                    "pull",
+                    "push",
+                    "action_bar_overflow",
+                ]
+            } else {
+                &[
+                    "global_nav",
+                    "worktree_badge",
+                    "branch_badge",
+                    "upstream_badge",
+                    "pull",
+                    "push",
+                    "create_branch",
+                    "stash",
+                ]
+            };
+            for selector in selectors {
                 let bounds = cx
                     .debug_bounds(selector)
                     .unwrap_or_else(|| panic!("missing {selector} at {width}px window width"));
@@ -640,13 +654,8 @@ mod badges {
                     "{selector} must remain inside the {viewport:?} viewport at {width}px, got {bounds:?}"
                 );
                 let containing_group = if matches!(
-                    selector,
-                    "global_nav"
-                        | "worktree_badge"
-                        | "branch_badge"
-                        | "upstream_badge"
-                        | "pull"
-                        | "push"
+                    *selector,
+                    "global_nav" | "worktree_badge" | "branch_badge" | "upstream_badge"
                 ) {
                     left_group
                 } else {
@@ -657,6 +666,35 @@ mod badges {
                         && bounds.right() <= containing_group.right(),
                     "{selector} must not be clipped by its action group at {width}px {density:?}: {bounds:?} outside {containing_group:?}"
                 );
+            }
+            if is_compact {
+                assert!(
+                    cx.debug_bounds("create_branch").is_none()
+                        && cx.debug_bounds("stash").is_none(),
+                    "secondary actions should move into action_bar_overflow at compact width {width}px {density:?}"
+                );
+                let overflow = cx
+                    .debug_bounds("action_bar_overflow")
+                    .expect("overflow button");
+                cx.simulate_click(overflow.center(), gpui::Modifiers::default());
+                cx.run_until_parked();
+                redraw(cx);
+                for overflow_selector in [
+                    "action_bar_overflow_branch",
+                    "action_bar_overflow_stash",
+                    "action_bar_overflow_terminal",
+                ] {
+                    let bounds = cx.debug_bounds(overflow_selector).unwrap_or_else(|| {
+                        panic!("missing {overflow_selector} in overflow popover at {width}px {density:?}")
+                    });
+                    assert!(
+                        bounds.left() >= gpui::px(0.0) && bounds.right() <= viewport.width,
+                        "{overflow_selector} must remain inside the {viewport:?} viewport at {width}px, got {bounds:?}"
+                    );
+                }
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                redraw(cx);
             }
         }
     }

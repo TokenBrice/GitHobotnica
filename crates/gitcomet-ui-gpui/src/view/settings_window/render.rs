@@ -326,6 +326,7 @@ fn settings_window_control(
         gpui::WindowButton::Minimize => crate::kit::window_chrome::titlebar_control_button(
             "settings_window_min_btn",
             "icons/generic_minimize.svg",
+            theme,
             theme.colors.foreground.secondary,
             theme.colors.foreground.primary,
         )
@@ -348,6 +349,7 @@ fn settings_window_control(
             } else {
                 "icons/generic_maximize.svg"
             },
+            theme,
             theme.colors.foreground.secondary,
             theme.colors.foreground.primary,
         )
@@ -367,6 +369,7 @@ fn settings_window_control(
         gpui::WindowButton::Close => crate::kit::window_chrome::titlebar_control_button(
             "settings_window_close_btn",
             "icons/generic_close.svg",
+            theme,
             theme.colors.foreground.secondary,
             theme.colors.status.danger.foreground,
         )
@@ -551,15 +554,19 @@ impl SettingsWindowView {
             .expanded_section
             .map(SettingsSection::category)
             .unwrap_or(self.selected_category);
-        let active_card = match self
-            .expanded_section
-            .is_none()
-            .then(|| self.extension_page_card(theme))
-            .flatten()
-        {
-            Some(card) => card,
-            None => self.category_card(active_category, theme, cx),
-        };
+        let search_results_panel = self.render_search_results_panel(active_category, theme, cx);
+        let show_active_card = self.search_query.trim().is_empty() || self.has_any_search_match();
+        let active_card = show_active_card.then(|| {
+            match self
+                .expanded_section
+                .is_none()
+                .then(|| self.extension_page_card(theme))
+                .flatten()
+            {
+                Some(card) => card,
+                None => self.category_card(active_category, theme, cx),
+            }
+        });
 
         let scroll_surface = restrict_scroll_to_vertical_axis(
             div()
@@ -576,7 +583,8 @@ impl SettingsWindowView {
         .flex_col()
         .gap_3()
         .p_3()
-        .child(active_card);
+        .children(search_results_panel)
+        .children(active_card);
 
         let content_pane = div()
             .id("settings_window_content_pane")
@@ -633,6 +641,7 @@ impl SettingsWindowView {
         cx: &mut gpui::Context<Self>,
     ) -> Stateful<gpui::Div> {
         let rows = crate::view::open_source_licenses_data::open_source_license_rows();
+        let scale = self.row_scale(theme);
         let breadcrumb = div()
             .id("settings_window_breadcrumb")
             .w_full()
@@ -640,21 +649,31 @@ impl SettingsWindowView {
             .py_1()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .id("settings_window_breadcrumb_settings")
                     .debug_selector(|| "settings_window_breadcrumb_settings".to_string())
                     .px_2()
                     .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .rounded(px(theme.radii.row))
+                    .rounded_smoothing_ios()
                     .control_interaction(
                         controls::InteractionStyle::new(theme),
                         controls::InteractionState::default(),
                     )
                     .text_size(theme.ui_text(14.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.colors.accent.foreground)
-                    .child("< Settings")
+                    .child(svg_icon(
+                        "icons/chevron_left.svg",
+                        theme.colors.accent.foreground,
+                        scale.px(13.0),
+                    ))
+                    .child("Settings")
                     .on_activate(
                         false,
                         controls::ControlActivation::Action,
@@ -663,16 +682,15 @@ impl SettingsWindowView {
                         }),
                     ),
             )
+            .child(svg_icon(
+                "icons/chevron_right.svg",
+                theme.colors.foreground.secondary,
+                scale.px(12.0),
+            ))
             .child(
                 div()
                     .text_size(theme.ui_text(14.0))
-                    .text_color(theme.colors.foreground.secondary)
-                    .child("/"),
-            )
-            .child(
-                div()
-                    .text_size(theme.ui_text(14.0))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child("Open source licenses"),
             );
 
@@ -797,7 +815,18 @@ impl SettingsWindowView {
     }
     pub(super) fn density_control(&mut self, cx: &mut gpui::Context<Self>) -> gpui::Div {
         let theme = self.theme;
-        let mut density = div()
+        let scale = self.row_scale(theme);
+        let mut control = components::SegmentedControl::new("settings_density_segmented");
+        for value in UiDensity::ALL {
+            control = control.segment(
+                components::Segment::new(
+                    format!("settings_density_{}", value.key()),
+                    value.label(),
+                )
+                .selected(self.appearance_metrics.density == value),
+            );
+        }
+        div()
             .debug_selector(|| "settings_window_density_controls".to_string())
             .w_full()
             .px_2()
@@ -814,20 +843,25 @@ impl SettingsWindowView {
                     .flex_1()
                     .text_size(theme.ui_text(14.0))
                     .child("UI density"),
-            );
-        for value in UiDensity::ALL {
-            density = density.child(
-                components::Button::new(format!("settings_density_{}", value.key()), value.label())
-                    .selected(self.appearance_metrics.density == value)
-                    .on_click(theme, cx, move |this, _, _, cx| this.set_density(value, cx)),
-            );
-        }
-        density
+            )
+            .child(control.render(theme, scale, cx, |this, index, _, cx| {
+                if let Some(&value) = UiDensity::ALL.get(index) {
+                    this.set_density(value, cx);
+                }
+            }))
     }
 
     pub(super) fn motion_control(&mut self, cx: &mut gpui::Context<Self>) -> gpui::Div {
         let theme = self.theme;
-        let mut motion = div()
+        let scale = self.row_scale(theme);
+        let mut control = components::SegmentedControl::new("settings_motion_segmented");
+        for value in crate::motion::MotionMode::ALL {
+            control = control.segment(
+                components::Segment::new(format!("settings_motion_{}", value.key()), value.label())
+                    .selected(self.motion_mode == value),
+            );
+        }
+        div()
             .debug_selector(|| "settings_window_motion_controls".to_string())
             .w_full()
             .px_2()
@@ -844,17 +878,12 @@ impl SettingsWindowView {
                     .flex_1()
                     .text_size(theme.ui_text(14.0))
                     .child("Motion"),
-            );
-        for value in crate::motion::MotionMode::ALL {
-            motion = motion.child(
-                components::Button::new(format!("settings_motion_{}", value.key()), value.label())
-                    .selected(self.motion_mode == value)
-                    .on_click(theme, cx, move |this, _, _, cx| {
-                        this.set_motion_mode(value, cx)
-                    }),
-            );
-        }
-        motion
+            )
+            .child(control.render(theme, scale, cx, |this, index, _, cx| {
+                if let Some(&value) = crate::motion::MotionMode::ALL.get(index) {
+                    this.set_motion_mode(value, cx);
+                }
+            }))
     }
 
     pub(super) fn font_size_controls(&mut self, cx: &mut gpui::Context<Self>) -> gpui::Div {

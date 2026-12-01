@@ -195,6 +195,39 @@ pub(super) fn model_with_update_checks_disabled(
     }
     items.push(ContextMenuItem::Separator);
 
+    let product_links = [
+        ("app_menu_website", "Website", crate::view::website_url()),
+        (
+            "app_menu_community",
+            "Community",
+            crate::view::community_url(),
+        ),
+        (
+            "app_menu_release_notes",
+            "Release Notes",
+            crate::view::releases_url(),
+        ),
+        ("app_menu_editions", "Editions", crate::view::editions_url()),
+    ];
+    let mut added_product_link = false;
+    for (debug_selector, label, url) in product_links {
+        if let Some(url) = url {
+            push_entry(
+                &mut items,
+                &mut debug_selectors,
+                debug_selector,
+                label,
+                Shortcut::None,
+                false,
+                AppMenuAction::OpenUrl { url },
+            );
+            added_product_link = true;
+        }
+    }
+    if added_product_link {
+        items.push(ContextMenuItem::Separator);
+    }
+
     // Only platforms with a real desktop-entry story get the row at all; a
     // permanently inert entry is noise everywhere else.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -348,6 +381,10 @@ pub(super) fn activate(
                 None,
                 cx,
             );
+        }
+        AppMenuAction::OpenUrl { url } => {
+            this.close_popover_and_restore_focus(window, cx);
+            crate::view::platform_open::open_url_later(url, cx);
         }
         AppMenuAction::CloseWindow => {
             this.close_popover_and_restore_focus(window, cx);

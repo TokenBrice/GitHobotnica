@@ -835,6 +835,9 @@ impl GitCometView {
                 cx,
             )
         });
+        bottom_status_bar.update(cx, |bar, cx| {
+            bar.attach_diff_renderer(&diff_renderer, cx);
+        });
         let main_pane = cx.new(|cx| {
             MainPaneView::new(
                 store.clone(),
@@ -1853,7 +1856,7 @@ impl GitCometView {
         }
 
         let target = if collapsed {
-            self.pane_collapsed_width()
+            px(0.0)
         } else {
             self.details_width
         };

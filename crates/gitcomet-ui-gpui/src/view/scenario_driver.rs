@@ -1637,8 +1637,8 @@ impl Driver {
 }
 
 /// A resize strip's center, from the layout in `splash.rs`: the sidebar's right
-/// edge, or the details pane's left edge inside the card's 1px border, offset
-/// by the client-side frame inset.
+/// edge, or the center of the chrome gutter between the main and details cards,
+/// offset by the client-side frame inset and outer card inset.
 fn pane_resize_handle_center(
     view: &GitCometView,
     handle: SidePane,
@@ -1652,7 +1652,11 @@ fn pane_resize_handle_center(
     let x = match handle {
         SidePane::Sidebar if !view.sidebar_collapsed => insets.left + view.sidebar_render_width,
         SidePane::Details if !view.details_collapsed => {
-            size.width - insets.right - px(1.0) - view.details_render_width
+            size.width
+                - insets.right
+                - view.scaled_px(super::splash::CONTENT_CARD_OUTER_INSET_PX)
+                - view.details_render_width
+                - view.scaled_px(super::splash::PANE_GUTTER_WIDTH_PX) * 0.5
         }
         _ => return None,
     };

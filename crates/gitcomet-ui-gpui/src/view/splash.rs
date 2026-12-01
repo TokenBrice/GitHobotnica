@@ -8,9 +8,13 @@ const SPLASH_BACKDROP_DARK_PNG_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/splash_backdrop_dark.png"));
 const SPLASH_BACKDROP_LIGHT_PNG_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/splash_backdrop_light.png"));
-/// Bottom margin the main content card leaves for the bottom bar. The collapsed
+/// Outer chrome framing margin around the rounded workspace cards.
+pub(super) const CONTENT_CARD_OUTER_INSET_PX: f32 = 4.0;
+/// Bottom margin the main content cards leave for the bottom bar. The collapsed
 /// section popover matches it so its top/bottom gaps read symmetric.
-const CONTENT_CARD_BOTTOM_MARGIN_PX: f32 = 2.0;
+const CONTENT_CARD_BOTTOM_MARGIN_PX: f32 = 4.0;
+/// Calm chrome gutter separating the main canvas card from the details card.
+pub(super) const PANE_GUTTER_WIDTH_PX: f32 = 4.0;
 /// Width of the panel a collapsed-rail section (Local/Remote branches,
 /// Worktrees, Submodules, Stashes) opens into. Wider than the expanded
 /// sidebar's 280px default: the rail's popover is transient and floats over the
@@ -26,7 +30,7 @@ const SPLASH_BODY_MAX_WIDTH_PX: f32 = 440.0;
 const SPLASH_DETAIL_MAX_WIDTH_PX: f32 = 460.0;
 
 fn main_content_card_radius(theme: AppTheme) -> f32 {
-    theme.radii.control
+    theme.radii.panel
 }
 
 /// The splash backdrop for the theme's appearance: the product's own, else
@@ -58,16 +62,18 @@ pub(in crate::view) fn load_splash_backdrop_image(is_dark: bool) -> Arc<gpui::Im
         .clone()
 }
 
-/// Children clip to rectangles, so full-bleed content inside the card can
-/// square off its rounded left corners. These caps repaint the two left corner
-/// notches (the area between the content rectangle's corner and the card's
-/// inner arc) in the surrounding surface color, restoring the rounding over
-/// anything the content paints. Canvas elements take no hitboxes, so the
-/// overlay is invisible to the mouse.
-fn card_left_corner_caps(radius: Pixels, color: gpui::Rgba) -> AnyElement {
+/// Children clip to rectangles, so full-bleed content inside a rounded card can
+/// square off its four corners. These caps repaint all four corner notches (the
+/// area between the content rectangle's corner and the card's inner arc) in the
+/// surrounding chrome color, restoring smooth rounding over anything the content
+/// paints. Canvas elements take no hitboxes, so the overlay is invisible to the
+/// mouse.
+fn card_corner_caps(radius: Pixels, color: gpui::Rgba) -> AnyElement {
     #[derive(Clone, Copy)]
     enum CapCorner {
         TopLeft,
+        TopRight,
+        BottomRight,
         BottomLeft,
     }
 
@@ -85,6 +91,20 @@ fn card_left_corner_caps(radius: Pixels, color: gpui::Rgba) -> AnyElement {
                     point(bounds.left() + r, bounds.top()),
                     point(bounds.left(), bounds.top() + r - k),
                     point(bounds.left() + r - k, bounds.top()),
+                ),
+                CapCorner::TopRight => (
+                    point(bounds.right(), bounds.top()),
+                    point(bounds.left(), bounds.top()),
+                    point(bounds.right(), bounds.bottom()),
+                    point(bounds.left() + k, bounds.top()),
+                    point(bounds.right(), bounds.bottom() - k),
+                ),
+                CapCorner::BottomRight => (
+                    point(bounds.right(), bounds.bottom()),
+                    point(bounds.right(), bounds.top()),
+                    point(bounds.left(), bounds.bottom()),
+                    point(bounds.right(), bounds.top() + k),
+                    point(bounds.left() + k, bounds.bottom()),
                 ),
                 CapCorner::BottomLeft => (
                     point(bounds.left(), bounds.bottom()),
@@ -106,6 +126,8 @@ fn card_left_corner_caps(radius: Pixels, color: gpui::Rgba) -> AnyElement {
         let positioned = div().absolute().size(radius);
         let positioned = match corner {
             CapCorner::TopLeft => positioned.top_0().left_0(),
+            CapCorner::TopRight => positioned.top_0().right_0(),
+            CapCorner::BottomRight => positioned.bottom_0().right_0(),
             CapCorner::BottomLeft => positioned.bottom_0().left_0(),
         };
         positioned.child(
@@ -123,6 +145,8 @@ fn card_left_corner_caps(radius: Pixels, color: gpui::Rgba) -> AnyElement {
         .left_0()
         .size_full()
         .child(cap(CapCorner::TopLeft))
+        .child(cap(CapCorner::TopRight))
+        .child(cap(CapCorner::BottomRight))
         .child(cap(CapCorner::BottomLeft))
         .into_any_element()
 }
@@ -240,7 +264,7 @@ impl GitCometView {
         )
     }
 
-    fn is_startup_repository_loading_screen_active(&self) -> bool {
+    pub(in crate::view) fn is_startup_repository_loading_screen_active(&self) -> bool {
         should_show_startup_repository_loading_screen(
             self.view_mode,
             self.has_repo_tabs(),
@@ -735,6 +759,7 @@ impl GitCometView {
             && !self.is_startup_repository_loading_screen_active()
             && !self.is_home_screen_active();
         if self.documents_active && !repository_chrome {
+            let card_radius = main_content_card_radius(theme);
             return div()
                 .flex()
                 .flex_col()
@@ -743,16 +768,23 @@ impl GitCometView {
                 .bg(theme.colors.surface.chrome)
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h(px(0.))
-                        .mx(scaled_px(6.0))
-                        .mt(scaled_px(4.0))
+                        .mx(scaled_px(CONTENT_CARD_OUTER_INSET_PX))
+                        .mt(scaled_px(CONTENT_CARD_OUTER_INSET_PX))
                         .mb(scaled_px(CONTENT_CARD_BOTTOM_MARGIN_PX))
-                        .rounded(px(main_content_card_radius(theme)))
+                        .rounded(px(card_radius))
+                        .rounded_smoothing_ios()
                         .border_1()
-                        .border_color(theme.colors.stroke.default)
+                        .border_color(theme.colors.stroke.hairline)
                         .overflow_hidden()
-                        .child(self.documents.clone()),
+                        .bg(theme.colors.surface.canvas)
+                        .child(self.documents.clone())
+                        .child(card_corner_caps(
+                            px((card_radius - 1.0).max(0.0)),
+                            theme.colors.surface.chrome,
+                        )),
                 )
                 .child(stable_cached_fixed_height_view(
                     self.bottom_status_bar.clone(),
@@ -821,6 +853,15 @@ impl GitCometView {
                         pane.set_collapsed_popover_section(popover_render, cx);
                     });
 
+                    let card_radius = main_content_card_radius(theme);
+                    let cap_radius = px((card_radius - 1.0).max(0.0));
+                    let details_card_visible = self.details_render_width > px(0.0);
+                    let details_gutter_width = if details_card_visible {
+                        scaled_px(PANE_GUTTER_WIDTH_PX).min(self.details_render_width)
+                    } else {
+                        px(0.0)
+                    };
+
                     div()
                         // `relative` so the collapsed popover (a later, normal-flow
                         // child below) anchors to the row: it paints above the main
@@ -830,6 +871,7 @@ impl GitCometView {
                         .flex_row()
                         .flex_1()
                         .min_h(px(0.0))
+                        .pr(scaled_px(CONTENT_CARD_OUTER_INSET_PX))
                         .bg(theme.colors.surface.chrome)
                         .child(
                             div()
@@ -862,49 +904,71 @@ impl GitCometView {
                                 }),
                         )
                         .child(
-                            // Main + details share one card silhouette; the panes stay
-                            // independently resizable inside it. The card sits flush
-                            // against the action bar, sidebar, and right window edge;
-                            // the sidebar resize strip overlays its left edge below.
+                            // Main and details render as symmetrically inset,
+                            // 4-corner-rounded canvas cards separated by a calm
+                            // `surface.chrome` gutter that hosts the animated
+                            // resize grip on hover/drag.
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .min_h(px(0.0))
                                 .flex()
                                 .flex_row()
-                                // Kept minimal so the bottom bar's icons (pane
-                                // toggles + zoom) read as one row hugging the card.
                                 .mb(scaled_px(CONTENT_CARD_BOTTOM_MARGIN_PX))
                                 .relative()
-                                .rounded_tl(px(main_content_card_radius(theme)))
-                                .rounded_bl(px(main_content_card_radius(theme)))
-                                .border_1()
-                                .border_color(theme.colors.stroke.default)
-                                .overflow_hidden()
-                                .bg(theme.colors.surface.canvas)
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .min_h(px(0.0))
+                                        .relative()
+                                        .rounded(px(card_radius))
+                                        .rounded_smoothing_ios()
+                                        .border_1()
+                                        .border_color(theme.colors.stroke.hairline)
                                         .overflow_hidden()
-                                        .map(|d| {
-                                            match (bottom_panel, bottom_panel_resize_handle) {
-                                                (Some(bottom_panel), Some(resize_handle)) => d
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_h(px(0.0))
-                                                            .child(main_content),
-                                                    )
-                                                    .child(resize_handle)
-                                                    .child(bottom_panel),
-                                                _ => d.child(main_content),
-                                            }
-                                        }),
+                                        .bg(theme.colors.surface.canvas)
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .min_w(px(0.0))
+                                                .min_h(px(0.0))
+                                                .overflow_hidden()
+                                                .map(|d| {
+                                                    match (bottom_panel, bottom_panel_resize_handle)
+                                                    {
+                                                        (
+                                                            Some(bottom_panel),
+                                                            Some(resize_handle),
+                                                        ) => d
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_h(px(0.0))
+                                                                    .child(main_content),
+                                                            )
+                                                            .child(resize_handle)
+                                                            .child(bottom_panel),
+                                                        _ => d.child(main_content),
+                                                    }
+                                                }),
+                                        )
+                                        .child(card_corner_caps(
+                                            cap_radius,
+                                            theme.colors.surface.chrome,
+                                        )),
                                 )
+                                .when(details_gutter_width > px(0.0), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .w(details_gutter_width)
+                                            .h_full()
+                                            .bg(theme.colors.surface.chrome),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("details_pane")
@@ -915,27 +979,39 @@ impl GitCometView {
                                         .flex()
                                         .flex_col()
                                         .overflow_hidden()
-                                        .when(self.details_collapsed, |d| {
-                                            // The resize handle is hidden while collapsed, so
-                                            // keep a hairline between main and the strip.
-                                            d.border_l_1().border_color(theme.colors.stroke.subtle)
-                                        })
-                                        .when(!self.details_collapsed, |d| match details_tabs {
-                                            None => d.child(div().flex_1().min_h(px(0.0)).child(
-                                                stable_cached_fill_view(self.details_pane.clone()),
-                                            )),
-                                            Some(content) => d.child(content),
+                                        .when(details_card_visible, |d| {
+                                            let d = d
+                                                .rounded(px(card_radius))
+                                                .rounded_smoothing_ios()
+                                                .border_1()
+                                                .border_color(theme.colors.stroke.hairline)
+                                                .bg(theme.colors.surface.canvas);
+                                            let d = match details_tabs {
+                                                None => {
+                                                    d.child(div().flex_1().min_h(px(0.0)).child(
+                                                        stable_cached_fill_view(
+                                                            self.details_pane.clone(),
+                                                        ),
+                                                    ))
+                                                }
+                                                Some(content) => d.child(content),
+                                            };
+                                            d.child(card_corner_caps(
+                                                cap_radius,
+                                                theme.colors.surface.chrome,
+                                            ))
                                         }),
                                 )
                                 .child(
-                                    // Keep the full resize hit target without reserving a
-                                    // visible strip between the main and details panes.
+                                    // Center the details resize grip inside the
+                                    // chrome gutter between the main and details cards.
                                     div()
                                         .absolute()
                                         .top_0()
                                         .bottom_0()
                                         .right(
                                             (self.details_render_width
+                                                + details_gutter_width / 2.0
                                                 - self.pane_resize_handle_width() / 2.0)
                                                 .max(px(0.0)),
                                         )
@@ -945,11 +1021,7 @@ impl GitCometView {
                                             SidePane::Details,
                                             cx,
                                         )),
-                                )
-                                .child(card_left_corner_caps(
-                                    px((main_content_card_radius(theme) - 1.0).max(0.0)),
-                                    theme.colors.surface.chrome,
-                                )),
+                                ),
                         )
                         .child(
                             // Sidebar resize grab strip, straddling the card's left

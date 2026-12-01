@@ -1,13 +1,15 @@
 use crate::kit::click::PointerClickExt as _;
 use crate::kit::focus_order::{TabScope, TabScopeExt as _};
+use crate::kit::icons::svg_icon;
 use crate::kit::interaction::{self as controls, ControlInteractionExt as _};
 use crate::kit::{Scrollbar, ScrollbarAxis};
 use crate::theme::AppTheme;
 use crate::ui_scale;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, ScrollStrategy,
-    SharedString, UniformListScrollHandle, WeakEntity, Window, div, px, uniform_list,
+    Animation, AnimationExt as _, AnyElement, Entity, FocusHandle, FontWeight, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, SharedString, WeakEntity, Window, div,
+    list, px,
 };
 use palette::IntoColor;
 
@@ -1140,6 +1142,147 @@ pub(crate) fn command_list_item_index(
     selected_index + headers_before
 }
 
+const COMMAND_PALETTE_HEADER_HEIGHT_PX: f32 = 24.0;
+const COMMAND_PALETTE_ROW_HEIGHT_PX: f32 = 34.0;
+const COMMAND_PALETTE_LIST_MAX_HEIGHT_PX: f32 = 360.0;
+const COMMAND_PALETTE_MAX_RECENT: usize = 5;
+const COMMAND_PALETTE_ENTER_RISE_PX: f32 = 6.0;
+
+/// Maps each command or category to a bundled SVG icon asset.
+pub(crate) fn command_row_icon(command_id: &str, category: &str) -> &'static str {
+    if let Some(command) = Command::from_id(command_id) {
+        return match command {
+            Command::Pull | Command::AnnexPull => "icons/arrow_down.svg",
+            Command::Push
+            | Command::ForcePush
+            | Command::PushWithAnnotatedTags
+            | Command::PushWithAllTags
+            | Command::AnnexPush => "icons/arrow_up.svg",
+            Command::FetchRef
+            | Command::FetchAll
+            | Command::ReloadRepository
+            | Command::CheckForUpdates
+            | Command::AnnexSync
+            | Command::LfsFetchAll
+            | Command::LfsRefreshLocks => "icons/refresh.svg",
+            Command::OpenSettings => "icons/cog.svg",
+            Command::ToggleTerminal | Command::OpenExternalTerminal => "icons/terminal.svg",
+            Command::OpenRemoteInBrowser | Command::AnnexWebapp => "icons/open_external.svg",
+            Command::OpenInCodeEditor => "icons/code.svg",
+            Command::LocateFileInExplorer | Command::RevealCommit => "icons/locate.svg",
+            Command::KeyboardShortcuts => "icons/keyboard.svg",
+            Command::Commit => "icons/git_commit.svg",
+            Command::StageAll => "icons/plus.svg",
+            Command::UnstageAll => "icons/minus.svg",
+            Command::CreateBranch
+            | Command::CheckoutBranch
+            | Command::DeleteBranch
+            | Command::RenameBranch
+            | Command::Rebase
+            | Command::ContinueRebase
+            | Command::AbortRebase
+            | Command::PruneMergedBranches => "icons/git_branch.svg",
+            Command::AbortMerge => "icons/git_merge.svg",
+            Command::Stash | Command::StashPop | Command::StashApply | Command::StashDrop => {
+                "icons/git_stash.svg"
+            }
+            Command::ToggleDiffWordWrap => "icons/line_break.svg",
+            Command::ToggleDiffView => "icons/diff_split.svg",
+            Command::ToggleLineNumbers | Command::ToggleWhitespaceChars => "icons/eye.svg",
+            Command::ToggleSidebar => "icons/side_panel_left.svg",
+            Command::ToggleDetails => "icons/side_panel_right.svg",
+            Command::IncreaseUiScale | Command::DecreaseUiScale | Command::ResetUiScale => {
+                "icons/zoom_in.svg"
+            }
+            Command::OpenRepository | Command::SwitchRepository | Command::OpenWorkspace => {
+                "icons/folder.svg"
+            }
+            Command::CloneRepository | Command::AddRemote => "icons/cloud.svg",
+            Command::InitializeRepository => "icons/folder_plus.svg",
+            Command::CloseRepoTab | Command::CloseWindow | Command::Quit => {
+                "icons/generic_close.svg"
+            }
+            Command::PreviousRepoTab | Command::Back => "icons/arrow_left.svg",
+            Command::NextRepoTab | Command::Forward => "icons/arrow_right.svg",
+            Command::OpenActiveViewSearch => "icons/zoom.svg",
+            Command::ApplyPatch | Command::Blame | Command::FileHistory => "icons/file.svg",
+            Command::ShowReflog => "icons/history.svg",
+            Command::CreateTag | Command::PruneLocalTags => "icons/tag.svg",
+            Command::AddSubmodule | Command::UpdateSubmodules => "icons/box.svg",
+            Command::AddWorktree => "icons/git_worktree.svg",
+            Command::NewWindow
+            | Command::MinimizeWindow
+            | Command::Hide
+            | Command::HideOthers
+            | Command::ZoomWindow
+            | Command::ToggleFullscreen
+            | Command::InstallDesktopIntegration => "icons/side_panel_left.svg",
+            Command::LfsDownloadAll
+            | Command::LfsPrune
+            | Command::LfsFsck
+            | Command::LfsInstall
+            | Command::AnnexGetAll
+            | Command::AnnexFsck
+            | Command::AnnexAdjustUnlocked
+            | Command::AnnexLeaveAdjusted
+            | Command::AnnexUnused
+            | Command::AnnexRestage
+            | Command::AnnexInit => "icons/disk.svg",
+        };
+    }
+    match category {
+        "Branch" => "icons/git_branch.svg",
+        "Commit" => "icons/git_commit.svg",
+        "History" => "icons/history.svg",
+        "Navigation" => "icons/locate.svg",
+        "Remotes" | "Sync" => "icons/cloud.svg",
+        "Repository" => "icons/folder.svg",
+        "Stash" => "icons/git_stash.svg",
+        "Submodules" => "icons/box.svg",
+        "Tags" => "icons/tag.svg",
+        "View" => "icons/eye.svg",
+        "Window" => "icons/side_panel_left.svg",
+        "Working Copy" => "icons/file.svg",
+        "Worktrees" => "icons/git_worktree.svg",
+        "Help" => "icons/question.svg",
+        "Git LFS" | "git-annex" => "icons/disk.svg",
+        _ => "icons/lightning.svg",
+    }
+}
+
+/// Applies session MRU ordering to unfiltered command matches: matching recent
+/// command IDs are lifted to the front in MRU order and deduplicated out of the
+/// remaining category groups. Returns the count of lifted recent commands.
+fn apply_mru_ordering(matches: &mut Vec<CommandMatch>, recent_ids: &[SharedString]) -> usize {
+    if recent_ids.is_empty() || matches.is_empty() {
+        return 0;
+    }
+    let mut lifted = Vec::with_capacity(recent_ids.len().min(matches.len()));
+    let mut lifted_positions = Vec::with_capacity(recent_ids.len());
+    for recent_id in recent_ids {
+        if let Some(pos) = matches.iter().position(|m| m.id == recent_id.as_ref()) {
+            lifted_positions.push(pos);
+        }
+    }
+    if lifted_positions.is_empty() {
+        return 0;
+    }
+    let mut remaining = Vec::with_capacity(matches.len().saturating_sub(lifted_positions.len()));
+    let mut slots: Vec<Option<CommandMatch>> = matches.drain(..).map(Some).collect();
+    for pos in lifted_positions {
+        if let Some(item) = slots[pos].take() {
+            lifted.push(item);
+        }
+    }
+    for slot in slots.into_iter().flatten() {
+        remaining.push(slot);
+    }
+    let recent_count = lifted.len();
+    matches.extend(lifted);
+    matches.extend(remaining);
+    recent_count
+}
+
 #[derive(Clone, Copy)]
 enum PaletteRow {
     Header(&'static str),
@@ -1156,12 +1299,14 @@ pub(crate) struct CommandPaletteView {
     extension_commands: &'static [CommandEntry],
     context: PaletteContext,
     open: bool,
+    open_seq: u64,
     query: SharedString,
+    recent_command_ids: Vec<SharedString>,
     matches: Vec<CommandMatch>,
     rows: Vec<PaletteRow>,
     command_row_indices: Vec<usize>,
     selected_index: Option<usize>,
-    scroll_handle: UniformListScrollHandle,
+    list_state: ListState,
     _input_subscription: gpui::Subscription,
 }
 
@@ -1201,14 +1346,24 @@ impl CommandPaletteView {
                 ..PaletteContext::default()
             },
             open: false,
+            open_seq: 0,
             query: SharedString::default(),
+            recent_command_ids: Vec::new(),
             matches: Vec::new(),
             rows: Vec::new(),
             command_row_indices: Vec::new(),
             selected_index: None,
-            scroll_handle: UniformListScrollHandle::default(),
+            list_state: ListState::new(0, ListAlignment::Top, px(64.0)),
             _input_subscription: input_subscription,
         }
+    }
+
+    fn record_recent_command(&mut self, command_id: &str) {
+        self.recent_command_ids
+            .retain(|existing| existing.as_ref() != command_id);
+        self.recent_command_ids
+            .insert(0, SharedString::from(command_id.to_owned()));
+        self.recent_command_ids.truncate(COMMAND_PALETTE_MAX_RECENT);
     }
 
     /// Refresh what commands are enabled against. Only a repository change
@@ -1242,16 +1397,14 @@ impl CommandPaletteView {
         cx: &mut gpui::Context<Self>,
     ) {
         self.open = true;
+        self.open_seq = self.open_seq.wrapping_add(1);
         self.restore_focus = restore_focus;
         self.fallback_focus = Some(fallback_focus);
         self.context = context;
         self.query = SharedString::default();
         self.selected_index = None;
         self.rebuild_cached_results();
-        if !self.rows.is_empty() {
-            self.scroll_handle
-                .scroll_to_item_strict(0, ScrollStrategy::Top);
-        }
+        self.list_state.scroll_to(ListOffset::default());
         self.query_input
             .update(cx, |input, cx| input.set_text("", cx));
         let focus = self
@@ -1297,11 +1450,21 @@ impl CommandPaletteView {
                 self.command_row_indices.push(self.rows.len());
                 self.rows.push(PaletteRow::Command(command_index));
             }
+            self.list_state.reset(self.rows.len());
             return;
         }
 
+        let recent_count = apply_mru_ordering(&mut self.matches, &self.recent_command_ids);
+        if recent_count > 0 {
+            self.rows.push(PaletteRow::Header("Recent"));
+            for command_index in 0..recent_count {
+                self.command_row_indices.push(self.rows.len());
+                self.rows.push(PaletteRow::Command(command_index));
+            }
+        }
+
         let mut current_category = None;
-        for (command_index, command) in self.matches.iter().enumerate() {
+        for (command_index, command) in self.matches.iter().enumerate().skip(recent_count) {
             if current_category != Some(command.category) {
                 current_category = Some(command.category);
                 self.rows.push(PaletteRow::Header(command.category));
@@ -1309,6 +1472,7 @@ impl CommandPaletteView {
             self.command_row_indices.push(self.rows.len());
             self.rows.push(PaletteRow::Command(command_index));
         }
+        self.list_state.reset(self.rows.len());
     }
 
     fn clamp_selection(&mut self) {
@@ -1320,12 +1484,15 @@ impl CommandPaletteView {
     }
 
     fn scroll_to_selected(&self) {
+        if self.selected_index == Some(0) {
+            self.list_state.scroll_to(ListOffset::default());
+            return;
+        }
         if let Some(row_index) = self
             .selected_index
             .and_then(|index| self.command_row_indices.get(index))
         {
-            self.scroll_handle
-                .scroll_to_item(*row_index, ScrollStrategy::Center);
+            self.list_state.scroll_to_reveal_item(*row_index);
         }
     }
 
@@ -1370,10 +1537,7 @@ impl CommandPaletteView {
             });
             self.rebuild_cached_results();
             self.selected_index = (!self.matches.is_empty()).then_some(0);
-            if !self.rows.is_empty() {
-                self.scroll_handle
-                    .scroll_to_item_strict(0, ScrollStrategy::Top);
-            }
+            self.list_state.scroll_to(ListOffset::default());
         }
 
         if arrow_up || shift_tab {
@@ -1425,6 +1589,9 @@ impl CommandPaletteView {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if let Some(cmd) = command.as_deref() {
+            self.record_recent_command(cmd);
+        }
         self.close(window, cx);
         let root_view = self.root_view.clone();
         let _ = root_view.update(cx, |root, root_cx| {
@@ -1465,163 +1632,143 @@ impl CommandPaletteView {
         text.render(cx).into_any_element()
     }
 
-    fn render_rows(
-        &mut self,
-        range: std::ops::Range<usize>,
-        _window: &mut Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> Vec<AnyElement> {
+    fn render_row(&mut self, row_index: usize, cx: &mut gpui::Context<Self>) -> AnyElement {
         let theme = AppTheme::current(cx);
         let ui_scale = ui_scale::UiScale::current(cx);
         let scaled_px = crate::ui_scale::scaler(ui_scale);
-        let row_height = scaled_px(36.0);
-        let selected_overlay = theme.active_overlay();
+        let header_height = scaled_px(COMMAND_PALETTE_HEADER_HEIGHT_PX);
+        let command_height = scaled_px(COMMAND_PALETTE_ROW_HEIGHT_PX);
+        let selected_fill = theme.colors.interaction.selected_background;
 
-        range
-            .filter_map(|row_index| {
-                let row = *self.rows.get(row_index)?;
-                let (element, selected) = match row {
-                    PaletteRow::Header(title) => (
-                        div()
-                            .h(row_height)
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .px(scaled_px(14.0))
-                            .text_size(theme.ui_text(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.colors.foreground.secondary)
-                            .child(title)
-                            .into_any_element(),
-                        false,
-                    ),
-                    PaletteRow::Command(command_index) => {
-                        let command = self.matches.get(command_index)?;
-                        let command_id: SharedString = command.id.into();
-                        let command_id_for_click = command_id.clone();
-                        let selected = self.selected_index == Some(command_index);
-                        let unavailable = self.unavailable(command);
-                        let command_row = div()
-                            // Without an id gpui never repaints on mouse-move,
-                            // so the hover fill below would be computed and
-                            // dropped every frame. The tooltip needs it too.
-                            .id(("command_palette_row", command_index))
-                            .h(row_height)
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(scaled_px(12.0))
-                            .px(scaled_px(10.0))
-                            .rounded(px(theme.radii.row))
-                            .control_interaction(
-                                controls::InteractionStyle::new(theme),
-                                controls::InteractionState::default()
-                                    .selected(selected, selected_overlay)
-                                    .disabled(unavailable.is_some()),
-                            );
-                        let command_row = match unavailable {
-                            None => command_row.on_activate(
-                                false,
-                                controls::ControlActivation::Composite,
-                                cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                                    this.close_and_notify_root(
-                                        Some(command_id_for_click.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ),
-                            Some(reason) => command_row
-                                .debug_selector(move || {
-                                    format!("command_palette_disabled_{command_id}")
-                                })
-                                .gitcomet_tooltip(theme, reason.into()),
-                        };
+        let Some(row) = self.rows.get(row_index).copied() else {
+            return div().h(command_height).into_any_element();
+        };
 
-                        let label_color = if unavailable.is_some() {
-                            theme.colors.foreground.disabled
-                        } else {
-                            theme.colors.foreground.primary
-                        };
-                        let display_label =
-                            if self.context.is_bare && command.id == Command::AnnexGetAll.id() {
-                                format!("{} (all versions)", command.label())
-                            } else {
-                                command.label().into_owned()
-                            };
-                        let label = div()
-                            .flex()
-                            .items_center()
-                            .gap(scaled_px(4.0))
-                            .overflow_hidden()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(self.render_label(
-                                &display_label,
-                                &command.positions,
-                                label_color,
-                                cx,
-                            ));
-
-                        let mut content = command_row.child(label);
-                        match unavailable {
-                            // The palette is keyboard-first and a hover tooltip
-                            // never shows for an arrow-key selection, so the
-                            // selected disabled row spells out why in place.
-                            Some(reason) if selected => {
-                                content = content.child(
-                                    div()
-                                        .debug_selector(|| {
-                                            "command_palette_unavailable_reason".to_string()
-                                        })
-                                        .flex_none()
-                                        .text_size(theme.ui_text(12.0))
-                                        .text_color(theme.colors.foreground.secondary)
-                                        .child(reason),
-                                );
-                            }
-                            Some(_) => {}
-                            None => {
-                                if let Some(shortcut_text) = command.shortcut.label() {
-                                    content = content.child(components::shortcut_keys(
-                                        &shortcut_text,
-                                        theme,
-                                        ui_scale,
-                                    ));
-                                }
-                            }
-                        }
-
-                        (content.into_any_element(), selected)
-                    }
+        match row {
+            PaletteRow::Header(title) => div()
+                .h(header_height)
+                .w_full()
+                .flex()
+                .items_center()
+                .px(scaled_px(16.0))
+                .pt(scaled_px(if row_index == 0 { 4.0 } else { 6.0 }))
+                .text_size(theme.ui_text(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.colors.foreground.secondary)
+                .child(title.to_ascii_uppercase())
+                .into_any_element(),
+            PaletteRow::Command(command_index) => {
+                let Some(command) = self.matches.get(command_index) else {
+                    return div().h(command_height).into_any_element();
                 };
-                Some(
-                    div()
-                        .relative()
-                        .h(row_height)
-                        .w_full()
-                        .when(selected, |row| {
-                            row.rounded_tr(px(theme.radii.row))
-                                .rounded_br(px(theme.radii.row))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(scaled_px(3.0))
-                                        .rounded_tr(px(theme.radii.row))
-                                        .rounded_br(px(theme.radii.row))
-                                        .bg(theme.colors.accent.foreground),
-                                )
-                        })
-                        .px(scaled_px(6.0))
-                        .child(element)
-                        .into_any_element(),
-                )
-            })
-            .collect()
+                let command_id: SharedString = command.id.into();
+                let command_id_for_click = command_id.clone();
+                let selected = self.selected_index == Some(command_index);
+                let unavailable = self.unavailable(command);
+                let icon_path = command_row_icon(command.id, command.category);
+                let icon_color = if unavailable.is_some() {
+                    theme.colors.foreground.disabled
+                } else if selected {
+                    theme.colors.accent.foreground
+                } else {
+                    theme.colors.foreground.secondary
+                };
+                let command_row = div()
+                    // Without an id gpui never repaints on mouse-move,
+                    // so the hover fill below would be computed and
+                    // dropped every frame. The tooltip needs it too.
+                    .id(("command_palette_row", command_index))
+                    .h(command_height)
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(scaled_px(10.0))
+                    .px(scaled_px(10.0))
+                    .rounded(px(theme.radii.row))
+                    .rounded_smoothing_ios()
+                    .control_interaction(
+                        controls::InteractionStyle::new(theme).selection_outline(false),
+                        controls::InteractionState::default()
+                            .selected(selected, selected_fill)
+                            .disabled(unavailable.is_some()),
+                    );
+                let command_row = match unavailable {
+                    None => command_row.on_activate(
+                        false,
+                        controls::ControlActivation::Composite,
+                        cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                            this.close_and_notify_root(
+                                Some(command_id_for_click.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
+                    Some(reason) => command_row
+                        .debug_selector(move || format!("command_palette_disabled_{command_id}"))
+                        .gitcomet_tooltip(theme, reason.into()),
+                };
+
+                let label_color = if unavailable.is_some() {
+                    theme.colors.foreground.disabled
+                } else if selected {
+                    theme.colors.interaction.selected_foreground
+                } else {
+                    theme.colors.foreground.primary
+                };
+                let display_label =
+                    if self.context.is_bare && command.id == Command::AnnexGetAll.id() {
+                        format!("{} (all versions)", command.label())
+                    } else {
+                        command.label().into_owned()
+                    };
+                let label = div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(8.0))
+                    .overflow_hidden()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(svg_icon(icon_path, icon_color, scaled_px(14.0)))
+                    .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        self.render_label(&display_label, &command.positions, label_color, cx),
+                    ));
+
+                let mut content = command_row.child(label);
+                match unavailable {
+                    // The palette is keyboard-first and a hover tooltip
+                    // never shows for an arrow-key selection, so the
+                    // selected disabled row spells out why in place.
+                    Some(reason) if selected => {
+                        content = content.child(
+                            div()
+                                .debug_selector(|| "command_palette_unavailable_reason".to_string())
+                                .flex_none()
+                                .text_size(theme.ui_text(12.0))
+                                .text_color(theme.colors.foreground.secondary)
+                                .child(reason),
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some(shortcut_text) = command.shortcut.label() {
+                            content = content.child(components::shortcut_keys(
+                                &shortcut_text,
+                                theme,
+                                ui_scale,
+                            ));
+                        }
+                    }
+                }
+
+                div()
+                    .w_full()
+                    .px(scaled_px(6.0))
+                    .child(content)
+                    .into_any_element()
+            }
+        }
     }
 }
 
@@ -1637,11 +1784,19 @@ impl Render for CommandPaletteView {
         let palette_width = scaled_px(620.0);
         let top_offset = scaled_px(56.0);
         let input_height = scaled_px(48.0);
-        let row_height = scaled_px(36.0);
+        let header_height = scaled_px(COMMAND_PALETTE_HEADER_HEIGHT_PX);
+        let command_height = scaled_px(COMMAND_PALETTE_ROW_HEIGHT_PX);
+        let max_list_height = scaled_px(COMMAND_PALETTE_LIST_MAX_HEIGHT_PX);
+        let content_height = self.rows.iter().fold(scaled_px(8.0), |acc, row| {
+            acc + match row {
+                PaletteRow::Header(_) => header_height,
+                PaletteRow::Command(_) => command_height,
+            }
+        });
         let list_height = if self.rows.is_empty() {
             scaled_px(72.0)
         } else {
-            row_height * self.rows.len().min(10) as f32
+            content_height.min(max_list_height)
         };
 
         let list_body = if self.rows.is_empty() {
@@ -1657,29 +1812,59 @@ impl Render for CommandPaletteView {
                 .child("No matching commands")
                 .into_any_element()
         } else {
+            let palette_entity = cx.entity().clone();
             let scrollbar_gutter =
-                Scrollbar::visible_gutter(self.scroll_handle.clone(), ScrollbarAxis::Vertical);
-            let list = uniform_list(
-                "command_palette_list",
-                self.rows.len(),
-                cx.processor(Self::render_rows),
-            )
+                Scrollbar::visible_gutter(self.list_state.clone(), ScrollbarAxis::Vertical);
+            let command_list = list(self.list_state.clone(), move |ix, _window, cx| {
+                palette_entity.update(cx, |this, cx| this.render_row(ix, cx))
+            })
             .h(list_height)
-            .pr(scrollbar_gutter)
-            .track_scroll(&self.scroll_handle);
-            let list = restrict_scroll_to_vertical_axis(list);
-            let scrollbar = Scrollbar::new("command_palette_scrollbar", self.scroll_handle.clone())
-                .render(theme);
+            .w_full()
+            .py(scaled_px(4.0))
+            .pr(scrollbar_gutter);
+            let command_list = restrict_scroll_to_vertical_axis(command_list);
+            let scrollbar =
+                Scrollbar::new("command_palette_scrollbar", self.list_state.clone()).render(theme);
             div()
                 .id("command_palette_list_container")
                 .relative()
                 .w_full()
                 .h(list_height)
                 .min_w(px(0.0))
-                .child(list)
+                .child(command_list)
                 .child(scrollbar)
                 .into_any_element()
         };
+
+        let hint_fg = theme.colors.foreground.secondary;
+        let hint_item = |keys: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(scaled_px(5.0))
+                .child(components::shortcut_keys_compact(keys, hint_fg, ui_scale))
+                .child(
+                    div()
+                        .text_size(theme.ui_text(11.0))
+                        .text_color(hint_fg)
+                        .child(label),
+                )
+        };
+        let footer = div()
+            .id("command_palette_footer")
+            .debug_selector(|| "command_palette_footer".to_string())
+            .w_full()
+            .h(scaled_px(30.0))
+            .px(scaled_px(14.0))
+            .flex()
+            .items_center()
+            .gap(scaled_px(14.0))
+            .border_t_1()
+            .border_color(theme.colors.stroke.hairline)
+            .bg(theme.colors.surface.panel)
+            .child(hint_item("↑↓", "Navigate"))
+            .child(hint_item("↵", "Run"))
+            .child(hint_item("Esc", "Close"));
 
         let palette_body = components::modal_surface(theme)
             .tab_scope(&self.tab_scope)
@@ -1689,12 +1874,45 @@ impl Render for CommandPaletteView {
                     .h(input_height)
                     .flex()
                     .items_center()
+                    .gap(scaled_px(10.0))
                     .px(scaled_px(14.0))
                     .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
-                    .child(self.query_input.clone()),
+                    .border_color(theme.colors.stroke.hairline)
+                    .child(svg_icon(
+                        "icons/zoom.svg",
+                        theme.colors.foreground.secondary,
+                        scaled_px(16.0),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.query_input.clone()),
+                    ),
             )
-            .child(list_body);
+            .child(list_body)
+            .child(footer);
+
+        let animated_palette = if crate::motion::is_enabled(cx) {
+            let rise = scaled_px(COMMAND_PALETTE_ENTER_RISE_PX);
+            div()
+                .w(palette_width)
+                .max_w(palette_width)
+                .child(palette_body)
+                .with_animation(
+                    ("command_palette_enter", self.open_seq),
+                    Animation::new(crate::motion::OVERLAY_ENTER_DURATION)
+                        .with_easing(crate::motion::ease_out_quint),
+                    move |el, delta| el.opacity(delta).relative().top(rise * (1.0 - delta)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(palette_width)
+                .max_w(palette_width)
+                .child(palette_body)
+                .into_any_element()
+        };
 
         let scrim = components::modal_scrim(theme)
             .id("command_palette_scrim")
@@ -1719,12 +1937,7 @@ impl Render for CommandPaletteView {
                     .w_full()
                     .flex()
                     .justify_center()
-                    .child(
-                        div()
-                            .w(palette_width)
-                            .max_w(palette_width)
-                            .child(palette_body),
-                    ),
+                    .child(animated_palette),
             )
             .into_any_element()
     }
@@ -2202,5 +2415,39 @@ mod tests {
             filtered_commands(false, "rebase onto").is_empty(),
             "Rebase Onto requires an active repository"
         );
+    }
+
+    #[test]
+    fn mru_ordering_lifts_recent_commands_in_order_without_duplicates() {
+        let mut matches = filtered_commands(true, "");
+        let total = matches.len();
+        let recent = vec![
+            SharedString::from("rebase"),
+            SharedString::from("push"),
+            SharedString::from("nonexistent-command"),
+        ];
+        let lifted = apply_mru_ordering(&mut matches, &recent);
+        assert_eq!(lifted, 2);
+        assert_eq!(matches.len(), total, "total count must stay invariant");
+        assert_eq!(matches[0].id, "rebase");
+        assert_eq!(matches[1].id, "push");
+        assert!(
+            matches[lifted..]
+                .iter()
+                .all(|m| m.id != "rebase" && m.id != "push"),
+            "recent commands must be deduplicated from the full category groups"
+        );
+    }
+
+    #[test]
+    fn every_command_maps_to_a_valid_icon_path() {
+        for command in COMMANDS {
+            let icon = command_row_icon(command.id, command.category);
+            assert!(
+                icon.starts_with("icons/") && icon.ends_with(".svg"),
+                "unexpected icon path {icon:?} for {}",
+                command.id
+            );
+        }
     }
 }

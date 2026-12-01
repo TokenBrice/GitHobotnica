@@ -92,18 +92,34 @@ fn tight_badge_label_max_chars(ui_density: crate::appearance::UiDensity) -> usiz
     }
 }
 
-/// Branch and Stash name themselves unless the bar is compact, or
-/// condensed beside the repository's view tabs, which need the room more;
-/// their tooltips name them then.
-fn secondary_action_label(
+/// Secondary actions (`Branch`, `Stash`, `Terminal`) always keep their full
+/// labels when shown inline in the action bar; at `Compact` widths — and at
+/// `Condensed` widths when extension view tabs occupy the center zone — they
+/// move into the priority overflow `⋯` popover instead of stripping labels or
+/// squeezing `upstream_badge`. When relocated into the compact bottom status
+/// bar (`!action_bar`), they render icon-only.
+fn secondary_actions_in_overflow(
     density: ActionBarDensity,
+    action_bar: bool,
     beside_view_tabs: bool,
-    label: &'static str,
-) -> &'static str {
-    match density {
-        ActionBarDensity::Compact => "",
-        ActionBarDensity::Condensed if beside_view_tabs => "",
-        _ => label,
+) -> bool {
+    action_bar
+        && match density {
+            ActionBarDensity::Compact => true,
+            ActionBarDensity::Condensed => beside_view_tabs,
+            ActionBarDensity::Wide => false,
+        }
+}
+
+/// Returns `true` when the repository is opened on a linked/secondary worktree
+/// rather than the primary worktree (`worktrees[0]`). Used to keep worktree
+/// identity visible in the ActionBar without repeating the primary repo name.
+fn is_secondary_worktree(repo: &RepoState) -> bool {
+    match &repo.worktrees {
+        Loadable::Ready(worktrees) => worktrees
+            .first()
+            .is_some_and(|primary| primary.path != repo.spec.workdir),
+        _ => false,
     }
 }
 
@@ -135,19 +151,19 @@ fn sequencer_banner(state: gitcomet_core::services::SequencerState) -> Option<Se
     let (label, abort_id, continue_id, continue_tooltip) = match state {
         SequencerState::None => return None,
         SequencerState::RebaseOrApply => (
-            "APPLY/REBASE",
+            "Rebase / Apply",
             "abort_rebase_or_apply",
             "continue_rebase_or_apply",
             "Continue the in-progress rebase or apply",
         ),
         SequencerState::CherryPick => (
-            "CHERRY-PICKING",
+            "Cherry-pick",
             "abort_cherry_pick",
             "continue_cherry_pick",
             "Continue the in-progress cherry-pick",
         ),
         SequencerState::Revert => (
-            "REVERTING",
+            "Revert",
             "abort_revert",
             "continue_revert",
             "Continue the in-progress revert",
@@ -282,6 +298,7 @@ impl ActionBarView {
             std::mem::discriminant(&repo.bare_mode_conversion).hash(&mut hasher);
             repo.head_branch_rev.hash(&mut hasher);
             repo.branches_rev.hash(&mut hasher);
+            is_secondary_worktree(repo).hash(&mut hasher);
             repo.remotes_rev.hash(&mut hasher);
             repo.remote_branches_rev.hash(&mut hasher);
             repo.annex_takes_over_pull_push(&state.large_file_settings)
@@ -439,23 +456,17 @@ impl ActionBarView {
 
     /// The repository's views as tabs: History and each registered view,
     /// then one tab for those listed under More, which names the selected
-    /// one. Labels give way to icons where the bar is compact.
+    /// one. Hosted in Wave 2's spring-sliding `BarTabStrip`.
     fn view_tabs(
         &self,
         tabs: &ViewTabs,
         labelled: bool,
         open: bool,
         cx: &mut gpui::Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::Div {
         let theme = AppTheme::current(cx);
         let ui_scale = crate::ui_scale::UiScale::current(cx);
-        let mut group = div()
-            .id("repository_view_tabs")
-            .debug_selector(|| "repository_view_tabs".to_string())
-            .flex()
-            .flex_none()
-            .items_center()
-            .h_full();
+        let mut strip = components::BarTabStrip::new("repository_view_tabs");
         let history = (
             None,
             SharedString::from("History"),
@@ -472,7 +483,10 @@ impl ActionBarView {
                 || "repository_view_history".to_string(),
                 |index| format!("repository_view_{index}"),
             );
-            let mut tab = components::BarTab::new(id).selected(tabs.selected == index);
+            let selected = tabs.selected == index;
+            let mut tab = components::BarTab::new(id)
+                .selected(selected)
+                .without_underline();
             if let Some(icon) = icon {
                 tab = tab.icon(icon);
             }
@@ -485,63 +499,69 @@ impl ActionBarView {
                 cx.listener(move |this, _, window, cx| this.select_view(index, window, cx)),
             );
             // An icon alone is named in its tooltip.
-            group = group.child(if labelled {
+            let tab = if labelled {
                 tab
             } else {
                 tab.gitcomet_tooltip(theme, title)
-            });
+            };
+            strip = strip.tab(selected, tab);
         }
         let mut more = tabs.views.iter().filter(|view| view.under_more).peekable();
-        if more.peek().is_none() {
-            return group;
-        }
-        let shown = more.find(|view| Some(view.index) == tabs.selected);
-        let mut tab = components::BarTab::new(MORE_VIEWS_INVOKER)
-            .selected(shown.is_some())
-            .open(open)
-            .end_icon("icons/chevron_down.svg");
-        match shown {
-            Some(view) => {
-                if let Some(icon) = view.icon.clone() {
-                    tab = tab.icon(icon);
-                }
-                if labelled {
-                    tab = tab.label(view.title.clone());
-                }
-            }
-            None if labelled => tab = tab.label("More"),
-            None => tab = tab.icon("icons/more_vertical.svg"),
-        }
-        // The menu opens below the tab, so keep where it was drawn.
-        let drawn: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::default();
-        let painted = Rc::clone(&drawn);
-        let tab = tab
-            .render(theme, ui_scale)
-            .on_activate(
-                false,
-                controls::ControlActivation::ManagedFocus,
-                cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    let anchor = (*drawn.borrow())
-                        .unwrap_or_else(|| Bounds::new(e.position(), gpui::size(px(0.0), px(0.0))));
-                    let root = this.root_view.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = root
-                            .update(cx, |root, cx| root.open_more_views_menu(anchor, window, cx));
-                    });
-                }),
-            )
-            .gitcomet_tooltip(theme, "More views".into());
-        group.child(
-            div()
-                .flex()
-                .h_full()
-                .on_children_prepainted(move |children, _window, _cx| {
-                    if let Some(bounds) = children.first() {
-                        *painted.borrow_mut() = Some(*bounds);
+        if more.peek().is_some() {
+            let shown = more.find(|view| Some(view.index) == tabs.selected);
+            let selected = shown.is_some();
+            let mut tab = components::BarTab::new(MORE_VIEWS_INVOKER)
+                .selected(selected)
+                .open(open)
+                .without_underline()
+                .end_icon("icons/chevron_down.svg");
+            match shown {
+                Some(view) => {
+                    if let Some(icon) = view.icon.clone() {
+                        tab = tab.icon(icon);
                     }
-                })
-                .child(tab),
-        )
+                    if labelled {
+                        tab = tab.label(view.title.clone());
+                    }
+                }
+                None if labelled => tab = tab.label("More"),
+                None => tab = tab.icon("icons/more_vertical.svg"),
+            }
+            // The menu opens below the tab, so keep where it was drawn.
+            let drawn: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::default();
+            let painted = Rc::clone(&drawn);
+            let tab = tab
+                .render(theme, ui_scale)
+                .on_activate(
+                    false,
+                    controls::ControlActivation::ManagedFocus,
+                    cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        let anchor = (*drawn.borrow()).unwrap_or_else(|| {
+                            Bounds::new(e.position(), gpui::size(px(0.0), px(0.0)))
+                        });
+                        let root = this.root_view.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = root.update(cx, |root, cx| {
+                                root.open_more_views_menu(anchor, window, cx)
+                            });
+                        });
+                    }),
+                )
+                .gitcomet_tooltip(theme, "More views".into());
+            strip = strip.tab(
+                selected,
+                div()
+                    .flex()
+                    .h_full()
+                    .on_children_prepainted(move |children, _window, _cx| {
+                        if let Some(bounds) = children.first() {
+                            *painted.borrow_mut() = Some(*bounds);
+                        }
+                    })
+                    .child(tab),
+            );
+        }
+        strip.render(theme, ui_scale)
     }
 
     pub(in super::super) fn set_active_context_menu_invoker(
@@ -625,13 +645,8 @@ impl BarItemOwner for ActionBarView {
             && items
                 .location(BuiltinBarItem::RepositoryViews)
                 .is_action_bar();
-        let action_label = |label: &'static str| {
-            if action_bar {
-                secondary_action_label(density, beside_view_tabs, label)
-            } else {
-                ""
-            }
-        };
+        let use_overflow = secondary_actions_in_overflow(density, action_bar, beside_view_tabs);
+        let action_label = |label: &'static str| if action_bar { label } else { "" };
         // Two independent things called density: the responsive breakpoint above
         // picks the base gap from the viewport, then the user's density setting
         // ramps it.
@@ -842,19 +857,27 @@ impl BarItemOwner for ActionBarView {
             .child(nav_forward);
 
         // Workspace (worktree) and branch badges show the current state at a
-        // glance, with each opening a filterable picker.
+        // glance, with each opening a filterable picker. On the primary
+        // worktree, omit the redundant repo-name text (already shown in the
+        // repo tab) and keep a compact worktree icon button; linked/secondary
+        // worktrees always display their worktree name.
         let worktree_badge = self.active_repo().map(|repo| {
             let repo_id = repo.id;
-            let label = truncate_badge_label_to(
-                &crate::view::path_display::repo_path_name(&repo.spec.workdir),
-                badge_label_max_chars,
-            );
+            let secondary = is_secondary_worktree(repo);
+            let label = if secondary {
+                truncate_badge_label_to(
+                    &crate::view::path_display::repo_path_name(&repo.spec.workdir),
+                    badge_label_max_chars,
+                )
+            } else {
+                SharedString::default()
+            };
             let workdir = repo.spec.workdir.display().to_string();
             let invoker: SharedString = "worktree_badge".into();
             let is_active = active_invoker
                 .as_ref()
                 .is_some_and(|id| id.as_ref() == invoker.as_ref());
-            components::Button::new("worktree_badge", label.clone())
+            components::Button::new("worktree_badge", label)
                 .truncate_label()
                 .start_slot(icon("icons/git_worktree.svg", icon_primary))
                 .style(components::ButtonStyle::Subtle)
@@ -869,7 +892,7 @@ impl BarItemOwner for ActionBarView {
                         cx,
                     );
                 })
-                .min_w(badge_min_width)
+                .when(secondary, |d| d.min_w(badge_min_width))
                 .debug_selector(|| "worktree_badge".to_string())
                 .gitcomet_tooltip(theme, format!("Switch worktree\n{workdir}").into())
         });
@@ -937,7 +960,7 @@ impl BarItemOwner for ActionBarView {
             let label = upstream
                 .as_deref()
                 .map(|upstream| truncate_badge_label_to(upstream, badge_label_max_chars))
-                .unwrap_or_else(|| "No upstream".into());
+                .unwrap_or_default();
             let badge_color = if has_upstream {
                 icon_primary
             } else {
@@ -977,7 +1000,7 @@ impl BarItemOwner for ActionBarView {
                             cx,
                         );
                     })
-                    .min_w(badge_min_width)
+                    .when(has_upstream, |d| d.min_w(badge_min_width))
                     .debug_selector(|| "upstream_badge".to_string())
                     .gitcomet_tooltip(theme, tooltip),
             )
@@ -1234,11 +1257,11 @@ impl BarItemOwner for ActionBarView {
                 .gitcomet_tooltip(theme, "Create branch".into()),
         );
 
-        // Keep the branch, its tracking target, and the operations that use
-        // that target together. Pull/Push stay in this run even before the
-        // branch has an upstream, so the action bar does not jump around after
-        // the first push.
-        let tracking_actions = div()
+        // Left zone keeps branch + upstream identity together; when `Tracking`
+        // lives in the action bar, Pull/Push lead the right action cluster so
+        // the center zone cleanly hosts the view switcher.
+        let tracking_in_action_bar = items.location(BuiltinBarItem::Tracking).is_action_bar();
+        let mut tracking_actions = div()
             .id("tracking_actions")
             .debug_selector(|| "tracking_actions".to_string())
             .flex()
@@ -1247,9 +1270,21 @@ impl BarItemOwner for ActionBarView {
             .gap(tracking_action_gap)
             .children(branch_badge)
             .children(upstream_arrow)
-            .children(upstream_badge)
-            .child(pull)
-            .child(push);
+            .children(upstream_badge);
+        let right_remote_sync = if tracking_in_action_bar {
+            Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(tracking_action_gap)
+                    .child(pull)
+                    .child(push),
+            )
+        } else {
+            tracking_actions = tracking_actions.child(pull).child(push);
+            None
+        };
 
         items.push(BuiltinBarItem::Navigation, global_nav);
         if (self.extension_navigation.is_none() || is_bare)
@@ -1315,6 +1350,7 @@ impl BarItemOwner for ActionBarView {
             if let Some(badge) = historical_badge {
                 items.push(BuiltinBarItem::HistoricalBrowse, badge);
             }
+            let ui_scale = crate::ui_scale::UiScale::current(cx);
             let operation_controls = div()
                 .flex()
                 .items_center()
@@ -1328,11 +1364,10 @@ impl BarItemOwner for ActionBarView {
                             .items_center()
                             .gap_1()
                             .child(
-                                div()
-                                    .text_size(theme.ui_text(12.0))
-                                    .text_color(theme.colors.status.warning.foreground)
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("MERGING"),
+                                components::Badge::new("Merging")
+                                    .tone(components::BadgeTone::Warning)
+                                    .icon("icons/warning.svg")
+                                    .render(theme, ui_scale),
                             )
                             .child(
                                 components::Button::new("abort_merge", merge_abort_label)
@@ -1366,11 +1401,9 @@ impl BarItemOwner for ActionBarView {
                             .items_center()
                             .gap_1()
                             .child(
-                                div()
-                                    .text_size(theme.ui_text(12.0))
-                                    .text_color(theme.colors.status.warning.foreground)
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(banner.label),
+                                components::Badge::new(banner.label)
+                                    .tone(components::BadgeTone::Warning)
+                                    .render(theme, ui_scale),
                             )
                             .child(
                                 components::Button::new(banner.abort_id, "Abort")
@@ -1430,30 +1463,25 @@ impl BarItemOwner for ActionBarView {
             if is_merging || sequencer_banner.is_some() {
                 items.push(BuiltinBarItem::OperationControls, operation_controls);
             }
+            if let Some(remote_sync) = right_remote_sync {
+                items.push_at(BarItemLocation::ActionBarEnd, remote_sync);
+            }
         }
 
-        // The repository's views lead the right group, a divider apart from
-        // the actions that act on the repository.
-        let more_open = active_invoker.as_deref() == Some(MORE_VIEWS_INVOKER);
-        let view_tabs = self.view_tabs.clone().map(|tabs| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .h_full()
-                .gap(action_group_gap)
-                .child(self.view_tabs(&tabs, density != ActionBarDensity::Compact, more_open, cx))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(1.0))
-                        .h(scaled_px(17.0))
-                        .bg(theme.colors.stroke.subtle),
-                )
-        });
-
-        if let Some(tabs) = view_tabs {
-            items.push(BuiltinBarItem::RepositoryViews, tabs);
+        // View tabs hosted in the bottom status bar (when relocated by an
+        // extension) are emitted here; in the action bar they render in the
+        // dedicated center zone.
+        if !items
+            .location(BuiltinBarItem::RepositoryViews)
+            .is_action_bar()
+        {
+            let more_open = active_invoker.as_deref() == Some(MORE_VIEWS_INVOKER);
+            if let Some(tabs) = self.view_tabs.clone() {
+                items.push(
+                    BuiltinBarItem::RepositoryViews,
+                    self.view_tabs(&tabs, density != ActionBarDensity::Compact, more_open, cx),
+                );
+            }
         }
         let terminal_opens_external = self.terminal_button_target == TerminalButtonTarget::External;
         let terminal_is_open = !terminal_opens_external
@@ -1483,9 +1511,66 @@ impl BarItemOwner for ActionBarView {
                     },
                 ),
         );
-        items.push(BuiltinBarItem::Terminal, terminal);
-        items.push(BuiltinBarItem::CreateBranch, create_branch);
-        items.push(BuiltinBarItem::Stash, stash);
+
+        let branch_in_end =
+            items.location(BuiltinBarItem::CreateBranch) == BarItemLocation::ActionBarEnd;
+        let stash_in_end = items.location(BuiltinBarItem::Stash) == BarItemLocation::ActionBarEnd;
+        let terminal_in_end =
+            items.location(BuiltinBarItem::Terminal) == BarItemLocation::ActionBarEnd;
+        if use_overflow && (branch_in_end || stash_in_end || terminal_in_end) {
+            if !terminal_in_end {
+                items.push(BuiltinBarItem::Terminal, terminal);
+            }
+            if !branch_in_end {
+                items.push(BuiltinBarItem::CreateBranch, create_branch);
+            }
+            if !stash_in_end {
+                items.push(BuiltinBarItem::Stash, stash);
+            }
+            let overflow_invoker: SharedString = "action_bar_overflow".into();
+            let overflow_active = active_invoker
+                .as_ref()
+                .is_some_and(|id| id.as_ref() == overflow_invoker.as_ref());
+            let terminal_overflow_label = if terminal_opens_external {
+                "Open External Terminal"
+            } else if terminal_is_open {
+                "Hide Terminal"
+            } else {
+                "Terminal"
+            };
+            let overflow_button = div()
+                .debug_selector(|| "action_bar_overflow".to_string())
+                .child(
+                    components::Button::new("action_bar_overflow", "")
+                        .start_slot(icon(
+                            "icons/more_vertical.svg",
+                            theme.colors.foreground.primary,
+                        ))
+                        .style(components::ButtonStyle::Subtle)
+                        .open(overflow_active)
+                        .selected_bg(menu_selected_bg)
+                        .on_click_with_bounds(theme, cx, move |this, _e, bounds, window, cx| {
+                            this.open_popover_for_bounds(
+                                PopoverKind::ActionBarOverflow {
+                                    include_branch: branch_in_end,
+                                    include_stash: stash_in_end,
+                                    include_terminal: terminal_in_end,
+                                    terminal_label: terminal_overflow_label,
+                                }
+                                .invoked_by(overflow_invoker.clone()),
+                                bounds,
+                                window,
+                                cx,
+                            );
+                        })
+                        .gitcomet_tooltip(theme, "More actions".into()),
+                );
+            items.push_at(BarItemLocation::ActionBarEnd, overflow_button);
+        } else {
+            items.push(BuiltinBarItem::Terminal, terminal);
+            items.push(BuiltinBarItem::CreateBranch, create_branch);
+            items.push(BuiltinBarItem::Stash, stash);
+        }
         items.extensions(&self.extension_items, &self.active_view);
         items
     }
@@ -1505,6 +1590,30 @@ impl Render for ActionBarView {
         } else {
             theme.metrics.ramp(if dense { 4.0 } else { 8.0 }, 6.0)
         });
+        let center_view_tabs = items
+            .location(BuiltinBarItem::RepositoryViews)
+            .is_action_bar()
+            .then(|| {
+                let more_open =
+                    self.active_context_menu_invoker.as_deref() == Some(MORE_VIEWS_INVOKER);
+                self.view_tabs.clone().map(|tabs| {
+                    div()
+                        .debug_selector(|| "center_action_group".to_string())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h_full()
+                        .px(gap)
+                        .child(self.view_tabs(
+                            &tabs,
+                            density != ActionBarDensity::Compact,
+                            more_open,
+                            cx,
+                        ))
+                })
+            })
+            .flatten();
         div()
             .debug_selector(|| "action_bar".to_string())
             .w_full()
@@ -1530,11 +1639,13 @@ impl Render for ActionBarView {
                         BarItemLocation::ActionBarStart,
                     )),
             )
+            .children(center_view_tabs)
             .child(
                 div()
                     .debug_selector(|| "right_action_group".to_string())
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap(gap)
                     .flex_none()
                     .h_full()
@@ -1562,19 +1673,19 @@ mod tests {
         for (state, label, abort_id, continue_id) in [
             (
                 SequencerState::RebaseOrApply,
-                "APPLY/REBASE",
+                "Rebase / Apply",
                 "abort_rebase_or_apply",
                 "continue_rebase_or_apply",
             ),
             (
                 SequencerState::CherryPick,
-                "CHERRY-PICKING",
+                "Cherry-pick",
                 "abort_cherry_pick",
                 "continue_cherry_pick",
             ),
             (
                 SequencerState::Revert,
-                "REVERTING",
+                "Revert",
                 "abort_revert",
                 "continue_revert",
             ),
@@ -1698,33 +1809,71 @@ mod tests {
     }
 
     #[test]
-    fn secondary_action_labels_remain_visible_in_condensed_mode() {
-        assert_eq!(
-            secondary_action_label(ActionBarDensity::Compact, false, "Stash"),
-            ""
-        );
-        assert_eq!(
-            secondary_action_label(ActionBarDensity::Condensed, false, "Stash"),
-            "Stash"
-        );
-        assert_eq!(
-            secondary_action_label(ActionBarDensity::Wide, false, "Stash"),
-            "Stash"
-        );
+    fn secondary_actions_move_to_overflow_only_when_narrow_or_beside_view_tabs() {
+        assert!(secondary_actions_in_overflow(
+            ActionBarDensity::Compact,
+            true,
+            false
+        ));
+        assert!(secondary_actions_in_overflow(
+            ActionBarDensity::Compact,
+            true,
+            true
+        ));
+        assert!(!secondary_actions_in_overflow(
+            ActionBarDensity::Condensed,
+            true,
+            false
+        ));
+        assert!(secondary_actions_in_overflow(
+            ActionBarDensity::Condensed,
+            true,
+            true
+        ));
+        assert!(!secondary_actions_in_overflow(
+            ActionBarDensity::Wide,
+            true,
+            false
+        ));
+        assert!(!secondary_actions_in_overflow(
+            ActionBarDensity::Wide,
+            true,
+            true
+        ));
+        assert!(!secondary_actions_in_overflow(
+            ActionBarDensity::Compact,
+            false,
+            true
+        ));
     }
 
-    /// Beside the repository's view tabs the condensed bar gives the badges
-    /// the room the labels took.
     #[test]
-    fn secondary_action_labels_give_way_to_view_tabs_below_wide() {
-        assert_eq!(
-            secondary_action_label(ActionBarDensity::Condensed, true, "Stash"),
-            ""
+    fn primary_worktree_omits_redundant_name_while_secondary_worktree_shows_it() {
+        let mut repo = RepoState::new_opening(
+            RepoId(1),
+            RepoSpec {
+                workdir: PathBuf::from("/tmp/repo-main"),
+            },
         );
-        assert_eq!(
-            secondary_action_label(ActionBarDensity::Wide, true, "Stash"),
-            "Stash"
-        );
+        repo.worktrees = Loadable::Ready(Arc::new(vec![
+            gitcomet_core::domain::Worktree {
+                path: PathBuf::from("/tmp/repo-main"),
+                bare: false,
+                head: None,
+                branch: Some("main".into()),
+                detached: false,
+            },
+            gitcomet_core::domain::Worktree {
+                path: PathBuf::from("/tmp/repo-feature"),
+                bare: false,
+                head: None,
+                branch: Some("feature".into()),
+                detached: false,
+            },
+        ]));
+        assert!(!is_secondary_worktree(&repo));
+        repo.spec.workdir = PathBuf::from("/tmp/repo-feature");
+        assert!(is_secondary_worktree(&repo));
     }
 
     #[test]

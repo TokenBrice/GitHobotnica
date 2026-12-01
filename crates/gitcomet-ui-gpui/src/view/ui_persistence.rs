@@ -348,7 +348,7 @@ impl GitCometView {
             self.sidebar_width
         };
         let details_target = if self.details_collapsed {
-            collapsed_w
+            px(0.0)
         } else {
             self.details_width
         };

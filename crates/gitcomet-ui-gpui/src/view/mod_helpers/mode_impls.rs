@@ -321,6 +321,12 @@ pub(crate) enum PopoverKind {
     },
     AppMenu,
     AddRepoMenu,
+    ActionBarOverflow {
+        include_branch: bool,
+        include_stash: bool,
+        include_terminal: bool,
+        terminal_label: &'static str,
+    },
     TerminalShutdownConfirm(TerminalShutdownPrompt),
     UnsavedFileEditsConfirm(UnsavedFileEditsPrompt),
     /// A file operation found an item with the same name at its destination.
