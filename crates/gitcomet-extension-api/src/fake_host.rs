@@ -116,6 +116,7 @@ pub struct FakeWindowHost {
     next_repo: Cell<u64>,
     /// What each menu still open runs once closed.
     menus_open: RefCell<Vec<crate::OnMenuClosed>>,
+    avatars: RefCell<HashMap<String, Arc<gitcomet_ui_kit::gpui::RenderImage>>>,
 }
 
 impl FakeWindowHost {
@@ -141,7 +142,22 @@ impl FakeWindowHost {
             next_observer: Cell::new(1),
             next_repo: Cell::new(1),
             menus_open: RefCell::default(),
+            avatars: RefCell::default(),
         })
+    }
+
+    /// Pre-populates a cached avatar image returned by [`WindowHost::avatar_image`].
+    pub fn set_avatar_image(
+        &self,
+        uri: impl Into<String>,
+        image: Arc<gitcomet_ui_kit::gpui::RenderImage>,
+    ) {
+        self.avatars.borrow_mut().insert(uri.into(), image);
+    }
+
+    /// Clears all pre-populated test avatar images.
+    pub fn clear_avatar_images(&self) {
+        self.avatars.borrow_mut().clear();
     }
 
     /// The handle extension code receives.
@@ -369,6 +385,14 @@ impl WindowHostImpl for FakeWindowHost {
 
     fn theme(&self, _cx: &App) -> AppTheme {
         self.theme
+    }
+
+    fn avatar_image(
+        &self,
+        uri: &str,
+        _cx: &App,
+    ) -> Option<Arc<gitcomet_ui_kit::gpui::RenderImage>> {
+        self.avatars.borrow().get(uri).cloned()
     }
 
     fn observe_state(&self, observer: StateObserver) -> Result<u64, HostError> {
@@ -943,5 +967,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[gpui::test]
+    fn fake_host_avatar_image_returns_configured_texture_or_none(cx: &mut gpui::TestAppContext) {
+        let fake = FakeWindowHost::new(WindowId::from(9));
+        let host = fake.host();
+        let uri = "https://avatars.example.test/u/1";
+        cx.update(|cx| {
+            assert!(host.avatar_image(uri, cx).is_none());
+        });
+        fake.clear_avatar_images();
+        cx.update(|cx| {
+            assert!(host.avatar_image(uri, cx).is_none());
+        });
     }
 }

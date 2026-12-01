@@ -221,12 +221,16 @@ impl Render for TooltipHost {
             .size_full();
 
         if let Some(text) = self.tooltip_visible_text.clone() {
-            let tooltip_bg = theme.colors.tooltip.background;
-            let tooltip_text_color = theme.colors.tooltip.foreground;
+            let scale = crate::ui_scale::UiScale::current(cx);
             let anchor = self.tooltip_visible_pos.unwrap_or(self.last_mouse_pos);
             let pos = point(anchor.x + px(12.0), anchor.y + px(18.0));
             let max_width =
                 (window.viewport_size().width - px(TOOLTIP_WINDOW_MARGIN_PX * 2.0)).max(px(0.0));
+            let surface = crate::tooltip::tooltip_surface(theme, scale)
+                .debug_selector(|| "tooltip_content".to_string())
+                .max_w(max_width)
+                .whitespace_normal()
+                .child(text);
 
             layer = layer.child(
                 anchored()
@@ -236,21 +240,13 @@ impl Render for TooltipHost {
                     // Rows near a window edge would otherwise push the tooltip
                     // out of view, since it hangs below-right of the pointer.
                     .snap_to_window_with_margin(px(TOOLTIP_WINDOW_MARGIN_PX))
-                    .child(
-                        div()
-                            .debug_selector(|| "tooltip_content".to_string())
-                            .max_w(max_width)
-                            .px_2()
-                            .py_1()
-                            .bg(tooltip_bg)
-                            .border_1()
-                            .border_color(theme.colors.stroke.default)
-                            .rounded(px(theme.radii.row))
-                            .text_size(theme.ui_text(12.0))
-                            .text_color(tooltip_text_color)
-                            .whitespace_normal()
-                            .child(text),
-                    ),
+                    .child(crate::tooltip::with_tooltip_entrance(
+                        surface,
+                        ("tooltip_host_enter", self.tooltip_delay_seq),
+                        theme,
+                        scale,
+                        cx,
+                    )),
             );
         }
 

@@ -48,10 +48,23 @@ pub fn interstitial_cta_button(
         .items_center()
         .justify_center()
         .gap(ui_scale.px(6.0))
-        .rounded(ui_scale.px(2.0))
+        .rounded(ui_scale.px(theme.radii.control))
+        .rounded_smoothing_ios()
         .border_1()
         .border_color(colors.border)
         .bg(colors.background)
+        .when(primary, |d| {
+            let mut shadows = crate::elevation::elevation_shadows(
+                theme,
+                crate::elevation::ElevationLevel::Control,
+            );
+            // This CTA paints a 1px border after inset shadows, so shift the top
+            // specular rim below the border rather than letting it be occluded.
+            if let Some(specular) = shadows.iter_mut().find(|shadow| shadow.inset) {
+                *specular = crate::elevation::specular_top_highlight_inset(theme, 1.0);
+            }
+            d.shadow(shadows)
+        })
         .text_size(theme.ui_text(13.0))
         .font_weight(FontWeight::BOLD)
         .text_color(colors.text)

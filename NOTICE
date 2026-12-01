@@ -44,20 +44,25 @@ draft delivery with Hobotnica:
 Modified on December 1, 2026 to add product-branded default themes, 4-tier
 elevation and specular highlights, uniform squircle radii, selective frosted
 glass, a 240 Hz vsync motion system with user motion preferences, Niri/River
-tiling detection, and IBM Plex Sans Medium with tabular numeral support:
+tiling detection, IBM Plex Sans Medium with tabular numeral support, refined
+UI-kit controls and shared primitives (accent CTA buttons, spring-sliding
+indicators, auto-fading scrollbars, animated resize grips, unified tooltips,
+checkboxes, badges, banners, split dividers, synced shimmers, 120 Hz spinners),
+and host-extension avatar and layered dialog/menu support:
 
 - crates/gitcomet-base/src/identity.rs
+- crates/gitcomet-extension-api/src/{fake_host.rs,host.rs}
 - crates/gitcomet-fonts/assets/ibm_plex_sans/{IBMPlexSans-Medium.ttf,IBMPlexSans-MediumItalic.ttf}
 - crates/gitcomet-fonts/src/lib.rs
 - crates/gitcomet-state/src/session/{mod.rs,settings.rs,tests.rs}
-- crates/gitcomet-ui-gpui/src/{lib.rs,session_ui.rs}
-- crates/gitcomet-ui-gpui/src/view/{gitcomet_view.rs,gitcomet_view_render.rs,mod.rs,mod_helpers/mod.rs,mod_helpers/mode_impls.rs,preference_sync.rs,splash.rs,test_support.rs,toast_host.rs,ui_persistence.rs}
-- crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
+- crates/gitcomet-ui-gpui/src/{avatar_cache.rs,lib.rs,session_ui.rs,smoke_tests/scrollbars.rs}
+- crates/gitcomet-ui-gpui/src/view/{extension_host.rs,gitcomet_view.rs,gitcomet_view_render.rs,mod.rs,mod_helpers/mod.rs,mod_helpers/mode_impls.rs,preference_sync.rs,splash.rs,test_support.rs,toast_host.rs,ui_persistence.rs}
+- crates/gitcomet-ui-gpui/src/view/panels/{main/diff_view.rs,popover/{extension_dialog.rs,host/mod.rs,host_render.rs,mod.rs}}
 - crates/gitcomet-ui-gpui/src/view/panes/{history/find.rs,main/interactive_rebase.rs}
-- crates/gitcomet-ui-gpui/src/view/settings_window/{appearance.rs,mod.rs,prefs.rs,render.rs,theme_grid.rs}
+- crates/gitcomet-ui-gpui/src/view/settings_window/{appearance.rs,extension_host.rs,mod.rs,prefs.rs,render.rs,tests/appearance.rs,theme_grid.rs}
 - crates/gitcomet-ui-kit/assets/themes/{amber_dark.json,catppuccin.json,eldritch.json,ember.json,gitcomet.json,github.json,grove.json,gruvbox.json,hobotnica.json,iris.json,monokai.json,night_owl.json,nord.json,ocean.json,one_dark_pro.json,rose.json,solarized.json,sunset_veil.json,tokyo_night.json}
-- crates/gitcomet-ui-kit/src/{appearance.rs,bundled_fonts.rs,elevation.rs,font_preferences.rs,interaction.rs,lib.rs,linux_gui_env.rs,motion.rs,theme.rs,theme/tests.rs,theme/window.rs,window_chrome/mod.rs}
-- crates/gitcomet-ui-kit/src/components/{button.rs,containers.rs,diff_stat.rs,interstitial.rs,mod.rs,modal.rs,quick_search_bar.rs,segmented_control.rs,settings_rows.rs,toast.rs}
+- crates/gitcomet-ui-kit/src/{appearance.rs,bundled_fonts.rs,elevation.rs,font_preferences.rs,icons.rs,interaction.rs,interaction_tests.rs,lib.rs,linux_gui_env.rs,motion.rs,scrollbar.rs,text_input/render.rs,theme.rs,theme/tests.rs,theme/window.rs,tooltip.rs,tooltip_host.rs,window_chrome/mod.rs}
+- crates/gitcomet-ui-kit/src/components/{action_button.rs,avatar.rs,badge.rs,banner.rs,button.rs,checkbox.rs,containers.rs,diff_stat.rs,interstitial.rs,mod.rs,modal.rs,navigation.rs,quick_search_bar.rs,resize_grip.rs,segmented_control.rs,settings_rows.rs,shortcut_keys.rs,skeleton.rs,sliding_indicator.rs,split_button.rs,split_pane.rs,toast.rs,tokens.rs}
 
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

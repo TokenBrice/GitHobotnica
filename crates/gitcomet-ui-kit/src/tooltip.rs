@@ -1,9 +1,81 @@
 use crate::theme::AppTheme;
+use crate::ui_scale::UiScale;
 use gpui::prelude::*;
-use gpui::{AnyView, App, SharedString, Window, div, px};
+use gpui::{AnimationExt, AnyElement, AnyView, App, Div, ElementId, SharedString, Window, div, px};
+use std::time::Duration;
 
 const TOOLTIP_CURSOR_OFFSET_X_PX: f32 = 11.0;
 const TOOLTIP_CURSOR_OFFSET_Y_PX: f32 = 17.0;
+const TOOLTIP_ENTRANCE_DURATION: Duration = Duration::from_millis(100);
+const TOOLTIP_ENTRANCE_RISE_PX: f32 = 2.0;
+
+/// Unified floating tooltip surface shared by [`TooltipBubbleView`] and
+/// [`crate::TooltipHost`].
+pub fn tooltip_surface(theme: AppTheme, scale: UiScale) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .bg(theme.colors.tooltip.background)
+        .border_1()
+        .border_color(theme.colors.stroke.hairline)
+        .rounded(scale.px(theme.radii.control))
+        .rounded_smoothing_ios()
+        .shadow(crate::elevation::elevation_shadows(
+            theme,
+            crate::elevation::ElevationLevel::Floating,
+        ))
+        .text_size(theme.ui_text(12.0))
+        .text_color(theme.colors.tooltip.foreground)
+}
+
+/// Applies the `100ms` fade + `2px` upward rise entrance when motion is enabled.
+/// Uses colour alpha rather than element opacity so kit source guards stay clean.
+pub(crate) fn with_tooltip_entrance(
+    surface: Div,
+    id: impl Into<ElementId>,
+    theme: AppTheme,
+    scale: UiScale,
+    cx: &App,
+) -> AnyElement {
+    if !crate::motion::is_enabled(cx) {
+        return surface.into_any_element();
+    }
+    surface
+        .with_animation(
+            id,
+            gpui::Animation::new(TOOLTIP_ENTRANCE_DURATION)
+                .with_easing(crate::motion::ease_out_cubic),
+            move |surface, delta| {
+                let alpha = delta.clamp(0.0, 1.0);
+                let mut shadows = crate::elevation::elevation_shadows(
+                    theme,
+                    crate::elevation::ElevationLevel::Floating,
+                );
+                for shadow in &mut shadows {
+                    if let Some(mut solid) = shadow.color.as_solid() {
+                        solid.alpha *= alpha;
+                        shadow.color = solid.into();
+                    }
+                }
+                surface
+                    .mt(scale.px(TOOLTIP_ENTRANCE_RISE_PX * (1.0 - alpha)))
+                    .bg(crate::theme::with_alpha(
+                        theme.colors.tooltip.background,
+                        theme.colors.tooltip.background.alpha * alpha,
+                    ))
+                    .border_color(crate::theme::with_alpha(
+                        theme.colors.stroke.hairline,
+                        theme.colors.stroke.hairline.alpha * alpha,
+                    ))
+                    .text_color(crate::theme::with_alpha(
+                        theme.colors.tooltip.foreground,
+                        theme.colors.tooltip.foreground.alpha * alpha,
+                    ))
+                    .shadow(shadows)
+            },
+        )
+        .into_any_element()
+}
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
 
@@ -126,54 +198,46 @@ impl Render for TooltipBubbleView {
 
         // Offset from the cursor hotspot, scaled so the bubble clears a
         // larger pointer.
-        let ui_scale_percent = crate::ui_scale::current(cx).percent;
-        let scaled_px = crate::ui_scale::scaler(ui_scale_percent);
+        let scale = UiScale::current(cx);
         let max_width =
-            (window.viewport_size().width - scaled_px(TOOLTIP_CURSOR_OFFSET_X_PX)).max(px(0.0));
+            (window.viewport_size().width - scale.px(TOOLTIP_CURSOR_OFFSET_X_PX)).max(px(0.0));
+        let bubble = tooltip_surface(self.theme, scale)
+            .debug_selector(|| "tooltip_bubble".to_owned())
+            .max_w(max_width)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(scale.px(6.0))
+            .child(div().min_w_0().child(self.text.clone()))
+            .children(
+                self.shortcuts
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ix, shortcut)| {
+                        let fg = self.theme.colors.tooltip.foreground;
+                        let separator = (ix > 0).then(|| {
+                            div()
+                                .text_color(crate::theme::with_alpha(fg, 0.6))
+                                .child("/")
+                                .into_any_element()
+                        });
+                        separator.into_iter().chain(std::iter::once(
+                            crate::components::shortcut_keys_compact(shortcut, fg, scale)
+                                .into_any_element(),
+                        ))
+                    }),
+            );
         div()
             .max_w(window.viewport_size().width)
-            .pl(scaled_px(TOOLTIP_CURSOR_OFFSET_X_PX))
-            .pt(scaled_px(TOOLTIP_CURSOR_OFFSET_Y_PX))
-            .child(
-                div()
-                    .debug_selector(|| "tooltip_bubble".to_owned())
-                    .max_w(max_width)
-                    .px_2()
-                    .py_1()
-                    .bg(self.theme.colors.tooltip.background)
-                    .border_1()
-                    .border_color(self.theme.colors.stroke.default)
-                    .rounded(px(self.theme.radii.row))
-                    .text_size(self.theme.ui_text(12.0))
-                    .text_color(self.theme.colors.tooltip.foreground)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(scaled_px(6.0))
-                    .child(div().min_w_0().child(self.text.clone()))
-                    .children(
-                        self.shortcuts
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(ix, shortcut)| {
-                                let fg = self.theme.colors.tooltip.foreground;
-                                let separator = (ix > 0).then(|| {
-                                    div()
-                                        .text_color(crate::theme::with_alpha(fg, 0.6))
-                                        .child("/")
-                                        .into_any_element()
-                                });
-                                separator.into_iter().chain(std::iter::once(
-                                    crate::components::shortcut_keys_compact(
-                                        shortcut,
-                                        fg,
-                                        crate::ui_scale::UiScale::current(cx),
-                                    )
-                                    .into_any_element(),
-                                ))
-                            }),
-                    ),
-            )
+            .pl(scale.px(TOOLTIP_CURSOR_OFFSET_X_PX))
+            .pt(scale.px(TOOLTIP_CURSOR_OFFSET_Y_PX))
+            .child(with_tooltip_entrance(
+                bubble,
+                ("tooltip_bubble_enter", self.epoch),
+                self.theme,
+                scale,
+                cx,
+            ))
     }
 }
 

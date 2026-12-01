@@ -430,6 +430,7 @@ fn focusing_click_activates_text_subtarget_once() {
 fn mouse_focus_does_not_latch_control_backgrounds(cx: &mut TestAppContext) {
     for theme in themes() {
         for kind in [
+            FixtureKind::Button(ButtonStyle::Accent),
             FixtureKind::Button(ButtonStyle::Filled),
             FixtureKind::Button(ButtonStyle::Outlined),
             FixtureKind::Button(ButtonStyle::Solid),
@@ -486,7 +487,8 @@ fn mouse_focus_does_not_latch_control_backgrounds(cx: &mut TestAppContext) {
     }
 }
 
-const BUTTON_STYLES: [ButtonStyle; 6] = [
+const BUTTON_STYLES: [ButtonStyle; 7] = [
+    ButtonStyle::Accent,
     ButtonStyle::Filled,
     ButtonStyle::Outlined,
     ButtonStyle::Solid,
@@ -1060,7 +1062,12 @@ fn discrete_control_styles_and_activation_are_owned_by_the_interaction_kit() {
             // Editing focus is intentionally different from a discrete action.
             custom_styling: &["interaction.rs", "text_input/render.rs"],
             release_gestures: &["text_input/render.rs"],
-            primary_press: &["text_input/clipboard.rs", "text_input/render.rs"],
+            // Continuous drag gestures (text selection, split-pane resize) start on press.
+            primary_press: &[
+                "components/split_pane.rs",
+                "text_input/clipboard.rs",
+                "text_input/render.rs",
+            ],
             context_press: &["text_input/clipboard.rs", "text_input/render.rs"],
         },
     );

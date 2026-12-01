@@ -35,6 +35,9 @@ pub fn selectable_field(theme: AppTheme, label: impl Into<SharedString>, value: 
 /// the selected tab underlined with the accent along the bar's bottom edge.
 /// As tall as the bar holding it. Attach activation with the interaction
 /// kit's `on_activate` after rendering.
+const BAR_TAB_INDICATOR_INSET_PX: f32 = 6.0;
+const BAR_TAB_INDICATOR_HEIGHT_PX: f32 = 2.0;
+
 pub struct BarTab {
     id: SharedString,
     label: Option<SharedString>,
@@ -42,6 +45,7 @@ pub struct BarTab {
     end_icon: Option<SharedString>,
     selected: bool,
     open: bool,
+    show_underline: bool,
 }
 
 impl BarTab {
@@ -53,6 +57,7 @@ impl BarTab {
             end_icon: None,
             selected: false,
             open: false,
+            show_underline: true,
         }
     }
 
@@ -82,6 +87,13 @@ impl BarTab {
     /// The tab's menu is showing.
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self
+    }
+
+    /// Suppress the tab's own bottom indicator when hosted inside a
+    /// [`BarTabStrip`], which draws the single sliding indicator instead.
+    pub fn without_underline(mut self) -> Self {
+        self.show_underline = false;
         self
     }
 
@@ -152,20 +164,95 @@ impl BarTab {
         if let Some(path) = self.end_icon {
             tab = tab.child(icon(path, "end_icon"));
         }
-        if self.selected {
+        if self.selected && self.show_underline {
             let selector = format!("{id}_underline");
+            let inset = scale.px(BAR_TAB_INDICATOR_INSET_PX);
             tab = tab.child(
                 div()
                     .debug_selector(move || selector)
                     .absolute()
-                    .left_0()
-                    .right_0()
+                    .left(inset)
+                    .right(inset)
                     .bottom_0()
-                    .h(scale.px(2.0))
+                    .h(scale.px(BAR_TAB_INDICATOR_HEIGHT_PX))
+                    .rounded_t(px(2.0))
                     .bg(theme.colors.accent.foreground),
             );
         }
         tab
+    }
+}
+
+/// Horizontal strip of [`BarTab`]s sharing a single spring-sliding bottom
+/// accent indicator (`motion::spring_snappy`). Snaps instantaneously when
+/// motion is disabled.
+pub struct BarTabStrip {
+    id: SharedString,
+    tabs: Vec<(bool, AnyElement)>,
+    gap: gpui::Pixels,
+}
+
+impl BarTabStrip {
+    pub fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            tabs: Vec::new(),
+            gap: px(0.0),
+        }
+    }
+
+    pub fn gap(mut self, gap: gpui::Pixels) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    pub fn tab(mut self, selected: bool, tab: impl IntoElement) -> Self {
+        self.tabs.push((selected, tab.into_any_element()));
+        self
+    }
+
+    pub fn render(self, theme: AppTheme, scale: UiScale) -> Div {
+        let selected_index = self.tabs.iter().position(|(selected, _)| *selected);
+        let items = self.tabs.into_iter().map(|(_, tab)| tab).collect();
+        let indicator_selector = format!("{}_indicator", self.id);
+        let strip_selector = self.id.clone();
+        let row_id = SharedString::from(format!("{}_tabs", self.id));
+        let inset_max = scale.px(BAR_TAB_INDICATOR_INSET_PX);
+        let indicator_height = scale.px(BAR_TAB_INDICATOR_HEIGHT_PX);
+        let accent = theme.colors.accent.foreground;
+
+        div()
+            .debug_selector(move || strip_selector.to_string())
+            .flex()
+            .items_center()
+            .h_full()
+            .child(super::sliding_indicator::SlidingIndicatorRow::new(
+                row_id,
+                items,
+                selected_index,
+                self.gap,
+                false,
+                move |bounds| {
+                    let inset = (bounds.size.width * 0.25).min(inset_max);
+                    let width = (bounds.size.width - inset * 2.0).max(px(0.0));
+                    div()
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        .relative()
+                        .child(
+                            div()
+                                .debug_selector(move || indicator_selector)
+                                .absolute()
+                                .left(inset)
+                                .bottom_0()
+                                .w(width)
+                                .h(indicator_height)
+                                .rounded_t(px(2.0))
+                                .bg(accent),
+                        )
+                        .into_any_element()
+                },
+            ))
     }
 }
 
@@ -221,13 +308,94 @@ mod bar_tab_tests {
         assert_eq!(on.size.height, px(40.0), "as tall as the bar");
         let underline = cx.debug_bounds("bar_on_underline").expect("underlined");
         assert_eq!(underline.bottom(), on.bottom());
-        assert_eq!(underline.size.width, on.size.width);
+        assert_eq!(underline.left(), on.left() + px(BAR_TAB_INDICATOR_INSET_PX));
+        assert_eq!(
+            underline.right(),
+            on.right() - px(BAR_TAB_INDICATOR_INSET_PX)
+        );
         assert!(cx.debug_bounds("bar_off_underline").is_none());
         assert!(cx.debug_bounds("bar_on_label").is_some());
         assert!(cx.debug_bounds("bar_off_icon").is_some());
         assert!(cx.debug_bounds("bar_off_label").is_none());
         assert!(cx.debug_bounds("bar_menu_end_icon").is_some());
         assert!(cx.debug_bounds("bar_menu_icon").is_none());
+    }
+
+    struct Strip {
+        theme: AppTheme,
+        selected: usize,
+    }
+
+    impl gpui::Render for Strip {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let scale = UiScale::from_percent(100);
+            div().flex().items_center().h(px(40.0)).child(
+                BarTabStrip::new("strip")
+                    .tab(
+                        self.selected == 0,
+                        BarTab::new("strip_0")
+                            .label("Conversation")
+                            .selected(self.selected == 0)
+                            .without_underline()
+                            .render(self.theme, scale),
+                    )
+                    .tab(
+                        self.selected == 1,
+                        BarTab::new("strip_1")
+                            .label("Files")
+                            .selected(self.selected == 1)
+                            .without_underline()
+                            .render(self.theme, scale),
+                    )
+                    .render(self.theme, scale),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn bar_tab_strip_tracks_the_selected_tab_with_an_inset_indicator(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| Strip {
+            theme: AppTheme::gitcomet_dark(),
+            selected: 0,
+        });
+        crate::test_support::redraw(cx);
+
+        let first = cx.debug_bounds("strip_0").expect("first tab");
+        let indicator = cx.debug_bounds("strip_indicator").expect("indicator");
+        assert_eq!(indicator.bottom(), first.bottom());
+        assert_eq!(
+            indicator.left(),
+            first.left() + px(BAR_TAB_INDICATOR_INSET_PX)
+        );
+        assert_eq!(
+            indicator.right(),
+            first.right() - px(BAR_TAB_INDICATOR_INSET_PX)
+        );
+
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.selected = 1;
+                cx.notify();
+            });
+        });
+        crate::test_support::redraw(cx);
+
+        let second = cx.debug_bounds("strip_1").expect("second tab");
+        let indicator = cx.debug_bounds("strip_indicator").expect("indicator");
+        assert_eq!(
+            indicator.left(),
+            second.left() + px(BAR_TAB_INDICATOR_INSET_PX)
+        );
+        assert_eq!(
+            indicator.right(),
+            second.right() - px(BAR_TAB_INDICATOR_INSET_PX)
+        );
     }
 
     #[test]

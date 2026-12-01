@@ -186,6 +186,7 @@ pub(in super::super) struct PopoverHost {
     primary_diff_renderer: Entity<DiffRenderer>,
     main_pane: Entity<MainPaneView>,
     extension_dialog: Option<extension_dialog::ExtensionDialog>,
+    hosted_overlay_menu: Option<extension_dialog::HostedOverlayMenu>,
     state: Arc<AppState>,
     active_repo_index: ActiveRepoIndex,
     theme_mode: ThemeMode,
@@ -742,6 +743,7 @@ fn popover_is_confirm_dialog(kind: &PopoverKind) -> bool {
             | PopoverKind::DeletePermanentlyConfirm(_)
             | PopoverKind::FilesystemUnsavedEditsConfirm(_)
             | PopoverKind::CloseGuardConfirm(_)
+            | PopoverKind::Hosted { menu: false, .. }
             | PopoverKind::Repo {
                 kind: RepoPopoverKind::Remote(RemotePopoverKind::RemoveConfirm { .. }),
                 ..

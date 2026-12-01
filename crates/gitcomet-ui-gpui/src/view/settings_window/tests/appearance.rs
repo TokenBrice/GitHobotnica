@@ -699,9 +699,9 @@ fn density_and_font_geometry_remain_independent_across_scales() {
                     assert!(
                         components::control_height(scale)
                             >= scale.px(if density == UiDensity::Comfortable {
-                                32.0
+                                components::CONTROL_HEIGHT_COMFORTABLE_PX
                             } else {
-                                22.0
+                                components::CONTROL_HEIGHT_PX
                             })
                     );
                     assert_eq!(

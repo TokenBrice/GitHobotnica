@@ -387,6 +387,49 @@ fn toggle_row(
         )
     });
     let knob_fill = color(gpui::rgba(0xFFFFFFF2));
+    let track_width = ui_scale.row_height(TOGGLE_TRACK_WIDTH_PX, TOGGLE_TRACK_COMFORTABLE_WIDTH_PX);
+    let track_height =
+        ui_scale.row_height(TOGGLE_TRACK_HEIGHT_PX, TOGGLE_TRACK_COMFORTABLE_HEIGHT_PX);
+    let knob_size = ui_scale.row_height(TOGGLE_KNOB_SIZE_PX, TOGGLE_KNOB_COMFORTABLE_SIZE_PX);
+    let inset = ui_scale.px(TOGGLE_TRACK_INSET_PX);
+    let knob_top = (track_height - knob_size) * 0.5;
+    let knob_left = if enabled {
+        (track_width - knob_size - inset).max(inset)
+    } else {
+        inset
+    };
+    let animate = crate::motion::transitions_enabled();
+    let knob_shadow = (!interaction.dims(state)).then(|| {
+        crate::elevation::elevation_shadows(theme, crate::elevation::ElevationLevel::Control)
+    });
+    let track = div()
+        .id((gpui::ElementId::Name(id.clone()), "track"))
+        .debug_selector(selector(&id, "track"))
+        .relative()
+        .w(track_width)
+        .h(track_height)
+        .rounded(px(theme.radii.pill))
+        .bg(track_fill)
+        .when(animate, |track| {
+            track.transitions(|t| t.bg(crate::motion::control_motion()))
+        })
+        .child(
+            div()
+                .id((gpui::ElementId::Name(id.clone()), "knob"))
+                .debug_selector(selector(&id, "knob"))
+                .absolute()
+                .top(knob_top)
+                .left(knob_left)
+                .size(knob_size)
+                .rounded(px(theme.radii.pill))
+                .bg(knob_fill)
+                .when_some(knob_shadow, |knob, shadow| knob.shadow(shadow))
+                .when(animate, |knob| {
+                    knob.transitions(|t| {
+                        t.left(gpui::Motion::spring(crate::motion::spring_snappy()))
+                    })
+                }),
+        );
     row_shell(&id, theme)
         .border_color(separator)
         .rounded(px(theme.radii.row))
@@ -399,33 +442,7 @@ fn toggle_row(
                 .flex_none()
                 .flex()
                 .items_center()
-                .child(
-                    // Toggle-switch visual; the whole row stays the click
-                    // target, so this carries no handlers of its own.
-                    div()
-                        .debug_selector(selector(&id, "track"))
-                        .w(ui_scale
-                            .row_height(TOGGLE_TRACK_WIDTH_PX, TOGGLE_TRACK_COMFORTABLE_WIDTH_PX))
-                        .h(ui_scale
-                            .row_height(TOGGLE_TRACK_HEIGHT_PX, TOGGLE_TRACK_COMFORTABLE_HEIGHT_PX))
-                        .rounded(px(theme.radii.pill))
-                        .flex()
-                        .items_center()
-                        .p(ui_scale.px(TOGGLE_TRACK_INSET_PX))
-                        .bg(track_fill)
-                        .when(enabled, |track| track.justify_end())
-                        .when(!enabled, |track| track.justify_start())
-                        .child(
-                            div()
-                                .debug_selector(selector(&id, "knob"))
-                                .size(ui_scale.row_height(
-                                    TOGGLE_KNOB_SIZE_PX,
-                                    TOGGLE_KNOB_COMFORTABLE_SIZE_PX,
-                                ))
-                                .rounded(px(theme.radii.pill))
-                                .bg(knob_fill),
-                        ),
-                ),
+                .child(track),
         )
 }
 

@@ -146,6 +146,52 @@ pub(crate) fn image(uri: &SharedString, cx: &mut App) -> Option<Arc<RenderImage>
         .get(uri, Instant::now)
 }
 
+fn is_valid_avatar_uri(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|parsed| {
+        parsed.scheme() == "https" && parsed.username().is_empty() && parsed.password().is_none()
+    })
+}
+
+/// Read-only `&App` entry point for `WindowHost::avatar_image`: returns a
+/// cached texture if ready, and lazily initializes the bounded worker pool to
+/// fetch valid `https://` URIs (triggering `cx.refresh_windows()` on decode).
+pub(crate) fn image_ref(uri: &SharedString, cx: &App) -> Option<Arc<RenderImage>> {
+    if !is_valid_avatar_uri(uri.as_ref()) {
+        return None;
+    }
+    if let Some(cache) = cx.try_global::<HistoryAvatars>() {
+        return cache.0.borrow_mut().get(uri, Instant::now);
+    }
+    let uri = uri.clone();
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            let _ = image(&uri, cx);
+        });
+    })
+    .detach();
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn insert_for_test(uri: &str, image: Arc<RenderImage>, cx: &mut App) {
+    if !cx.has_global::<HistoryAvatars>() {
+        let (requests, _jobs) = smol::channel::bounded::<SharedString>(128);
+        let cache = AvatarCache {
+            ready: LruCache::new(READY_CAPACITY),
+            failed: LruCache::new(READY_CAPACITY),
+            pending: FxHashSet::default(),
+            queue_full: false,
+            requests,
+            _completions: None,
+        };
+        cx.set_global(HistoryAvatars(RefCell::new(cache)));
+    }
+    let mut cache = cx.global::<HistoryAvatars>().0.borrow_mut();
+    let uri = SharedString::from(uri.to_owned());
+    cache.pending.remove(&uri);
+    cache.ready.put(uri, image);
+}
+
 fn load(
     uri: &str,
     agent: &ureq::Agent,
@@ -164,10 +210,10 @@ fn load(
         }
         key = Some(path);
     }
-    let uri = url::Url::parse(uri).ok()?;
-    if uri.scheme() != "https" || !uri.username().is_empty() || uri.password().is_some() {
+    if !is_valid_avatar_uri(uri) {
         return None;
     }
+    let uri = url::Url::parse(uri).ok()?;
     let mut response = agent.get(uri.as_str()).call().ok()?;
     let bytes = response
         .body_mut()
@@ -391,5 +437,68 @@ mod tests {
         assert_eq!(jobs.try_recv().unwrap(), uri);
         cache.get(&uri, || now + ERROR_TTL);
         assert!(jobs.is_empty());
+    }
+
+    #[gpui::test]
+    fn image_ref_rejects_malformed_and_non_https_uris_without_burning_cache_slots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let invalid_uris = [
+            "",
+            "not a url",
+            "http://example.invalid/avatar.png",
+            "file:///tmp/avatar.png",
+            "https://user:pass@example.invalid/avatar.png",
+            "https://user@example.invalid/avatar.png",
+        ];
+
+        // Before initialization: invalid URIs return None without creating HistoryAvatars.
+        cx.update(|app| {
+            for uri in invalid_uris {
+                let uri = SharedString::from(uri);
+                assert!(image_ref(&uri, app).is_none());
+            }
+            assert!(!app.has_global::<HistoryAvatars>());
+        });
+        cx.run_until_parked();
+        cx.update(|app| {
+            assert!(
+                !app.has_global::<HistoryAvatars>(),
+                "invalid URIs must not lazily initialize HistoryAvatars"
+            );
+        });
+
+        // After initialization: invalid URIs are rejected before touching pending/failed slots.
+        let (requests, jobs) = smol::channel::bounded::<SharedString>(16);
+        cx.update(|app| {
+            let cache = AvatarCache {
+                ready: LruCache::new(READY_CAPACITY),
+                failed: LruCache::new(READY_CAPACITY),
+                pending: FxHashSet::default(),
+                queue_full: false,
+                requests,
+                _completions: None,
+            };
+            app.set_global(HistoryAvatars(RefCell::new(cache)));
+
+            for uri in invalid_uris {
+                let uri = SharedString::from(uri);
+                assert!(image_ref(&uri, app).is_none());
+            }
+
+            let cache = app.global::<HistoryAvatars>().0.borrow();
+            assert!(
+                cache.pending.is_empty(),
+                "invalid URIs must not enqueue pending fetches"
+            );
+            assert!(
+                cache.failed.is_empty(),
+                "invalid URIs must not burn failed cache slots"
+            );
+            assert!(
+                jobs.is_empty(),
+                "invalid URIs must not dispatch worker jobs"
+            );
+        });
     }
 }

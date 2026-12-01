@@ -203,6 +203,17 @@ fn scrollbar_drag_notifies_its_view_once_per_pointer_event(cx: &mut gpui::TestAp
 
     let start = gpui::point(bounds.right() - px(2.0), bounds.top() + px(6.0));
     cx.simulate_mouse_move(start, None, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        notify_count.load(Ordering::Relaxed),
+        1,
+        "hovering onto the scrollbar notifies the view once"
+    );
+    cx.update(|window, app| {
+        let _ = window.draw(app);
+    });
+    notify_count.store(0, Ordering::Relaxed);
+
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
 
     for delta in [px(5.0), px(30.0), px(60.0), px(90.0)] {

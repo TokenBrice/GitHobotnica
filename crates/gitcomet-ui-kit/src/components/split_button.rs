@@ -20,7 +20,8 @@ pub fn filled_action_frame(theme: AppTheme, scale: UiScale) -> Div {
         .flex()
         .items_center()
         .h(control_height(scale))
-        .rounded(px(theme.radii.control))
+        .rounded(scale.px(theme.radii.control))
+        .rounded_smoothing_ios()
         .bg(gpui::rgba(0x00000000))
         .border_1()
         .border_color(filled_action_frame_border(theme))
@@ -75,8 +76,8 @@ impl SplitButton {
         render_menu: impl FnOnce(super::Button, &mut gpui::Context<V>) -> M,
     ) -> Self {
         Self::new(
-            render_main(main.rounded_left(), cx),
-            render_menu(menu.rounded_right(), cx),
+            render_main(main.rounded_left().no_hover_border(), cx),
+            render_menu(menu.rounded_right().no_hover_border(), cx),
         )
     }
 
@@ -111,12 +112,14 @@ impl SplitButton {
             filled_action_frame_border(theme)
         };
 
+        let control_radius = ui_scale.px(theme.radii.control);
         let inner = div()
             .flex()
             .items_center()
             .h_full()
             .w_full()
-            .rounded(px(theme.radii.control))
+            .rounded(control_radius)
+            .rounded_smoothing_ios()
             .bg(bg)
             .overflow_hidden()
             .child(
@@ -127,8 +130,8 @@ impl SplitButton {
                     .items_center()
                     .child(self.left),
             )
-            // A short centered tick, not a rule: the halves draw their own hover
-            // borders now, and a full-height divider would collide with them.
+            // A short centered tick separating the two halves cleanly without
+            // stacking a full-height rule against the outer frame.
             .child(
                 div()
                     .h(split_button_divider_height(ui_scale))
@@ -141,7 +144,8 @@ impl SplitButton {
             .flex()
             .items_center()
             .h(control_height(ui_scale))
-            .rounded(px(theme.radii.control))
+            .rounded(control_radius)
+            .rounded_smoothing_ios()
             .bg(gpui::rgba(0x00000000));
         if borderless {
             // The inner buttons carry their own hover states; a hover fill out
@@ -149,8 +153,8 @@ impl SplitButton {
             // the cursor.
             outer.child(inner)
         } else {
-            // Frame at rest only, for the same reason: the halves own hover, and
-            // the hovered one's border sits directly inside this one.
+            // Single outer frame; the inner halves suppress hover borders so
+            // hovering a half never produces double-nested borders.
             filled_action_frame(theme, ui_scale).child(inner)
         }
     }

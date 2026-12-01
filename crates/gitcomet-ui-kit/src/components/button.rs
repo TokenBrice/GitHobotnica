@@ -22,12 +22,34 @@ const CONTENT_GAP_COMFORTABLE_PX: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ButtonStyle {
+    Accent,
     Filled,
     Outlined,
     Solid,
     Subtle,
     Transparent,
     Danger,
+}
+
+/// Resting, hover, and pressed fills for [`ButtonStyle::Accent`].
+///
+/// Shifts `accent.solid` monotonically away from `accent.on_solid`'s luminance
+/// so hover and active states preserve (and strengthen) WCAG AA contrast across
+/// every bundled theme.
+pub(crate) fn accent_button_fills(theme: AppTheme) -> (Rgba, Rgba, Rgba) {
+    let solid = theme.colors.accent.solid;
+    let on_solid = theme.colors.accent.on_solid;
+    let shift_target =
+        if crate::theme::relative_luminance(on_solid) > crate::theme::relative_luminance(solid) {
+            gpui::rgba(0x000000ff)
+        } else {
+            gpui::rgba(0xffffffff)
+        };
+    (
+        solid,
+        mix_rgba(solid, shift_target, 0.10),
+        mix_rgba(solid, shift_target, 0.18),
+    )
 }
 
 /// Slot content, dimmed with the button when it is disabled. `Custom` is built
@@ -394,6 +416,18 @@ impl Button {
         let hover_overlay = theme.hover_overlay();
         let active_overlay = theme.active_overlay();
         let (bg, hover_bg, active_bg, border, hover_border, active_border, text) = match style {
+            ButtonStyle::Accent => {
+                let (bg, hover_bg, active_bg) = accent_button_fills(theme);
+                (
+                    bg,
+                    hover_bg,
+                    active_bg,
+                    transparent,
+                    transparent,
+                    transparent,
+                    theme.colors.accent.on_solid,
+                )
+            }
             ButtonStyle::Filled => (
                 transparent,
                 hover_overlay,
@@ -459,14 +493,8 @@ impl Button {
                 hover_overlay,
                 active_overlay,
                 transparent,
-                with_alpha(
-                    theme.colors.foreground.secondary,
-                    if theme.is_dark { 0.45 } else { 0.32 },
-                ),
-                with_alpha(
-                    theme.colors.foreground.secondary,
-                    if theme.is_dark { 0.52 } else { 0.38 },
-                ),
+                transparent,
+                transparent,
                 theme.colors.foreground.primary,
             ),
             ButtonStyle::Transparent => (
@@ -474,14 +502,8 @@ impl Button {
                 hover_overlay,
                 active_overlay,
                 transparent,
-                with_alpha(
-                    theme.colors.foreground.secondary,
-                    if theme.is_dark { 0.40 } else { 0.30 },
-                ),
-                with_alpha(
-                    theme.colors.foreground.secondary,
-                    if theme.is_dark { 0.46 } else { 0.34 },
-                ),
+                transparent,
+                transparent,
                 theme.colors.foreground.secondary,
             ),
             ButtonStyle::Danger => {
@@ -518,7 +540,11 @@ impl Button {
         // accent focus tint is too strong beneath a label: it costs the text
         // its 4.5:1 contrast in most bundled themes.
         let mut focus = StyleRefinement::default().bg(hover_bg);
-        if !(suppress_hover_border || borderless) {
+        let has_hover_border = !matches!(
+            style,
+            ButtonStyle::Accent | ButtonStyle::Subtle | ButtonStyle::Transparent
+        );
+        if has_hover_border && !(suppress_hover_border || borderless) {
             hover = hover.border_color(hover_border);
             pressed = pressed.border_color(active_border);
         }
@@ -526,17 +552,32 @@ impl Button {
             // The border would paint over the ring's outer pixel.
             focus = focus.border_color(transparent);
         }
-        let interaction = InteractionStyle::accent(theme)
-            .persistent_background(selected_bg.unwrap_or(super::control_open_background(theme)))
+        let default_persistent_bg = if style == ButtonStyle::Accent {
+            active_bg
+        } else {
+            super::control_open_background(theme)
+        };
+        let default_selected_bg = if style == ButtonStyle::Accent {
+            active_bg
+        } else {
+            theme.colors.interaction.pressed_background
+        };
+        let mut interaction = InteractionStyle::accent(theme)
+            .persistent_background(selected_bg.unwrap_or(default_persistent_bg))
             .hover(hover)
             .pressed(pressed)
             .focus(focus)
             .dim_when_disabled(true);
+        if style == ButtonStyle::Accent {
+            interaction =
+                interaction
+                    .selection_outline(false)
+                    .focus_ring(crate::interaction::focus_outline(
+                        theme.colors.accent.on_solid,
+                    ));
+        }
         let state = InteractionState::default()
-            .selected(
-                selected,
-                selected_bg.unwrap_or(theme.colors.interaction.pressed_background),
-            )
+            .selected(selected, selected_bg.unwrap_or(default_selected_bg))
             .open(open)
             .busy(busy)
             .disabled(disabled);
@@ -599,7 +640,7 @@ impl Button {
             (_, None) => leading,
         };
 
-        let control_radius = px(theme.radii.control);
+        let control_radius = ui_scale.px(theme.radii.control);
         let mut base = div()
             .id(id.clone())
             .debug_selector(move || id.to_string())
@@ -619,6 +660,13 @@ impl Button {
             })
             .when(rounding == ButtonRounding::Right, |d| {
                 d.rounded_tr(control_radius).rounded_br(control_radius)
+            })
+            .rounded_smoothing_ios()
+            .when(style == ButtonStyle::Accent && !disabled, |d| {
+                d.shadow(crate::elevation::elevation_shadows(
+                    theme,
+                    crate::elevation::ElevationLevel::Control,
+                ))
             })
             .bg(bg)
             .text_size(ui_scale.ui_text(14.0))
@@ -684,7 +732,8 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    const STYLES: [ButtonStyle; 6] = [
+    const STYLES: [ButtonStyle; 7] = [
+        ButtonStyle::Accent,
         ButtonStyle::Filled,
         ButtonStyle::Outlined,
         ButtonStyle::Solid,
@@ -745,6 +794,54 @@ mod tests {
                 Some(theme.disabled_color(super::super::control_open_background(theme))),
             );
         }
+    }
+
+    #[test]
+    fn accent_buttons_keep_wcag_aa_contrast_when_busy_open_or_selected() {
+        let mut failures = Vec::new();
+        for (key, _) in crate::theme::bundled_theme_keys() {
+            let theme = AppTheme::from_key(&key).expect("bundled theme should load");
+            let expected_bg = accent_button_fills(theme).2;
+            let cases = [
+                (
+                    "busy",
+                    Button::new("accent_busy", "Action")
+                        .style(ButtonStyle::Accent)
+                        .busy(true)
+                        .render(theme, scale()),
+                ),
+                (
+                    "open",
+                    Button::new("accent_open", "Action")
+                        .style(ButtonStyle::Accent)
+                        .open(true)
+                        .render(theme, scale()),
+                ),
+                (
+                    "selected",
+                    Button::new("accent_selected", "Action")
+                        .style(ButtonStyle::Accent)
+                        .selected(true)
+                        .render(theme, scale()),
+                ),
+            ];
+            for (label, mut button) in cases {
+                let bg = solid_background(&mut button).expect("accent button must have solid bg");
+                assert_color_close(Some(bg), Some(expected_bg));
+                let fg = button
+                    .style()
+                    .text
+                    .color
+                    .map(|color| color.into_color())
+                    .expect("accent button must have text color");
+                assert_color_close(Some(fg), Some(theme.colors.accent.on_solid));
+                let ratio = crate::theme::contrast_ratio(fg, bg);
+                if ratio < crate::theme::WCAG_AA_TEXT {
+                    failures.push(format!("{key} Accent::{label}: {ratio:.2} < 4.50"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

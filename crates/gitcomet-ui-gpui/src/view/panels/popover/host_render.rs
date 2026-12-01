@@ -46,6 +46,9 @@ impl Render for PopoverHost {
         if let Some(row_menu) = picker_row_menu::layer(self, window, cx) {
             layer = layer.child(row_menu);
         }
+        if let Some(overlay_menu) = extension_dialog::overlay_menu_layer(self, window, cx) {
+            layer = layer.child(overlay_menu);
+        }
         layer.into_any_element()
     }
 }

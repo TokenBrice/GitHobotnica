@@ -351,20 +351,37 @@ impl Render for TextInput {
             .child(text_content);
 
         if !chromeless {
+            let focus_halo = gpui::BoxShadow {
+                color: crate::theme::with_alpha(style.menu_theme.colors.accent.solid, 0.22).into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.5),
+                inset: false,
+            };
             input = input
                 .bg(style.background)
                 .border_1()
-                .rounded(px(style.radius));
+                .rounded(scaled_px(style.radius))
+                .rounded_smoothing_ios();
 
             if is_focused {
-                input = input.border_color(style.focus_border);
+                input = input
+                    .border_color(style.focus_border)
+                    .shadow(vec![focus_halo.clone()]);
             } else {
                 input = input
                     .border_color(style.border)
                     .hover_style(move |s| s.border_color(style.hover_border));
             }
 
-            input = input.focus_style(move |s| s.border_color(style.focus_border));
+            input = input.focus_style(move |s| {
+                s.border_color(style.focus_border)
+                    .shadow(vec![focus_halo.clone()])
+            });
+
+            if crate::motion::transitions_enabled() {
+                input = input.transitions(|t| t.border_color(crate::motion::control_motion()));
+            }
         }
 
         let mut outer = div().id(ElementId::from(("text_input_root", entity_id)));

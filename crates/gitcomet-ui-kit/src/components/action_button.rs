@@ -4,7 +4,7 @@ use super::split_button::filled_action_frame_border;
 use super::{BarButton, ButtonStyle, filled_action_frame, keystrokes_display};
 use crate::{theme::AppTheme, tooltip::GitCometTooltipExt, ui_scale::UiScale};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, SharedString, div, px};
+use gpui::{AnyElement, App, SharedString, div};
 use std::rc::Rc;
 
 pub type ActionRun<C> = Rc<dyn Fn(C, &mut App)>;
@@ -128,7 +128,7 @@ impl<C: Clone + 'static> ActionButton<C> {
         let frame_selector = format!("{id}_frame");
         let button = button.into_button(theme, scale);
         let button = if self.style == ActionButtonStyle::Framed {
-            button.style(ButtonStyle::Subtle)
+            button.style(ButtonStyle::Subtle).no_hover_border()
         } else {
             button
         };
@@ -158,7 +158,8 @@ impl<C: Clone + 'static> ActionButton<C> {
                         .flex()
                         .items_center()
                         .h_full()
-                        .rounded(px(theme.radii.control))
+                        .rounded(scale.px(theme.radii.control))
+                        .rounded_smoothing_ios()
                         .bg(theme.disabled_color_if(disabled, theme.colors.surface.raised))
                         .overflow_hidden()
                         .child(button),

@@ -2,8 +2,11 @@
 
 mod action_button;
 mod avatar;
+mod badge;
+mod banner;
 mod bottom_bar;
 mod button;
+mod checkbox;
 mod containers;
 mod context_menu;
 mod diff_stat;
@@ -23,7 +26,9 @@ mod segmented_control;
 mod settings_rows;
 mod shortcut_keys;
 mod skeleton;
+mod sliding_indicator;
 mod split_button;
+mod split_pane;
 mod tab;
 mod tab_bar;
 mod text_fade;
@@ -37,17 +42,26 @@ pub use crate::interaction::{
 };
 pub use action_button::{ActionAvailability, ActionButton, ActionButtonStyle, ActionRun};
 pub use avatar::{
-    AVATAR_DIAMETER_PX, AVATAR_FONT_PX, author_avatar, author_avatar_sized, author_color,
-    author_initials, initials_paint_origin_y,
+    AVATAR_DIAMETER_PX, AVATAR_FONT_PX, author_avatar, author_avatar_sized,
+    author_avatar_with_image, author_color, author_initials, initials_paint_origin_y,
 };
+#[cfg(test)]
+pub(crate) use badge::resolve_badge_colors;
+pub use badge::{Badge, BadgeTone, MonoChip};
+#[cfg(test)]
+pub(crate) use banner::resolve_banner_tone_colors;
+pub use banner::{Banner, BannerTone};
 pub use bottom_bar::{BarButton, bottom_bar, nav_arrow_button};
+#[cfg(test)]
+pub(crate) use button::accent_button_fills;
 pub use button::{Button, ButtonSlot, ButtonStyle, inline_icon_button};
-pub use containers::{
-    ScrollContainer, content_header_bar, empty_state, empty_state_message, progress_bar,
-    progress_bar_border_color, progress_bar_track_color, split_columns_header,
-};
+pub use checkbox::Checkbox;
 #[cfg(any(test, feature = "test-support"))]
-pub use containers::{panel, pill};
+pub use containers::panel;
+pub use containers::{
+    EmptyState, ScrollContainer, content_header_bar, empty_state, empty_state_message, pill,
+    progress_bar, progress_bar_border_color, progress_bar_track_color, split_columns_header,
+};
 pub use context_menu::{
     ContextMenuEntry, ContextMenuIconSlot, ContextMenuText, ContextMenuTone,
     MENU_SCROLL_ARROW_HEIGHT_PX, MenuScrollDirection, context_menu, context_menu_description,
@@ -63,7 +77,7 @@ pub use list_layout::{ListLayout, list_layout_button};
 pub use modal::{modal_scrim, modal_surface, popover_surface};
 #[cfg(test)]
 pub(crate) use modal::{modal_scrim_background, modal_surface_background};
-pub use navigation::{BarTab, selectable_field};
+pub use navigation::{BarTab, BarTabStrip, selectable_field};
 pub use painted_when::{PaintedWhen, painted_when};
 pub use panel_header::{PanelHeader, PanelHeaderMeasure};
 pub use panel_tab::{on_nested_control_click, panel_tab, panel_tab_close, panel_tab_text_color};
@@ -102,8 +116,9 @@ pub use shortcut_keys::{
     Shortcut, alt_shortcut, keystrokes_display, keystrokes_label_for, ordered_shortcut_label,
     secondary_shortcut, shortcut_keys, shortcut_keys_compact,
 };
-pub use skeleton::skeleton;
+pub use skeleton::{skeleton, skeleton_shimmer};
 pub use split_button::{SplitButton, SplitButtonStyle, filled_action_frame};
+pub use split_pane::SplitDivider;
 pub use tab::Tab;
 pub use tab_bar::{TabBar, TabBarScroll};
 pub use text_fade::{FadingText, trailing_fade};

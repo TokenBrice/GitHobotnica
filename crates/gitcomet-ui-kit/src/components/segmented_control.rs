@@ -14,6 +14,7 @@ use std::rc::Rc;
 mod layout;
 
 const TRACK_INSET_PX: f32 = 2.0;
+const TRACK_BORDER_PX: f32 = 1.0;
 const SEGMENT_GAP_PX: f32 = 2.0;
 const LABEL_GAP_PX: f32 = 5.0;
 const SEGMENT_PADDING_PX: f32 = 8.0;
@@ -97,6 +98,7 @@ struct SegmentMeasure {
 impl SegmentedMeasure {
     fn track_spacing(&self) -> gpui::Pixels {
         self.scale.px(TRACK_INSET_PX) * 2.0
+            + px(TRACK_BORDER_PX) * 2.0
             + self.scale.px(SEGMENT_GAP_PX) * self.segments.len().saturating_sub(1) as f32
     }
 
@@ -266,12 +268,12 @@ impl SegmentedControl {
         callbacks: Vec<Activation>,
         allocation: Option<Vec<layout::SegmentLayout>>,
     ) -> Stateful<Div> {
-        let raised = if theme.is_dark {
-            theme.colors.surface.raised
-        } else {
-            theme.colors.surface.canvas
-        };
+        let raised = theme.colors.surface.raised;
+        let well_bg =
+            crate::theme::with_alpha(gpui::rgb(0x000000), if theme.is_dark { 0.22 } else { 0.06 });
         let track_id = self.id.clone();
+        let row_id = SharedString::from(format!("{}_segments", self.id));
+        let pill_radius = scale.px((theme.radii.row - TRACK_INSET_PX).max(2.0));
         let mut track = div()
             .id(self.id)
             .debug_selector(move || track_id.to_string())
@@ -280,15 +282,20 @@ impl SegmentedControl {
             .min_w(px(0.0))
             .h(super::control_height(scale))
             .p(scale.px(TRACK_INSET_PX))
-            .gap(scale.px(SEGMENT_GAP_PX))
-            .rounded(px(theme.radii.row))
-            .bg(theme.hover_overlay())
+            .border_1()
+            .border_color(theme.colors.stroke.hairline)
+            .rounded(scale.px(theme.radii.row))
+            .rounded_smoothing_ios()
+            .bg(well_bg)
             .when_some(self.font, |track, font| track.font(font));
         if let Some(layout) = &allocation {
             track = track.w(layout.iter().map(|s| s.width).sum::<gpui::Pixels>()
                 + scale.px(TRACK_INSET_PX) * 2.0
+                + px(TRACK_BORDER_PX) * 2.0
                 + scale.px(SEGMENT_GAP_PX) * layout.len().saturating_sub(1) as f32);
         }
+        let selected_index = self.segments.iter().position(|segment| segment.selected);
+        let mut segment_elements = Vec::with_capacity(self.segments.len());
         for (index, (segment, callback)) in self.segments.into_iter().zip(callbacks).enumerate() {
             let Segment {
                 id,
@@ -316,20 +323,17 @@ impl SegmentedControl {
                 .min_w(px(0.0))
                 .gap(scale.px(LABEL_GAP_PX))
                 .px(scale.px(SEGMENT_PADDING_PX))
-                .rounded(px(theme.radii.control))
+                .rounded(pill_radius)
+                .rounded_smoothing_ios()
                 .border_1()
-                .border_color(if selected {
-                    theme.colors.stroke.subtle
-                } else {
-                    gpui::rgba(0x00000000)
-                })
+                .border_color(gpui::rgba(0x00000000))
                 .text_size(theme.ui_text(FONT_SIZE_PX))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(text)
                 .control_interaction(
                     style,
                     InteractionState::default()
-                        .selected(selected, raised)
+                        .selected(selected, gpui::rgba(0x00000000))
                         .disabled(disabled),
                 )
                 .on_activate(
@@ -358,9 +362,28 @@ impl SegmentedControl {
             if let Some((label, shortcuts)) = tooltip {
                 button = button.gitcomet_tooltip_keyed(theme, label, shortcuts);
             }
-            track = track.child(button);
+            segment_elements.push(button.into_any_element());
         }
-        track
+        track.child(super::sliding_indicator::SlidingIndicatorRow::new(
+            row_id,
+            segment_elements,
+            selected_index,
+            scale.px(SEGMENT_GAP_PX),
+            true,
+            move |bounds| {
+                div()
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .rounded(pill_radius)
+                    .rounded_smoothing_ios()
+                    .bg(raised)
+                    .shadow(crate::elevation::elevation_shadows(
+                        theme,
+                        crate::elevation::ElevationLevel::Control,
+                    ))
+                    .into_any_element()
+            },
+        ))
     }
 }
 

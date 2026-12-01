@@ -273,6 +273,16 @@ pub trait WindowHostImpl {
     /// The window's theme; read it while rendering so views follow changes.
     fn theme(&self, cx: &App) -> AppTheme;
 
+    /// Returns a cached avatar image for `uri` if decoded, scheduling an
+    /// asynchronous fetch and window refresh when uncached.
+    fn avatar_image(
+        &self,
+        _uri: &str,
+        _cx: &App,
+    ) -> Option<Arc<gitcomet_ui_kit::gpui::RenderImage>> {
+        None
+    }
+
     /// Registers `observer`, returning its id. The host calls observers after
     /// state changes, at most once per update cycle however many changes
     /// land in it, and never polls while none are registered.
@@ -739,6 +749,16 @@ impl WindowHost {
     /// The window's theme, or its last one once the window has closed.
     pub fn theme(&self, cx: &App) -> AppTheme {
         self.0.theme(cx)
+    }
+
+    /// Returns a cached avatar image for `uri` if already decoded, queueing a
+    /// bounded asynchronous fetch and window refresh when uncached.
+    pub fn avatar_image(
+        &self,
+        uri: &str,
+        cx: &App,
+    ) -> Option<Arc<gitcomet_ui_kit::gpui::RenderImage>> {
+        self.0.avatar_image(uri, cx)
     }
 
     /// Fails with [`HostError::RepositoryClosed`] when `repository` no longer

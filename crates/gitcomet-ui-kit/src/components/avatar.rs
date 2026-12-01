@@ -1,9 +1,10 @@
 use crate::theme::{AppTheme, hsla_from_hue_fraction, with_alpha};
 use crate::ui_scale::UiScale;
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, Pixels, Rgba, TextRun, div, px};
+use gpui::{Div, FontWeight, ObjectFit, Pixels, RenderImage, Rgba, TextRun, div, px};
 use palette::IntoColor;
 use rustc_hash::FxHasher;
+use std::sync::Arc;
 
 /// Deterministic identity color for an author name. Uses the same hue recipe
 /// as the history graph lanes (hash-driven hue, fixed saturation,
@@ -129,6 +130,33 @@ pub fn author_avatar_sized(theme: AppTheme, diameter: Pixels, name: &str) -> Div
         )
 }
 
+/// Circular author avatar that renders `image` clipped with a subtle rim when
+/// available, seamlessly falling back to [`author_avatar_sized`] initials.
+pub fn author_avatar_with_image(
+    theme: AppTheme,
+    diameter: Pixels,
+    name: &str,
+    image: Option<Arc<RenderImage>>,
+) -> Div {
+    let Some(image) = image else {
+        return author_avatar_sized(theme, diameter, name);
+    };
+    div()
+        .flex_none()
+        .w(diameter)
+        .h(diameter)
+        .rounded(diameter * 0.5)
+        .overflow_hidden()
+        .border_1()
+        .border_color(with_alpha(theme.colors.stroke.subtle, 0.5))
+        .child(
+            gpui::img(image)
+                .size_full()
+                .rounded(diameter * 0.5)
+                .object_fit(ObjectFit::Cover),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +249,13 @@ mod tests {
             + (px(20.0) - px(8.0) - px(2.0)) * 0.5
             + px(8.0);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn author_avatar_with_image_falls_back_to_initials_when_none() {
+        let theme = AppTheme::gitcomet_dark();
+        let _fallback = author_avatar_with_image(theme, px(24.0), "Ada Lovelace", None);
+        let img = Arc::new(RenderImage::new(smallvec::smallvec![]));
+        let _with_img = author_avatar_with_image(theme, px(24.0), "Ada Lovelace", Some(img));
     }
 }

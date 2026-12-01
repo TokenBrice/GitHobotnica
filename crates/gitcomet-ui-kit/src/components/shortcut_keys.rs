@@ -14,6 +14,17 @@ const KEYCAP_COMFORTABLE_HEIGHT_PX: f32 = 24.0;
 pub fn shortcut_keys(label: &str, theme: AppTheme, scale: impl Into<UiScale>) -> Div {
     let scale = scale.into();
     let chip_height = scale.row_height(KEYCAP_HEIGHT_PX, KEYCAP_COMFORTABLE_HEIGHT_PX);
+    let lip_shadow = gpui::BoxShadow {
+        color: crate::theme::with_alpha(
+            theme.colors.shadow,
+            if theme.is_dark { 0.35 } else { 0.14 },
+        )
+        .into(),
+        offset: gpui::point(gpui::px(0.0), gpui::px(1.0)),
+        blur_radius: gpui::px(0.0),
+        spread_radius: gpui::px(0.0),
+        inset: false,
+    };
     keycaps(
         label,
         scale,
@@ -23,7 +34,9 @@ pub fn shortcut_keys(label: &str, theme: AppTheme, scale: impl Into<UiScale>) ->
             text: 12.0,
             line: 14.0,
             fg: theme.colors.foreground.secondary,
-            bg: theme.hover_overlay(),
+            bg: theme.colors.surface.raised,
+            border: Some(theme.colors.stroke.hairline),
+            shadow: Some(lip_shadow),
         },
     )
 }
@@ -53,6 +66,8 @@ pub(crate) fn compact_keycaps(label: &str, fg: Rgba, bg: Rgba, scale: UiScale) -
             line: 12.0,
             fg,
             bg,
+            border: None,
+            shadow: None,
         },
     )
 }
@@ -63,6 +78,8 @@ struct Keycap {
     line: f32,
     fg: Rgba,
     bg: Rgba,
+    border: Option<Rgba>,
+    shadow: Option<gpui::BoxShadow>,
 }
 
 fn keycaps(label: &str, scale: UiScale, chip_height: gpui::Pixels, style: Keycap) -> Div {
@@ -72,6 +89,8 @@ fn keycaps(label: &str, scale: UiScale, chip_height: gpui::Pixels, style: Keycap
         line,
         fg,
         bg,
+        border,
+        shadow,
     } = style;
     div()
         .debug_selector(|| "shortcut_keycaps".to_string())
@@ -80,6 +99,7 @@ fn keycaps(label: &str, scale: UiScale, chip_height: gpui::Pixels, style: Keycap
         .flex_shrink_0()
         .gap(scale.px(10.0))
         .children(keycap_chords(label).into_iter().map(move |chord| {
+            let shadow = shadow.clone();
             div()
                 .flex()
                 .items_center()
@@ -93,7 +113,10 @@ fn keycaps(label: &str, scale: UiScale, chip_height: gpui::Pixels, style: Keycap
                         .items_center()
                         .justify_center()
                         .rounded(scale.px(4.0))
+                        .rounded_smoothing_ios()
                         .bg(bg)
+                        .when_some(border, |chip, border| chip.border_1().border_color(border))
+                        .when_some(shadow.clone(), |chip, shadow| chip.shadow(vec![shadow]))
                         .font_family(crate::font_preferences::EDITOR_MONOSPACE_FONT_FAMILY)
                         .text_size(scale.ui_text(text))
                         .line_height(scale.px(line))

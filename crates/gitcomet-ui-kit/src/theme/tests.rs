@@ -2629,3 +2629,85 @@ fn frosted_modal_and_interstitial_surfaces_meet_wcag_aa_contrast_across_all_bund
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn accent_button_states_meet_wcag_aa_contrast_across_all_bundled_themes() {
+    let mut failures = Vec::new();
+    for (key, _) in bundled_theme_keys() {
+        let theme = AppTheme::from_key(&key).expect("bundled theme should load");
+        let (resting, hover, active) = crate::components::accent_button_fills(theme);
+        let text = theme.colors.accent.on_solid;
+        for (state, bg) in [("resting", resting), ("hover", hover), ("active", active)] {
+            let ratio = contrast_ratio(text, bg);
+            if ratio < 4.5 {
+                failures.push(format!(
+                    "{key} ButtonStyle::Accent {state}: {ratio:.2} < 4.50"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn badge_and_banner_tones_meet_wcag_aa_contrast_across_all_bundled_themes() {
+    use crate::components::{
+        BadgeTone, BannerTone, resolve_badge_colors, resolve_banner_tone_colors,
+    };
+
+    let mut failures = Vec::new();
+    for (key, _) in bundled_theme_keys() {
+        let theme = AppTheme::from_key(&key).expect("bundled theme should load");
+        let surfaces = [
+            ("canvas", theme.colors.surface.canvas),
+            ("chrome", theme.colors.surface.chrome),
+            ("panel", theme.colors.surface.panel),
+            ("raised", theme.colors.surface.raised),
+        ];
+
+        for tone in [
+            BadgeTone::Neutral,
+            BadgeTone::Accent,
+            BadgeTone::Info,
+            BadgeTone::Success,
+            BadgeTone::Warning,
+            BadgeTone::Danger,
+        ] {
+            let colors = resolve_badge_colors(theme, tone);
+            for (surface_name, surface) in surfaces {
+                let effective_bg = composite_over(surface, colors.background);
+                let ratio = contrast_ratio(colors.foreground, effective_bg);
+                if ratio < 4.5 {
+                    failures.push(format!(
+                        "{key} Badge::{tone:?}@{surface_name}: {ratio:.2} < 4.50"
+                    ));
+                }
+            }
+        }
+
+        for tone in [
+            BannerTone::Info,
+            BannerTone::Success,
+            BannerTone::Warning,
+            BannerTone::Danger,
+        ] {
+            let colors = resolve_banner_tone_colors(theme, tone);
+            for (surface_name, surface) in surfaces {
+                let effective_bg = composite_over(surface, colors.background);
+                let text_ratio = contrast_ratio(colors.text, effective_bg);
+                if text_ratio < 4.5 {
+                    failures.push(format!(
+                        "{key} Banner::{tone:?} text@{surface_name}: {text_ratio:.2} < 4.50"
+                    ));
+                }
+                let accent_ratio = contrast_ratio(colors.accent, effective_bg);
+                if accent_ratio < 4.5 {
+                    failures.push(format!(
+                        "{key} Banner::{tone:?} accent@{surface_name}: {accent_ratio:.2} < 4.50"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

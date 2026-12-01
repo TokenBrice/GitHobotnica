@@ -2,14 +2,20 @@ use crate::theme::AppTheme;
 use gpui::prelude::*;
 use gpui::{
     Bounds, CursorStyle, DispatchPhase, ElementId, FocusHandle, Hitbox, HitboxBehavior, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, ScrollHandle,
-    UniformListScrollHandle, canvas, div, point, px, size,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
+    ScrollHandle, UniformListScrollHandle, canvas, div, point, px, size,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCROLLBAR_GUTTER_PX: f32 = 16.0;
-const SCROLLBAR_THUMB_THICKNESS_PX: f32 = 6.0;
+const SCROLLBAR_THUMB_THICKNESS_PX: f32 = 5.0;
+const SCROLLBAR_THUMB_HOVER_THICKNESS_PX: f32 = 8.0;
+const SCROLLBAR_FADE_IN_DURATION: Duration = Duration::from_millis(180);
+const SCROLLBAR_IDLE_HIDE_DELAY: Duration = Duration::from_millis(800);
+const SCROLLBAR_FADE_OUT_DURATION: Duration = Duration::from_millis(320);
+const SCROLLBAR_HOVER_EXPAND_DURATION: Duration = Duration::from_millis(120);
+const MARKER_RESTING_OPACITY: f32 = 0.38;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScrollbarMarkerKind {
@@ -190,6 +196,7 @@ pub struct Scrollbar {
 
 struct ScrollbarInteractionState {
     drag_offset: Option<Pixels>,
+    pointer_exited: bool,
     showing: bool,
     hide_task: Option<gpui::Task<()>>,
     last_scroll: Pixels,
@@ -197,18 +204,127 @@ struct ScrollbarInteractionState {
     /// Some GPUI scroll surfaces report positive offsets while others report negative offsets.
     /// Track the observed sign so the thumb moves/drag-scrolls in the correct direction.
     offset_sign: i8,
+    opacity_initialized: bool,
+    opacity: f32,
+    opacity_from: f32,
+    opacity_target: f32,
+    opacity_started: Option<Instant>,
+    opacity_duration: Duration,
+    hover_progress: f32,
+    hover_from: f32,
+    hover_target: f32,
+    hover_started: Option<Instant>,
 }
 
 impl Default for ScrollbarInteractionState {
     fn default() -> Self {
         Self {
             drag_offset: None,
+            pointer_exited: false,
             showing: false,
             hide_task: None,
             last_scroll: px(0.0),
             thumb_visible: false,
             offset_sign: -1,
+            opacity_initialized: false,
+            opacity: 0.0,
+            opacity_from: 0.0,
+            opacity_target: 0.0,
+            opacity_started: None,
+            opacity_duration: SCROLLBAR_FADE_IN_DURATION,
+            hover_progress: 0.0,
+            hover_from: 0.0,
+            hover_target: 0.0,
+            hover_started: None,
         }
+    }
+}
+
+impl ScrollbarInteractionState {
+    fn step_visuals(
+        &mut self,
+        target_opacity: f32,
+        target_hover: f32,
+        now: Instant,
+        animate: bool,
+    ) -> (f32, f32, bool) {
+        if !self.opacity_initialized {
+            self.opacity_initialized = true;
+            self.opacity = target_opacity;
+            self.opacity_from = target_opacity;
+            self.opacity_target = target_opacity;
+            self.opacity_started = None;
+            self.hover_progress = target_hover;
+            self.hover_from = target_hover;
+            self.hover_target = target_hover;
+            self.hover_started = None;
+            return (self.opacity, self.hover_progress, false);
+        }
+
+        if !animate {
+            self.opacity = target_opacity;
+            self.opacity_from = target_opacity;
+            self.opacity_target = target_opacity;
+            self.opacity_started = None;
+            self.hover_progress = target_hover;
+            self.hover_from = target_hover;
+            self.hover_target = target_hover;
+            self.hover_started = None;
+            return (self.opacity, self.hover_progress, false);
+        }
+
+        let mut needs_frame = false;
+
+        if (self.opacity_target - target_opacity).abs() > 1e-4 {
+            self.opacity_from = self.opacity;
+            self.opacity_target = target_opacity;
+            self.opacity_started = Some(now);
+            self.opacity_duration = if target_opacity > self.opacity {
+                SCROLLBAR_FADE_IN_DURATION
+            } else {
+                SCROLLBAR_FADE_OUT_DURATION
+            };
+        }
+        if let Some(started) = self.opacity_started {
+            let duration = self.opacity_duration.as_secs_f32();
+            let t = if duration > 0.0 {
+                (now.saturating_duration_since(started).as_secs_f32() / duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let eased = crate::motion::ease_out_cubic(t);
+            self.opacity = self.opacity_from + (self.opacity_target - self.opacity_from) * eased;
+            if t >= 1.0 {
+                self.opacity = self.opacity_target;
+                self.opacity_started = None;
+            } else {
+                needs_frame = true;
+            }
+        }
+
+        if (self.hover_target - target_hover).abs() > 1e-4 {
+            self.hover_from = self.hover_progress;
+            self.hover_target = target_hover;
+            self.hover_started = Some(now);
+        }
+        if let Some(started) = self.hover_started {
+            let duration = SCROLLBAR_HOVER_EXPAND_DURATION.as_secs_f32();
+            let t = if duration > 0.0 {
+                (now.saturating_duration_since(started).as_secs_f32() / duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let eased = crate::motion::ease_out_cubic(t);
+            self.hover_progress = self.hover_from + (self.hover_target - self.hover_from) * eased;
+            if t >= 1.0 {
+                self.hover_progress = self.hover_target;
+                self.hover_started = None;
+            } else {
+                needs_frame = true;
+            }
+        }
+
+        (self.opacity, self.hover_progress, needs_frame)
     }
 }
 
@@ -451,12 +567,21 @@ impl Scrollbar {
                     }
                 }
 
-                let hovered = prepaint.cursor_hitbox.is_hovered(window);
+                let hovered = !interaction.read(cx).pointer_exited
+                    && prepaint.cursor_hitbox.is_hovered(window);
                 let is_dragging = interaction.read(cx).drag_offset.is_some();
 
                 let scroll = prepaint.scroll;
-                let show = if always_visible {
-                    true
+                let has_markers = !markers.is_empty();
+                let resting_opacity = if always_visible {
+                    1.0
+                } else if has_markers {
+                    MARKER_RESTING_OPACITY
+                } else {
+                    0.0
+                };
+                let target_opacity = if always_visible {
+                    1.0
                 } else {
                     let scrolled = interaction.read(cx).last_scroll != scroll;
                     if scrolled {
@@ -467,9 +592,9 @@ impl Scrollbar {
                         });
                     }
 
-                    // Auto-hide: show on hover/drag, then hide after a delay.
+                    // Auto-hide: reveal on scroll/hover/drag, then fade after idle delay.
                     let state = interaction.read(cx);
-                    let show = hovered || is_dragging || state.showing;
+                    let revealed = hovered || is_dragging || state.showing;
                     let should_schedule_hide =
                         !hovered && !is_dragging && state.showing && state.hide_task.is_none();
                     let _ = state;
@@ -484,7 +609,7 @@ impl Scrollbar {
                             state.hide_task.take();
                             // App executor, not `smol::Timer`: that one fires on
                             // the async-io thread and aborts gpui tests.
-                            let delay = cx.background_executor().timer(Duration::from_millis(1000));
+                            let delay = cx.background_executor().timer(SCROLLBAR_IDLE_HIDE_DELAY);
                             let task = cx.spawn(
                                 async move |state: gpui::WeakEntity<ScrollbarInteractionState>,
                                             cx: &mut gpui::AsyncApp| {
@@ -502,21 +627,53 @@ impl Scrollbar {
                         });
                     }
 
-                    show
+                    if revealed { 1.0 } else { resting_opacity }
                 };
-                let thumb_color = if is_dragging {
+
+                let target_hover = if hovered || is_dragging { 1.0 } else { 0.0 };
+                let now = cx.background_executor().now();
+                let animate = crate::motion::is_enabled(cx);
+                let (opacity, hover_progress, needs_frame) = interaction
+                    .update(cx, |state, _cx| {
+                        state.step_visuals(target_opacity, target_hover, now, animate)
+                    });
+                if needs_frame {
+                    window.request_animation_frame();
+                }
+
+                let mut thumb_color = if is_dragging {
                     theme.colors.accent.foreground
                 } else if hovered {
                     theme.colors.scrollbar.thumb_hover
                 } else {
                     theme.colors.scrollbar.thumb
                 };
+                thumb_color.alpha *= opacity;
 
-                if show {
+                if opacity > 0.005 {
+                    let thickness = px(SCROLLBAR_THUMB_THICKNESS_PX
+                        + (SCROLLBAR_THUMB_HOVER_THICKNESS_PX - SCROLLBAR_THUMB_THICKNESS_PX)
+                            * hover_progress);
+                    let painted_thumb_bounds = match axis {
+                        ScrollbarAxis::Vertical => Bounds::new(
+                            point(
+                                bounds.right() - margin - thickness,
+                                prepaint.thumb_bounds.origin.y,
+                            ),
+                            size(thickness, prepaint.thumb_bounds.size.height),
+                        ),
+                        ScrollbarAxis::Horizontal => Bounds::new(
+                            point(
+                                prepaint.thumb_bounds.origin.x,
+                                bounds.bottom() - margin - thickness,
+                            ),
+                            size(prepaint.thumb_bounds.size.width, thickness),
+                        ),
+                    };
                     window.paint_quad(
-                        PaintQuad::new(prepaint.thumb_bounds)
+                        PaintQuad::new(painted_thumb_bounds)
                             .background(thumb_color)
-                            .corner_radii(px(SCROLLBAR_THUMB_THICKNESS_PX / 2.0)),
+                            .corner_radii(thickness / 2.0),
                     );
                 }
 
@@ -655,6 +812,35 @@ impl Scrollbar {
                         driver.interaction_changed(cx);
                         cx.notify(view);
                         cx.stop_propagation();
+                    }
+                });
+
+                let cursor_hitbox = prepaint.cursor_hitbox.clone();
+                let hover_move_interaction = interaction.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture
+                        || hover_move_interaction.read(cx).drag_offset.is_some()
+                    {
+                        return;
+                    }
+                    if hover_move_interaction.read(cx).pointer_exited {
+                        hover_move_interaction.update(cx, |state, _| state.pointer_exited = false);
+                    }
+                    if cursor_hitbox.is_hovered(window) != hovered {
+                        cx.notify(view);
+                    }
+                });
+
+                let hover_exit_interaction = interaction.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if !hover_exit_interaction.read(cx).pointer_exited {
+                        hover_exit_interaction.update(cx, |state, _| state.pointer_exited = true);
+                    }
+                    if hovered {
+                        cx.notify(view);
                     }
                 });
             },
@@ -940,6 +1126,219 @@ mod tests {
         assert_eq!(
             expanded_thumb_hit_bounds(gutter_bounds, thumb_bounds, ScrollbarAxis::Vertical),
             Bounds::new(point(px(100.0), px(40.0)), size(px(16.0), px(24.0)))
+        );
+    }
+
+    #[test]
+    fn scrollbar_visual_transitions_fade_expand_and_settle_to_zero_frames() {
+        let mut state = ScrollbarInteractionState::default();
+        let t0 = Instant::now();
+
+        // First paint initializes settled at resting opacity (0.0 for plain auto-hide).
+        let (opacity, hover, needs_frame) = state.step_visuals(0.0, 0.0, t0, true);
+        assert_eq!((opacity, hover, needs_frame), (0.0, 0.0, false));
+
+        // Revealing + hovering starts smooth transitions and requests frames.
+        let (opacity, hover, needs_frame) =
+            state.step_visuals(1.0, 1.0, t0 + Duration::from_millis(10), true);
+        assert!(needs_frame);
+        assert_eq!(opacity, 0.0);
+        assert_eq!(hover, 0.0);
+
+        let (mid_opacity, mid_hover, needs_frame) =
+            state.step_visuals(1.0, 1.0, t0 + Duration::from_millis(70), true);
+        assert!(needs_frame);
+        assert!(mid_opacity > 0.0 && mid_opacity < 1.0, "{mid_opacity}");
+        assert!(mid_hover > 0.0 && mid_hover < 1.0, "{mid_hover}");
+
+        // Settled once both durations complete: stops requesting frames.
+        let (opacity, hover, needs_frame) =
+            state.step_visuals(1.0, 1.0, t0 + Duration::from_millis(300), true);
+        assert_eq!((opacity, hover, needs_frame), (1.0, 1.0, false));
+
+        // Fading out toward marker resting opacity (0.38) stops at 0.38 with zero frames.
+        let (_, _, needs_frame) = state.step_visuals(
+            MARKER_RESTING_OPACITY,
+            0.0,
+            t0 + Duration::from_millis(310),
+            true,
+        );
+        assert!(needs_frame);
+        let (opacity, hover, needs_frame) = state.step_visuals(
+            MARKER_RESTING_OPACITY,
+            0.0,
+            t0 + Duration::from_millis(700),
+            true,
+        );
+        assert!((opacity - MARKER_RESTING_OPACITY).abs() < 1e-4);
+        assert_eq!((hover, needs_frame), (0.0, false));
+
+        // Reduced motion / deterministic mode snaps immediately with zero frames.
+        let (opacity, hover, needs_frame) =
+            state.step_visuals(1.0, 1.0, t0 + Duration::from_millis(710), false);
+        assert_eq!((opacity, hover, needs_frame), (1.0, 1.0, false));
+    }
+
+    struct FixedDriver {
+        max_offset: Pixels,
+    }
+
+    impl ScrollbarDriver for FixedDriver {
+        fn max_offset(&self, axis: ScrollbarAxis) -> Pixels {
+            match axis {
+                ScrollbarAxis::Vertical => self.max_offset,
+                ScrollbarAxis::Horizontal => px(0.0),
+            }
+        }
+
+        fn raw_offset(&self, _axis: ScrollbarAxis) -> Pixels {
+            px(0.0)
+        }
+
+        fn set_axis_offset(&self, _axis: ScrollbarAxis, _offset: Pixels) {}
+    }
+
+    struct AutoHideScrollbarView {
+        theme: AppTheme,
+        renders: usize,
+    }
+
+    impl gpui::Render for AutoHideScrollbarView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.renders += 1;
+            div().relative().w(px(200.0)).h(px(200.0)).child(
+                Scrollbar::new(
+                    "auto_hide_test_bar",
+                    FixedDriver {
+                        max_offset: px(600.0),
+                    },
+                )
+                .auto_hide()
+                .debug_selector("auto_hide_test_bar")
+                .render(self.theme),
+            )
+        }
+    }
+
+    fn painted_thumb_widths(cx: &mut gpui::VisualTestContext, selector: &'static str) -> Vec<f32> {
+        let bounds = cx.debug_bounds(selector).expect("scrollbar must be drawn");
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.bounds.origin.x.0 >= f32::from(bounds.origin.x) * scale - 1.0
+                        && quad.bounds.origin.x.0
+                            <= f32::from(bounds.origin.x + bounds.size.width) * scale + 1.0
+                        && quad.bounds.origin.y.0 >= f32::from(bounds.origin.y) * scale - 1.0
+                        && quad.bounds.origin.y.0
+                            <= f32::from(bounds.origin.y + bounds.size.height) * scale + 1.0
+                })
+                .map(|quad| quad.bounds.size.width.0 / scale)
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn auto_hide_scrollbar_reveals_and_expands_on_hover_then_shrinks_and_fades_on_leave(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| AutoHideScrollbarView {
+            theme: AppTheme::gitcomet_dark(),
+            renders: 0,
+        });
+        crate::test_support::redraw(cx);
+
+        let bar_bounds = cx
+            .debug_bounds("auto_hide_test_bar")
+            .expect("auto-hide scrollbar must have layout bounds");
+        // Starts faded out with no painted thumb quad.
+        assert!(
+            painted_thumb_widths(cx, "auto_hide_test_bar").is_empty(),
+            "plain auto-hide scrollbar should start invisible"
+        );
+
+        // Hovering onto the faded-out gutter notifies the view, reveals and expands to 8px.
+        let renders_before_enter = cx.update(|_, app| view.read(app).renders);
+        cx.simulate_mouse_move(bar_bounds.center(), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        crate::test_support::redraw(cx);
+        let renders_after_enter = cx.update(|_, app| view.read(app).renders);
+        assert!(
+            renders_after_enter > renders_before_enter,
+            "hovering onto auto-hide scrollbar must notify its view"
+        );
+        let widths = painted_thumb_widths(cx, "auto_hide_test_bar");
+        assert_eq!(widths.len(), 1, "expected painted thumb quad: {widths:?}");
+        assert!(
+            (widths[0] - SCROLLBAR_THUMB_HOVER_THICKNESS_PX).abs() < 0.25,
+            "hovered thumb should expand to {SCROLLBAR_THUMB_HOVER_THICKNESS_PX}px, got {}",
+            widths[0]
+        );
+
+        // Moving off the gutter notifies the view, shrinks back to 5px, and schedules hide_task.
+        let renders_before_leave = cx.update(|_, app| view.read(app).renders);
+        cx.simulate_mouse_move(point(px(10.0), px(10.0)), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        crate::test_support::redraw(cx);
+        let renders_after_leave = cx.update(|_, app| view.read(app).renders);
+        assert!(
+            renders_after_leave > renders_before_leave,
+            "leaving auto-hide scrollbar must notify its view"
+        );
+        let widths = painted_thumb_widths(cx, "auto_hide_test_bar");
+        assert_eq!(
+            widths.len(),
+            1,
+            "thumb should remain visible before idle timeout"
+        );
+        assert!(
+            (widths[0] - SCROLLBAR_THUMB_THICKNESS_PX).abs() < 0.25,
+            "unhovered thumb should shrink to {SCROLLBAR_THUMB_THICKNESS_PX}px, got {}",
+            widths[0]
+        );
+
+        // After the idle hide delay elapses, the thumb fades out completely.
+        cx.executor()
+            .advance_clock(SCROLLBAR_IDLE_HIDE_DELAY + Duration::from_millis(50));
+        cx.run_until_parked();
+        crate::test_support::redraw(cx);
+        assert!(
+            painted_thumb_widths(cx, "auto_hide_test_bar").is_empty(),
+            "auto-hide scrollbar should fade out after idle hide delay"
+        );
+
+        // Hovering again and exiting the window also shrinks and schedules fade-out cleanly.
+        cx.simulate_mouse_move(bar_bounds.center(), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        crate::test_support::redraw(cx);
+        assert_eq!(painted_thumb_widths(cx, "auto_hide_test_bar").len(), 1);
+
+        let renders_before_exit = cx.update(|_, app| view.read(app).renders);
+        cx.simulate_event(MouseExitEvent {
+            position: bar_bounds.center(),
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        });
+        cx.run_until_parked();
+        crate::test_support::redraw(cx);
+        let renders_after_exit = cx.update(|_, app| view.read(app).renders);
+        assert!(
+            renders_after_exit > renders_before_exit,
+            "MouseExitEvent while hovered must notify the scrollbar's view"
+        );
+        cx.executor()
+            .advance_clock(SCROLLBAR_IDLE_HIDE_DELAY + Duration::from_millis(50));
+        cx.run_until_parked();
+        crate::test_support::redraw(cx);
+        assert!(
+            painted_thumb_widths(cx, "auto_hide_test_bar").is_empty(),
+            "auto-hide scrollbar should fade out after MouseExitEvent"
         );
     }
 }

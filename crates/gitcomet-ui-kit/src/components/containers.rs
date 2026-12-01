@@ -78,7 +78,6 @@ pub fn panel(
         )
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub fn pill(theme: AppTheme, label: impl Into<SharedString>, bg: gpui::Rgba) -> Div {
     div()
         .px_2()
@@ -134,6 +133,127 @@ pub fn empty_state(
                 .text_color(theme.colors.foreground.secondary)
                 .child(message.into()),
         )
+}
+
+/// Structured empty state supporting an optional icon, subtitle, shortcut
+/// keycap hints, and primary CTA action slot.
+pub struct EmptyState {
+    theme: AppTheme,
+    title: SharedString,
+    icon: Option<SharedString>,
+    subtitle: Option<SharedString>,
+    shortcuts: Vec<(SharedString, SharedString)>,
+    action: Option<AnyElement>,
+}
+
+impl EmptyState {
+    pub fn new(theme: AppTheme, title: impl Into<SharedString>) -> Self {
+        Self {
+            theme,
+            title: title.into(),
+            icon: None,
+            subtitle: None,
+            shortcuts: Vec::new(),
+            action: None,
+        }
+    }
+
+    pub fn icon(mut self, path: impl Into<SharedString>) -> Self {
+        self.icon = Some(path.into());
+        self
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// Shortcut hint pairs of `(key_label, description)`.
+    pub fn shortcuts(mut self, shortcuts: Vec<(SharedString, SharedString)>) -> Self {
+        self.shortcuts = shortcuts;
+        self
+    }
+
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
+        self
+    }
+
+    pub fn render(self, scale: impl Into<crate::ui_scale::UiScale>) -> Div {
+        let scale = scale.into().with_appearance(self.theme.metrics);
+        let theme = self.theme;
+        let shortcuts_row = (!self.shortcuts.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(scale.px(12.0))
+                .pt(scale.px(4.0))
+                .children(self.shortcuts.into_iter().map(|(keys, desc)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(scale.px(6.0))
+                        .child(super::shortcut_keys(&keys, theme, scale))
+                        .child(
+                            div()
+                                .text_size(scale.ui_text(12.0))
+                                .text_color(theme.colors.foreground.secondary)
+                                .child(desc),
+                        )
+                }))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(scale.px(8.0))
+            .px(scale.px(16.0))
+            .py(scale.px(24.0))
+            .when_some(self.icon, |el, icon| {
+                el.child(
+                    div()
+                        .size(scale.px(36.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(scale.px(theme.radii.panel))
+                        .rounded_smoothing_ios()
+                        .bg(crate::theme::with_alpha(
+                            theme.colors.foreground.secondary,
+                            if theme.is_dark { 0.10 } else { 0.08 },
+                        ))
+                        .child(crate::icons::svg_icon(
+                            icon,
+                            theme.colors.foreground.secondary,
+                            scale.px(18.0),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .text_size(scale.ui_text(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.colors.foreground.primary)
+                    .child(self.title),
+            )
+            .when_some(self.subtitle, |el, subtitle| {
+                el.child(
+                    div()
+                        .max_w(scale.px(360.0))
+                        .text_size(scale.ui_text(13.0))
+                        .text_color(theme.colors.foreground.secondary)
+                        .child(subtitle),
+                )
+            })
+            .children(shortcuts_row)
+            .when_some(self.action, |el, action| {
+                el.child(div().pt(scale.px(6.0)).child(action))
+            })
+    }
 }
 
 /// A vertically scrolling area paired with its overlay scrollbar: the wheel is
@@ -197,7 +317,11 @@ impl ScrollContainer {
             .w_full()
             .min_w(px(0.0))
             .child(crate::restrict_scroll_to_vertical_axis(surface).child(child))
-            .child(super::Scrollbar::new(self.scrollbar_id, self.scroll).render(theme));
+            .child(
+                super::Scrollbar::new(self.scrollbar_id, self.scroll)
+                    .auto_hide()
+                    .render(theme),
+            );
 
         match self.container_id {
             Some(id) => container.id(id).into_any_element(),
@@ -350,5 +474,18 @@ mod progress_bar_tests {
         assert!((95.0..=103.0).contains(&widths[1]), "{widths:?}");
         assert!((195.0..=200.0).contains(&widths[2]), "{widths:?}");
         assert_eq!(widths[3], 0.0, "{widths:?}");
+    }
+
+    #[test]
+    fn empty_state_builder_accepts_icon_subtitle_shortcuts_and_action() {
+        let theme = AppTheme::gitcomet_dark();
+        let scale = crate::ui_scale::UiScale::from_percent(100);
+        let _ = EmptyState::new(theme, "No pull requests")
+            .icon("icons/git_merge.svg")
+            .subtitle("Create one from your current branch.")
+            .shortcuts(vec![("Ctrl+K".into(), "Search".into())])
+            .action(div().child("New pull request"))
+            .render(scale);
+        let _ = empty_state(theme, "Empty", "Nothing here");
     }
 }

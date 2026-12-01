@@ -1,8 +1,10 @@
 use crate::ui_scale::UiScale;
 
-pub const CONTROL_HEIGHT_PX: f32 = 22.0;
+pub const CONTROL_HEIGHT_PX: f32 = 24.0;
+pub const CONTROL_HEIGHT_COMFORTABLE_PX: f32 = 28.0;
 /// Medium control height
 pub const CONTROL_HEIGHT_MD_PX: f32 = 28.0;
+pub const CONTROL_HEIGHT_MD_COMFORTABLE_PX: f32 = 32.0;
 
 /// Default horizontal padding for text buttons.
 pub const CONTROL_PAD_X_PX: f32 = 10.0;
@@ -33,11 +35,15 @@ pub const REMOVE_BUTTON_SIZE_PX: f32 = 18.0;
 pub const REMOVE_BUTTON_ICON_SIZE_PX: f32 = 12.0;
 
 pub fn control_height(scale: impl Into<UiScale>) -> gpui::Pixels {
-    scale.into().row_height(CONTROL_HEIGHT_PX, 32.0)
+    scale
+        .into()
+        .row_height(CONTROL_HEIGHT_PX, CONTROL_HEIGHT_COMFORTABLE_PX)
 }
 
 pub fn control_height_md(scale: impl Into<UiScale>) -> gpui::Pixels {
-    scale.into().row_height(CONTROL_HEIGHT_MD_PX, 32.0)
+    scale
+        .into()
+        .row_height(CONTROL_HEIGHT_MD_PX, CONTROL_HEIGHT_MD_COMFORTABLE_PX)
 }
 
 /// Height of a content header bar: the tallest control it holds plus equal
@@ -50,7 +56,7 @@ pub fn content_header_height(scale: impl Into<UiScale>) -> gpui::Pixels {
 /// Height for a control nested inside a list row or a tab: shorter than a
 /// standalone one, so the row stays visible around it.
 pub const IN_ROW_CONTROL_HEIGHT_PX: f32 = 20.0;
-pub const IN_ROW_CONTROL_COMFORTABLE_HEIGHT_PX: f32 = 26.0;
+pub const IN_ROW_CONTROL_COMFORTABLE_HEIGHT_PX: f32 = 24.0;
 
 pub fn in_row_control_height(scale: impl Into<UiScale>) -> gpui::Pixels {
     scale.into().row_height(
@@ -154,5 +160,18 @@ mod tests {
                 "{name} must grow at every density step, got {sizes:?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_and_comfortable_preserve_distinct_control_height_hierarchy() {
+        let compact = scale(UiDensity::Compact);
+        let comfortable = scale(UiDensity::Comfortable);
+        let spacious = scale(UiDensity::Spacious);
+
+        assert_eq!(control_height(compact), gpui::px(24.0));
+        assert_eq!(control_height_md(compact), gpui::px(28.0));
+        assert_eq!(control_height(comfortable), gpui::px(28.0));
+        assert_eq!(control_height_md(comfortable), gpui::px(32.0));
+        assert!(control_height_md(spacious) > control_height(spacious));
     }
 }

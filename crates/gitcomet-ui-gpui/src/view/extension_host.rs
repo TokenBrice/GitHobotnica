@@ -522,6 +522,7 @@ impl HostWindow {
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
                 view.update(cx, |root, cx| {
+                    let prior_focus = window.focused(cx);
                     root.open_extension_dialog_with_footer(
                         dialog_id,
                         title,
@@ -530,10 +531,16 @@ impl HostWindow {
                         window,
                         cx,
                     );
+                    let dialog_focus = window
+                        .focused(cx)
+                        .filter(|focus| prior_focus.as_ref() != Some(focus));
                     if let Some(anchor) = anchor {
                         root.popover_host.update(cx, |host, cx| {
                             host.reanchor_hosted(dialog_id, anchor, window, cx)
                         });
+                        if let Some(focus) = dialog_focus {
+                            window.focus(&focus, cx);
+                        }
                     }
                 });
             });
@@ -728,6 +735,13 @@ impl WindowHostImpl for HostWindow {
 
     fn theme(&self, _cx: &App) -> AppTheme {
         self.theme.get()
+    }
+
+    fn avatar_image(&self, uri: &str, cx: &App) -> Option<Arc<gpui::RenderImage>> {
+        if uri.is_empty() {
+            return None;
+        }
+        crate::avatar_cache::image_ref(&SharedString::from(uri.to_owned()), cx)
     }
 
     fn observe_state(&self, observer: StateObserver) -> Result<u64, HostError> {
@@ -2110,7 +2124,11 @@ impl GitCometView {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        let prior_focus = window.focused(cx);
         let content = content(window, cx);
+        let content_focus = window
+            .focused(cx)
+            .filter(|focus| prior_focus.as_ref() != Some(focus));
         self.popover_host.update(cx, |host, cx| {
             host.open_extension_dialog_with_footer(
                 dialog_id,
@@ -2121,6 +2139,9 @@ impl GitCometView {
                 cx,
             );
         });
+        if let Some(focus) = content_focus {
+            window.focus(&focus, cx);
+        }
     }
 
     pub(in crate::view) fn close_extension_dialog(

@@ -2,9 +2,10 @@ use crate::theme::{AppTheme, with_alpha};
 use crate::ui_scale::UiScale;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, SharedString, Window, canvas, div, point, px, size,
+    App, Bounds, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, SharedString, Window, canvas, div, point, px, size,
 };
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResizeGripAxis {
@@ -16,8 +17,58 @@ pub enum ResizeGripAxis {
 
 /// Length of the tinted middle segment along the divider.
 const GRIP_LEN_PX: f32 = 44.0;
-/// Thickness of the tinted middle segment across the divider.
+/// Starting thickness of the grip during reveal animation.
+const GRIP_MIN_THICKNESS_PX: f32 = 2.0;
+/// Full thickness of the tinted middle segment across the divider.
 const GRIP_THICKNESS_PX: f32 = 4.0;
+
+#[derive(Default)]
+struct ResizeGripAnimState {
+    initialized: bool,
+    pointer_exited: bool,
+    progress: f32,
+    from: f32,
+    target: f32,
+    started: Option<Instant>,
+}
+
+impl ResizeGripAnimState {
+    fn step(&mut self, target: f32, now: Instant, animate: bool) -> (f32, bool) {
+        if !self.initialized || !animate {
+            self.initialized = true;
+            self.progress = target;
+            self.from = target;
+            self.target = target;
+            self.started = None;
+            return (target, false);
+        }
+
+        if (self.target - target).abs() > 1e-4 {
+            self.from = self.progress;
+            self.target = target;
+            self.started = Some(now);
+        }
+
+        if let Some(started) = self.started {
+            let duration = crate::motion::MICRO_DURATION.as_secs_f32();
+            let t = if duration > 0.0 {
+                (now.saturating_duration_since(started).as_secs_f32() / duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let eased = crate::motion::ease_out_cubic(t);
+            self.progress = self.from + (self.target - self.from) * eased;
+            if t >= 1.0 {
+                self.progress = self.target;
+                self.started = None;
+                return (self.progress, false);
+            }
+            return (self.progress, true);
+        }
+
+        (self.progress, false)
+    }
+}
 
 /// Hovered grip tint: a text-alpha overlay because a surface-level hover tint
 /// all but disappears on the elevated chrome band the dividers sit on. Alphas
@@ -47,9 +98,10 @@ fn group_is_hovered(group: &str, window: &Window) -> bool {
     })
 }
 
-fn show_grip(group: &str, dragging: bool, window: &Window, cx: &App) -> bool {
+fn show_grip(group: &str, dragging: bool, pointer_exited: bool, window: &Window, cx: &App) -> bool {
     dragging
-        || (!crate::press_gesture::pointer_is_down(window, cx)
+        || (!pointer_exited
+            && !crate::press_gesture::pointer_is_down(window, cx)
             && !cx.has_active_drag()
             && group_is_hovered(group, window))
 }
@@ -88,19 +140,41 @@ pub fn resize_grip(
         layer().child(line.bg(color))
     });
 
+    let anim_key = ElementId::from((
+        ElementId::Name(group.clone()),
+        match axis {
+            ResizeGripAxis::Vertical => "resize_grip_v",
+            ResizeGripAxis::Horizontal => "resize_grip_h",
+        },
+    ));
     let grip = canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let shown = show_grip(group.as_ref(), dragging, window, cx);
-            if shown {
+            let anim = window.use_keyed_state(anim_key.clone(), cx, |_window, _cx| {
+                ResizeGripAnimState::default()
+            });
+            let pointer_exited = anim.read(cx).pointer_exited;
+            let shown = show_grip(group.as_ref(), dragging, pointer_exited, window, cx);
+            let target = if shown { 1.0 } else { 0.0 };
+            let now = cx.background_executor().now();
+            let animate = crate::motion::is_enabled(cx);
+            let (progress, needs_frame) =
+                anim.update(cx, |state, _cx| state.step(target, now, animate));
+            if needs_frame {
+                window.request_animation_frame();
+            }
+
+            if progress > 0.005 {
+                let thickness =
+                    GRIP_MIN_THICKNESS_PX + (GRIP_THICKNESS_PX - GRIP_MIN_THICKNESS_PX) * progress;
                 let extent = match axis {
                     ResizeGripAxis::Vertical => size(
-                        scale.px(GRIP_THICKNESS_PX),
+                        scale.px(thickness),
                         scale.px(GRIP_LEN_PX).min(bounds.size.height * 0.8),
                     ),
                     ResizeGripAxis::Horizontal => size(
                         scale.px(GRIP_LEN_PX).min(bounds.size.width * 0.8),
-                        scale.px(GRIP_THICKNESS_PX),
+                        scale.px(thickness),
                     ),
                 };
                 let segment = Bounds::new(
@@ -114,15 +188,13 @@ pub fn resize_grip(
                 // theme's pill radius can otherwise make this narrow grip invisible.
                 let radii =
                     gpui::Corners::all(px(theme.radii.pill)).clamp_radii_for_quad_size(extent);
-                window.paint_quad(
-                    PaintQuad::new(segment)
-                        .background(if dragging {
-                            drag_tint(theme)
-                        } else {
-                            resize_grip_hover_tint(theme)
-                        })
-                        .corner_radii(radii),
-                );
+                let mut tint = if dragging {
+                    drag_tint(theme)
+                } else {
+                    resize_grip_hover_tint(theme)
+                };
+                tint.alpha *= progress;
+                window.paint_quad(PaintQuad::new(segment).background(tint).corner_radii(radii));
             }
             // Dirty only this grip's owning view. A window refresh also throws
             // away unrelated cached history and diff views on every click.
@@ -147,10 +219,27 @@ pub fn resize_grip(
                 }
             });
             let group = group.clone();
+            let move_anim = anim.clone();
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && show_grip(group.as_ref(), dragging, window, cx) != shown
-                {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if move_anim.read(cx).pointer_exited {
+                    move_anim.update(cx, |state, _| state.pointer_exited = false);
+                }
+                if show_grip(group.as_ref(), dragging, false, window, cx) != shown {
+                    cx.notify(view);
+                }
+            });
+            let exit_anim = anim.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if !exit_anim.read(cx).pointer_exited {
+                    exit_anim.update(cx, |state, _| state.pointer_exited = true);
+                }
+                if shown && !dragging {
                     cx.notify(view);
                 }
             });

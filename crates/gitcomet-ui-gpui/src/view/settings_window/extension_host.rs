@@ -228,6 +228,12 @@ impl WindowHostImpl for SettingsHost {
     fn theme(&self, _: &App) -> AppTheme {
         self.theme.get()
     }
+    fn avatar_image(&self, uri: &str, cx: &App) -> Option<Arc<gpui::RenderImage>> {
+        if uri.is_empty() {
+            return None;
+        }
+        crate::avatar_cache::image_ref(&SharedString::from(uri.to_owned()), cx)
+    }
     fn observe_state(&self, _: StateObserver) -> Result<u64, HostError> {
         self.live()?;
         Ok(0)

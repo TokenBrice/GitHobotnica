@@ -808,6 +808,7 @@ impl PopoverHost {
             primary_diff_renderer: diff_renderer.clone(),
             main_pane,
             extension_dialog: None,
+            hosted_overlay_menu: None,
             state,
             active_repo_index: ui_model.read(cx).active_repo_index.clone(),
             theme_mode,
@@ -1380,6 +1381,7 @@ impl PopoverHost {
         self.error_details_selected = None;
         self.error_details_text = Default::default();
         self.extension_dialog = None;
+        self.hosted_overlay_menu = None;
         self.save_commit_prompt_draft(cx);
         self.clear_truncated_tooltip(cx);
         crate::view::tooltip::set_tooltips_suppressed_by_overlay(false, cx);
@@ -1540,6 +1542,10 @@ impl PopoverHost {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.hosted_overlay_menu.is_some() {
+            self.close_hosted_overlay_menu_and_restore_focus(window, cx);
+            return;
+        }
         if self.resolve_open_branch_exists_prompt(BranchExistsChoice::Cancel) {
             self.close_popover(cx);
             return;
@@ -1594,6 +1600,11 @@ impl PopoverHost {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.hosted_overlay_menu.is_some() {
+            self.close_hosted_overlay_menu_and_restore_focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.dismiss_hook_activity_workflow(window, cx) {
             cx.stop_propagation();
             return;
@@ -1887,6 +1898,7 @@ impl PopoverHost {
         // popover kind draws `row_menu_layer`, so a menu left over from a closed
         // picker would spread its occluding scrim over an unrelated popover.
         self.picker_row_menu = None;
+        self.hosted_overlay_menu = None;
         self.branch_picker_selected_index = None;
         self.upstream_picker_selected_index = None;
         self.worktree_picker_selected_index = None;
