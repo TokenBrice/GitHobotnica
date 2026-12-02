@@ -1,5 +1,5 @@
 pkgname=githobotnica-git
-pkgver=0.1.0.r803.gde262434
+pkgver=0.2.0.r819.ga3cc9801
 pkgrel=1
 pkgdesc='Desktop Git client with GitHub pull requests, reviews, checks and issues'
 arch=('x86_64' 'aarch64')
