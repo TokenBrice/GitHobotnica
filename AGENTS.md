@@ -90,6 +90,13 @@ upstream test contexts when touching shared crates. In particular, use
   modules. Put tests beside the behavior they exercise.
 - Keep build logs, job transcripts, profiling output, and scratch files out
   of tracked changes. Run `git diff --check` before handing off a change.
+- Debug and GPUI test builds (`target/debug`, especially `incremental` and
+  `build`, plus `target/tmp`, `target/ci-reports`, and `/tmp/gitcomet*`) can
+  grow past 100 GB over multi-step sessions. After work is verified, pushed, or
+  released, check `du -sh target/*` and proactively offer to clean
+  `target/debug`, `target/tmp`, `target/ci-reports`, and `/tmp/gitcomet*`
+  (keeping `target/release-local` warm unless the user asks for a full
+  `cargo clean`).
 
 ## GitHub extension module map
 
