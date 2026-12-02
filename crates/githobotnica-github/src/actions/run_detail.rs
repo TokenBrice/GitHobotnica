@@ -46,7 +46,6 @@ use gitcomet_ui_kit::gpui::{
     KeyDownEvent, Pixels, Rgba, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription,
     Task, UniformListScrollHandle, Window, div, point, px, relative, uniform_list,
 };
-use gitcomet_ui_kit::interaction::focus_outline;
 use gitcomet_ui_kit::theme::{AppTheme, composite_over, with_alpha};
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
@@ -1638,31 +1637,15 @@ fn icon_button(id: &'static str, icon: &'static str, theme: AppTheme, scale: UiS
 }
 
 /// A monospace chip: a commit, a path.
-fn mono_chip(theme: AppTheme, icon: &'static str, content: impl Into<SharedString>) -> Div {
-    let size = theme.ui_text(TypeScale::CAPTION);
-    let glyph = gitcomet_ui_kit::gpui::svg()
-        .path(icon)
-        .flex_none()
-        .size(size)
-        .text_color(theme.colors.foreground.secondary);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .px_1p5()
-        .py_0p5()
-        .rounded(px(theme.radii.row))
-        .border_1()
-        .border_color(theme.colors.stroke.default)
-        .bg(theme.colors.surface.input)
-        .child(glyph)
-        .child(mono(
-            theme,
-            TypeScale::CAPTION,
-            theme.colors.foreground.primary,
-            content,
-        ))
+fn mono_chip(
+    theme: AppTheme,
+    scale: UiScale,
+    icon: &'static str,
+    content: impl Into<SharedString>,
+) -> Div {
+    gitcomet_ui_kit::components::MonoChip::new(content)
+        .icon(icon)
+        .render(theme, scale)
 }
 
 /// A centred loading note with the kit's spinner.
@@ -1971,12 +1954,13 @@ impl RunDetailView {
     fn sidebar_row(
         id: impl Into<gitcomet_ui_kit::gpui::ElementId>,
         selected: bool,
+        focused_cursor: bool,
         theme: AppTheme,
         scale: UiScale,
     ) -> Stateful<Div> {
         let style = InteractiveRowStyle::new(theme, sidebar_surface(theme));
         let fill = style.selection_fill(theme.colors.interaction.selected_background);
-        div()
+        let row = div()
             .id(id)
             .relative()
             .h(scale.px(SIDEBAR_ROW_HEIGHT))
@@ -1984,15 +1968,20 @@ impl RunDetailView {
             .flex()
             .items_center()
             .gap_2()
-            .px_2()
+            .pl(scale.px(10.0))
+            .pr_2()
             .cursor_pointer()
             .interactive_row(
                 style,
                 InteractiveRowState::default().selected(selected, fill),
-            )
-            .when(selected, |row| {
-                row.child(crate::search_list::selection_bar(theme, scale))
-            })
+            );
+        crate::search_list::apply_row_focus_and_selection(
+            row,
+            selected,
+            focused_cursor,
+            theme,
+            scale,
+        )
     }
 
     fn nav_row(
@@ -2006,11 +1995,11 @@ impl RunDetailView {
         let colors = theme.colors.foreground;
         let badge = match (section, &self.artifacts) {
             (Section::Artifacts, Load::Ready(artifacts)) if !artifacts.is_empty() => Some(
-                ui::pill(theme, artifacts.len().to_string(), colors.secondary),
+                ui::pill(theme, scale, artifacts.len().to_string(), colors.secondary),
             ),
             _ => None,
         };
-        Self::sidebar_row(id, selected, theme, scale)
+        Self::sidebar_row(id, selected, false, theme, scale)
             .on_click(cx.listener(move |this, _, _, cx| this.open_section(section, cx)))
             .child(ui::icon(
                 icon,
@@ -2081,7 +2070,6 @@ impl RunDetailView {
         let cursor = (self.jobs_focus.is_focused(window) && keyboard_focus_shown())
             .then(|| self.job_cursor())
             .flatten();
-        let ring = focus_outline(theme.colors.interaction.focus_ring);
         let (now, colors) = (now_secs(), theme.colors.foreground);
         let mut rows = Vec::with_capacity(range.len());
         for job in range.filter_map(|row| jobs.get(*self.visible_jobs.get(row)?)) {
@@ -2090,25 +2078,30 @@ impl RunDetailView {
             let job_id = job.id;
             let name: SharedString = job.name.clone().into();
             let duration = job_duration_secs(job, now).map(format_duration_secs);
-            let row = Self::sidebar_row(("gh-run-job", job.id), selected, theme, scale)
-                .when(cursor == Some(job_id), |row| row.shadow(vec![ring.clone()]))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.job_cursor = Some(job_id);
-                    window.focus(&this.jobs_focus, cx);
-                    this.open_section(Section::Job(job_id), cx);
-                }))
-                .gitcomet_tooltip(theme, format!("{name} · {}", state.label()).into())
-                .child(state.indicator(("gh-run-job-state", job.id), theme, scale.scale_f32(14.0)))
-                .child(
-                    text(theme, TypeScale::BODY_SM, colors.primary, name)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(selected, |name| name.font_weight(FontWeight::MEDIUM)),
-                )
-                .children(duration.map(|duration| {
-                    mono(theme, TypeScale::CAPTION, colors.secondary, duration).flex_none()
-                }));
+            let row = Self::sidebar_row(
+                ("gh-run-job", job.id),
+                selected,
+                cursor == Some(job_id),
+                theme,
+                scale,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.job_cursor = Some(job_id);
+                window.focus(&this.jobs_focus, cx);
+                this.open_section(Section::Job(job_id), cx);
+            }))
+            .gitcomet_tooltip(theme, format!("{name} · {}", state.label()).into())
+            .child(state.indicator(("gh-run-job-state", job.id), theme, scale.scale_f32(14.0)))
+            .child(
+                text(theme, TypeScale::BODY_SM, colors.primary, name)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(selected, |name| name.font_weight(FontWeight::MEDIUM)),
+            )
+            .children(duration.map(|duration| {
+                mono(theme, TypeScale::CAPTION, colors.secondary, duration).flex_none()
+            }));
             rows.push(row.into_any_element());
         }
         rows
@@ -2238,6 +2231,7 @@ impl RunDetailView {
                     )
                     .child(mono_chip(
                         theme,
+                        scale,
                         ICON_COMMIT,
                         short_sha(&run.head_sha).to_owned(),
                     )),

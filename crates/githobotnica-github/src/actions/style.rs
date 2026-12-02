@@ -14,6 +14,7 @@ use gitcomet_ui_kit::gpui::{
     AnyElement, Div, ElementId, FontWeight, Rgba, SharedString, div, px, rgb, svg,
 };
 use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, composite_over, readable_on, with_alpha};
+use gitcomet_ui_kit::ui_scale::UiScale;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -163,9 +164,9 @@ impl ActionState {
     }
 
     /// The state's word as a tinted pill, for headers and dense rows.
-    pub fn badge(self, theme: AppTheme) -> Div {
+    pub fn badge(self, theme: AppTheme, scale: UiScale) -> Div {
         let (_, color, label) = self.look(theme);
-        pill(theme, label, color).font_weight(FontWeight::MEDIUM)
+        pill(theme, scale, label, color).font_weight(FontWeight::MEDIUM)
     }
 }
 

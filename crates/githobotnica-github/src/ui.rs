@@ -1,13 +1,16 @@
 //! Pieces every GitHub view draws the same way.
 
-use crate::api::CheckOutcome;
+use crate::api::{Actor, CheckOutcome, login};
 use gitcomet_extension_api::{MarkdownTextStyle, MarkdownView, WindowHost};
 use gitcomet_ui_kit::appearance::TypeScale;
-use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
-use gitcomet_ui_kit::components::{Button, ButtonStyle, TextInput, TextInputOptions};
+use gitcomet_ui_kit::components::{
+    Badge, BadgeTone, Button, ButtonStyle, MonoChip, TextInput, TextInputOptions,
+    author_avatar_with_image, secondary_shortcut, shortcut_keys_compact,
+};
+use gitcomet_ui_kit::font_preferences::ui_tabular_font_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Rgba, ScrollHandle,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Pixels, Rgba, ScrollHandle,
     SharedString, Svg, Window, div, px, rgb, svg,
 };
 use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, composite_over, readable_on, with_alpha};
@@ -197,14 +200,18 @@ pub fn review_decision(theme: AppTheme, decision: &str) -> Option<AnyElement> {
 }
 
 /// A review decision as a compact tinted badge, for dense rows.
-pub fn review_badge(theme: AppTheme, decision: &str) -> Option<Div> {
+pub fn review_badge(theme: AppTheme, scale: UiScale, decision: &str) -> Option<Div> {
     let (label, color) = decision_look(theme, decision)?;
     let short = match label {
         "Changes requested" => "Changes",
         "Review required" => "Review",
         other => other,
     };
-    Some(pill(theme, short, color).px_1p5().py(px(0.0)))
+    Some(
+        Badge::new(short)
+            .tone(BadgeTone::Custom(color))
+            .render(theme, scale),
+    )
 }
 
 fn decision_look(theme: AppTheme, decision: &str) -> Option<(&'static str, Rgba)> {
@@ -217,35 +224,87 @@ fn decision_look(theme: AppTheme, decision: &str) -> Option<(&'static str, Rgba)
     })
 }
 
-/// A tinted pill: `color` washes the fill and edges it, and its text is
-/// nudged until it reads at WCAG AA on whatever surface the pill sits on.
-pub fn pill(theme: AppTheme, label: impl Into<SharedString>, color: Rgba) -> Div {
-    let (fill, edge) = tint_alphas(theme);
-    let background = with_alpha(color, fill);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded(px(theme.radii.pill))
-        .border_1()
-        .border_color(with_alpha(color, edge))
-        .bg(background)
-        .text_color(readable_text(theme, color, background))
-        .text_size(theme.ui_text(TypeScale::CAPTION))
-        .child(label.into())
+/// A tinted pill powered by the shared `Badge` component with cached WCAG AA
+/// contrast lifting.
+pub fn pill(theme: AppTheme, scale: UiScale, label: impl Into<SharedString>, color: Rgba) -> Div {
+    Badge::new(label)
+        .tone(BadgeTone::Custom(color))
+        .render(theme, scale)
 }
 
 /// A label in its own colour, as GitHub draws it: legible for any colour,
 /// from `#000000` on a dark theme to `#fef2c0` on a light one.
-pub fn label_pill(theme: AppTheme, name: &str, hex: &str) -> Div {
+pub fn label_pill(theme: AppTheme, scale: UiScale, name: &str, hex: &str) -> Div {
     let color = crate::util::hex_color(hex).map_or(theme.colors.foreground.secondary, rgb);
-    pill(theme, name.to_string(), color).font_weight(FontWeight::MEDIUM)
+    Badge::new(name.to_string())
+        .tone(BadgeTone::Custom(color))
+        .render(theme, scale)
+}
+
+/// Circular author avatar backed by `WindowHost::avatar_image` with seamless
+/// fallback to deterministic initials.
+pub fn actor_avatar(
+    window: &WindowHost,
+    theme: AppTheme,
+    diameter: Pixels,
+    actor: &Option<Actor>,
+    cx: &App,
+) -> Div {
+    avatar_for_login(
+        window,
+        theme,
+        diameter,
+        login(actor),
+        actor.as_ref().and_then(|actor| actor.avatar_url.as_deref()),
+        cx,
+    )
+}
+
+/// Circular avatar for an explicit `name` and optional `avatar_url`.
+pub fn avatar_for_login(
+    window: &WindowHost,
+    theme: AppTheme,
+    diameter: Pixels,
+    name: &str,
+    avatar_url: Option<&str>,
+    cx: &App,
+) -> Div {
+    let image = avatar_url
+        .filter(|url| !url.is_empty())
+        .and_then(|url| window.avatar_image(url, cx));
+    author_avatar_with_image(theme, diameter, name, image)
+}
+
+/// Platform-native compact keycap hint for Secondary+Enter (`Cmd+Enter` on macOS,
+/// `Ctrl+Enter` on Linux/Windows).
+pub fn secondary_enter_hint(theme: AppTheme, scale: UiScale) -> Div {
+    shortcut_keys_compact(
+        &secondary_shortcut("Enter"),
+        theme.colors.foreground.secondary,
+        scale,
+    )
+}
+
+/// A `div` configured with OpenType tabular numerals (`tnum`).
+pub fn tabular_div() -> Div {
+    div().font_features(ui_tabular_font_features())
+}
+
+/// Dedicated subtle card header band composited opaquely over `surface.raised`
+/// so translucent overlays never bleed through.
+pub fn card_header_band(theme: AppTheme) -> Div {
+    let bg = composite_over(
+        theme.colors.surface.raised,
+        with_alpha(theme.colors.surface.panel, 0.5),
+    );
+    div()
+        .bg(bg)
+        .border_b_1()
+        .border_color(theme.colors.stroke.hairline)
 }
 
 /// Fill and border alphas of a tinted pill.
+#[cfg(test)]
 fn tint_alphas(theme: AppTheme) -> (f32, f32) {
     if theme.is_dark {
         (0.16, 0.45)
@@ -308,8 +367,9 @@ pub fn card(theme: AppTheme) -> Div {
         .gap_2()
         .p_3()
         .rounded(px(theme.radii.panel))
+        .rounded_smoothing_ios()
         .border_1()
-        .border_color(theme.colors.stroke.subtle)
+        .border_color(theme.colors.stroke.hairline)
         .bg(theme.colors.surface.raised)
 }
 
@@ -403,17 +463,7 @@ pub fn signed_out_card(
                 .text_size(theme.ui_text(TypeScale::BODY_SM))
                 .text_color(secondary)
                 .child("Run")
-                .child(
-                    div()
-                        .px_1()
-                        .rounded(px(theme.radii.row))
-                        .bg(theme.colors.surface.input)
-                        .border_1()
-                        .border_color(theme.colors.stroke.default)
-                        .font_family(UI_MONOSPACE_FONT_FAMILY)
-                        .text_color(theme.colors.foreground.primary)
-                        .child("gh auth login"),
-                )
+                .child(MonoChip::new("gh auth login").render(theme, scale))
                 .child("in a terminal, or set GH_TOKEN, then check again."),
         )
         .child(
@@ -423,7 +473,7 @@ pub fn signed_out_card(
                 .gap_2()
                 .child(
                     Button::new("gh-signed-out-check", "Check again")
-                        .style(ButtonStyle::Filled)
+                        .style(ButtonStyle::Accent)
                         .on_click_handler(theme, scale, on_check),
                 )
                 .child(

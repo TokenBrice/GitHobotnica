@@ -4,38 +4,39 @@
 //! a single comment or adds one to the pending review. Pending comments are
 //! kept in the workspace until the review is submitted.
 
-use crate::api::{Client, DraftComment, FileViewedState, PullDetail, ReviewThread, login};
+mod threads;
+
+pub use self::threads::{DraftView, PendingView, ThreadView};
+use crate::api::{Client, DraftComment, FileViewedState, PullDetail, ReviewThread};
 use crate::git::{PullCommits, PullRevision};
 use crate::github::{github, spawn_git_work, spawn_work};
-use crate::pull_detail::{HUNK_TAIL_LINES, PullDetailView, hunk_tail, mono_chip, shortcut_key};
+use crate::pull_detail::{PullDetailView, shortcut_key};
 use crate::remotes::GitHubRemote;
 use crate::review_drafts::{self, ReviewKey, update_workspace_state, workspace_state};
 use crate::ui;
-use crate::util::ago;
 use gitcomet_core::domain::{CommitId, DiffTarget};
 use gitcomet_core::services::ComparisonOptions;
 use gitcomet_extension_api::{
     ChangeSource, CloseDecision, CloseGuard, CloseRequest, CloseScope, DiffAnnotation,
     DiffAnnotations, DiffBar, DiffFileNavigation, DiffHostedView, DiffLineRange, DiffLineSide,
     DiffPane, DiffPaneOptions, DiffScrollAnchor, DiffSelectionAction, FileList, FileListMarks,
-    HostedAction, MarkdownView, NotificationKind, RepositoryViewContext, RowGlyph, RowMark,
-    WindowHost,
+    HostedAction, NotificationKind, RepositoryViewContext, RowGlyph, RowMark,
 };
 use gitcomet_ui_kit::appearance::TypeScale;
-use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, ResizeGripAxis, Scrollbar, ScrollbarAxis, TextInput,
-    TextInputSecondarySubmit, resize_grip,
+    Badge, BadgeTone, Button, ButtonStyle, ResizeGripAxis, Scrollbar, ScrollbarAxis, SplitDivider,
+    inline_icon_button, progress_bar, shortcut_keys_compact,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, Div, DragMoveEvent, DragMoveRefresh,
-    Entity, FocusHandle, FontWeight, Global, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Rgba, ScrollHandle, SharedString, Subscription, WeakEntity, Window, div, px, rgb_to_hsla,
+    AnyWindowHandle, App, ClipboardItem, Context, Div, DragMoveEvent, DragMoveRefresh, Entity,
+    FocusHandle, Global, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
+    SharedString, Subscription, WeakEntity, Window, div, rgb_to_hsla,
 };
+use gitcomet_ui_kit::restrict_scroll_to_vertical_axis;
 use gitcomet_ui_kit::theme::AppTheme;
+use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use gitcomet_ui_kit::{TextInputChanged, restrict_scroll_to_vertical_axis};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -45,15 +46,13 @@ use std::rc::Rc;
 const LIST_WIDTH: f32 = 280.0;
 const LIST_MIN_WIDTH: f32 = 200.0;
 const LIST_MAX_WIDTH: f32 = 520.0;
-/// How wide a review box grows in the diff.
-const BOX_MAX_WIDTH: f32 = 780.0;
 const OUTDATED_MAX_HEIGHT: f32 = 360.0;
 /// Where this view keeps its workspace state.
 const LIST_WIDTH_KEY: &str = "filesListWidth";
 
 /// Where a comment goes: `line` or `start..=line` on one side of `path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Anchor {
+pub(super) struct Anchor {
     path: String,
     left: bool,
     line: u32,
@@ -69,7 +68,7 @@ impl Anchor {
         }
     }
 
-    fn describe(&self) -> String {
+    pub(super) fn describe(&self) -> String {
         let side = if self.left { "old" } else { "new" };
         match self.start.filter(|start| *start < self.line) {
             Some(start) => format!("Lines {start}–{} ({side})", self.line),
@@ -77,7 +76,7 @@ impl Anchor {
         }
     }
 
-    fn draft(&self, body: String) -> DraftComment {
+    pub(super) fn draft(&self, body: String) -> DraftComment {
         DraftComment {
             path: self.path.clone(),
             left: self.left,
@@ -210,12 +209,13 @@ impl Render for ResizeGhost {
 }
 
 pub struct FilesView {
-    context: RepositoryViewContext,
+    pub(super) context: RepositoryViewContext,
     remote: GitHubRemote,
-    number: u64,
+    pub(super) number: u64,
     pull_id: String,
+    changed_files: u64,
     revision: PullRevision,
-    head_branch: String,
+    pub(super) head_branch: String,
     request: u64,
     session: Option<u64>,
     stage: Stage,
@@ -279,6 +279,7 @@ impl FilesView {
             remote,
             number: pull.number,
             pull_id: pull.id.clone(),
+            changed_files: pull.changed_files,
             revision: PullRevision::from(pull),
             head_branch: pull.head_ref_name.clone(),
             request: 0,
@@ -354,6 +355,7 @@ impl FilesView {
         self.revision = revision;
         self.head_branch.clone_from(&pull.head_ref_name);
         self.pull_id = pull.id.clone();
+        self.changed_files = pull.changed_files;
         let mut viewed = viewed_files(pull);
         // Keep what the user just toggled until GitHub has it.
         for path in &self.viewing {
@@ -467,10 +469,11 @@ impl FilesView {
             self.recovery = recovery;
             cx.notify();
         }
-        if comments
-            .iter()
-            .map(|saved| saved.id)
-            .eq(self.pending.iter().map(|(id, _, _)| *id))
+        if comments.len() == self.pending.len()
+            && comments
+                .iter()
+                .zip(self.pending.iter())
+                .all(|(saved, (id, existing, _))| saved.id == *id && saved.comment == *existing)
         {
             return;
         }
@@ -484,11 +487,16 @@ impl FilesView {
             .into_iter()
             .map(|saved| {
                 let (id, comment) = (saved.id, saved.comment);
-                let view = existing.remove(&id).unwrap_or_else(|| {
-                    cx.new(|cx| {
+                let view = match existing.remove(&id) {
+                    Some(view) => {
+                        let updated = comment.clone();
+                        view.update(cx, |view, cx| view.set_comment(updated, cx));
+                        view
+                    }
+                    None => cx.new(|cx| {
                         PendingView::new(id, window.clone(), comment.clone(), owner.clone(), cx)
-                    })
-                });
+                    }),
+                };
                 (id, comment, view)
             })
             .collect();
@@ -975,13 +983,13 @@ impl FilesView {
         }
     }
 
-    fn close_draft(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn close_draft(&mut self, id: u64, cx: &mut Context<Self>) {
         self.drafts.retain(|(draft, _, _)| *draft != id);
         self.refresh_pane(cx);
     }
 
     /// Adds a draft to the pending review.
-    fn add_pending(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) {
+    pub(super) fn add_pending(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) {
         if !self.drafts.iter().any(|(draft, _, _)| *draft == id) || self.client(cx).is_none() {
             return;
         }
@@ -997,7 +1005,19 @@ impl FilesView {
         cx.notify();
     }
 
-    fn remove_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn update_pending(
+        &mut self,
+        id: u64,
+        body: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some((key, commits)) = self.review_key.as_ref().zip(self.comparison()) else {
+            return Err("This pending review is no longer available.".into());
+        };
+        key.update(&self.context.window, commits, id, body, cx)
+    }
+
+    pub(super) fn remove_pending(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some((key, commits)) = self.review_key.as_ref().zip(self.comparison()) else {
             return;
         };
@@ -1008,7 +1028,12 @@ impl FilesView {
     }
 
     /// Posts a draft as a single comment, outside any review.
-    fn send_single(&mut self, id: u64, comment: DraftComment, cx: &mut Context<Self>) -> bool {
+    pub(super) fn send_single(
+        &mut self,
+        id: u64,
+        comment: DraftComment,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.drafts.iter().any(|(draft, _, _)| *draft == id) {
             return false;
         }
@@ -1038,7 +1063,12 @@ impl FilesView {
         true
     }
 
-    fn reply(&mut self, thread: &ReviewThread, body: String, cx: &mut Context<Self>) -> bool {
+    pub(super) fn reply(
+        &mut self,
+        thread: &ReviewThread,
+        body: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let (Some(client), Some(comment_id)) = (self.client(cx), thread.first_comment_id()) else {
             return false;
         };
@@ -1066,7 +1096,12 @@ impl FilesView {
         true
     }
 
-    fn resolve(&mut self, thread: &ReviewThread, resolved: bool, cx: &mut Context<Self>) -> bool {
+    pub(super) fn resolve(
+        &mut self,
+        thread: &ReviewThread,
+        resolved: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(client) = self.client(cx) else {
             return false;
         };
@@ -1208,13 +1243,40 @@ impl FilesView {
 
     fn header(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> Div {
         let offside: Vec<&ReviewThread> = self.offside().collect();
-        let open = offside.iter().filter(|thread| !thread.is_resolved).count();
+        let open_offside = offside.iter().filter(|thread| !thread.is_resolved).count();
+        let unresolved_inline = self
+            .threads
+            .iter()
+            .filter(|thread| !thread.is_resolved && thread.line.is_some())
+            .count();
         let pending = self.pending.len();
-        let outdated_label = match (offside.len(), open) {
+        let total_files = self
+            .list
+            .as_ref()
+            .map(|list| list.ordered_paths(cx).len())
+            .filter(|count| *count > 0)
+            .unwrap_or(self.changed_files as usize);
+        let viewed_count = self.viewed.len().min(total_files);
+        let fraction = if total_files > 0 {
+            viewed_count as f32 / total_files as f32
+        } else {
+            0.0
+        };
+        let current_key = self.current_path.as_deref().map(path_key);
+        let current_viewed = current_key
+            .as_ref()
+            .is_some_and(|path| self.viewed.contains(path));
+        let current_viewing = current_key
+            .as_ref()
+            .is_some_and(|path| self.viewing.contains(path));
+        let secondary = theme.colors.foreground.secondary;
+        let outdated_label = match (offside.len(), open_offside) {
             (1, _) => "1 outdated thread".to_string(),
             (total, 0) => format!("{total} outdated threads"),
             (total, open) => format!("{total} outdated threads · {open} unresolved"),
         };
+        let view_for_prev = cx.entity();
+        let view_for_next = cx.entity();
         div()
             .flex()
             .flex_wrap()
@@ -1223,22 +1285,125 @@ impl FilesView {
             .px_3()
             .py_1p5()
             .border_b_1()
-            .border_color(theme.colors.stroke.subtle)
+            .border_color(theme.colors.stroke.hairline)
             .text_size(theme.ui_text(TypeScale::CAPTION))
-            .text_color(theme.colors.foreground.secondary)
-            .child(div().flex_1().min_w_0().truncate().child(
-                "Click a line number to comment · C comments on the selection · V marks viewed · ] and [ step through threads",
-            ))
+            .text_color(secondary)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(scale.px(72.0)).child(progress_bar(
+                        theme,
+                        scale,
+                        fraction,
+                        if viewed_count == total_files && total_files > 0 {
+                            theme.colors.status.success.foreground
+                        } else {
+                            theme.colors.accent.solid
+                        },
+                    )))
+                    .child(
+                        ui::tabular_div()
+                            .flex_none()
+                            .child(format!("{viewed_count} / {total_files} viewed")),
+                    ),
+            )
+            .child(
+                Button::new(
+                    "gh-files-toggle-viewed",
+                    if current_viewed {
+                        "Viewed"
+                    } else {
+                        "Mark viewed"
+                    },
+                )
+                .style(if current_viewed {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Outlined
+                })
+                .start_slot(ui::icon(
+                    "icons/check.svg",
+                    if current_viewed {
+                        theme.colors.status.success.foreground
+                    } else {
+                        secondary
+                    },
+                    scale.scale_f32(12.0),
+                ))
+                .disabled(current_key.is_none() || current_viewing)
+                .busy(current_viewing)
+                .on_click(theme, cx, |this, _, window, cx| {
+                    if this.toggle_viewed(cx) {
+                        let view = cx.weak_entity();
+                        window.defer(cx, move |_, cx| step(&view, 1, cx));
+                    }
+                })
+                .gitcomet_tooltip(theme, "Toggle current file viewed state (V)".into()),
+            )
+            .child(shortcut_keys_compact("V", secondary, scale))
+            .when(unresolved_inline > 0, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Badge::new(format!("{unresolved_inline} unresolved"))
+                                .tone(BadgeTone::Info)
+                                .tabular_nums()
+                                .render(theme, scale),
+                        )
+                        .child(
+                            inline_icon_button(
+                                "gh-files-prev-thread",
+                                theme,
+                                scale.px(22.0),
+                                "icons/chevron_up.svg",
+                                scale.px(13.0),
+                                secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                let view = view_for_prev.clone();
+                                window.defer(cx, move |window, cx| {
+                                    jump_to_thread(&view, false, window, cx)
+                                });
+                            }))
+                            .gitcomet_tooltip(theme, "Previous unresolved thread ([)".into()),
+                        )
+                        .child(
+                            inline_icon_button(
+                                "gh-files-next-thread",
+                                theme,
+                                scale.px(22.0),
+                                "icons/chevron_down.svg",
+                                scale.px(13.0),
+                                secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                let view = view_for_next.clone();
+                                window.defer(cx, move |window, cx| {
+                                    jump_to_thread(&view, true, window, cx)
+                                });
+                            }))
+                            .gitcomet_tooltip(theme, "Next unresolved thread (])".into()),
+                        ),
+                )
+            })
+            .child(div().flex_1())
             .when(!offside.is_empty(), |row| {
                 row.child(
                     Button::new("gh-files-outdated", outdated_label)
                         .selected(self.outdated_open)
                         .start_slot(ui::icon(
                             ui::ICON_COMMENT,
-                            if open > 0 {
+                            if open_offside > 0 {
                                 theme.colors.status.warning.foreground
                             } else {
-                                theme.colors.foreground.secondary
+                                secondary
                             },
                             scale.scale_f32(12.0),
                         ))
@@ -1254,16 +1419,19 @@ impl FilesView {
             })
             .when(!self.recovery.is_empty(), |row| {
                 row.child(
-                    Button::new("gh-files-recover", "Copy previous review drafts")
-                        .on_click(theme, cx, |this, _, _, cx| {
+                    Button::new("gh-files-recover", "Copy previous review drafts").on_click(
+                        theme,
+                        cx,
+                        |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(this.recovery.clone()));
-                        }),
+                        },
+                    ),
                 )
             })
             .when(pending > 0, |row| {
                 row.child(
                     Button::new("gh-files-finish", format!("Finish review ({pending})…"))
-                        .style(ButtonStyle::Filled)
+                        .style(ButtonStyle::Accent)
                         .on_click(theme, cx, |this, _, _, cx| {
                             let owner = this.owner.clone();
                             // The review reads this view: open it once this click is done.
@@ -1297,7 +1465,7 @@ impl FilesView {
                 .flex_none()
                 .max_h(scale.px(OUTDATED_MAX_HEIGHT))
                 .border_b_1()
-                .border_color(theme.colors.stroke.subtle)
+                .border_color(theme.colors.stroke.hairline)
                 .bg(theme.colors.surface.panel)
                 .child(restrict_scroll_to_vertical_axis(
                     div()
@@ -1311,60 +1479,63 @@ impl FilesView {
                 ))
                 .child(
                     Scrollbar::new("gh-files-outdated-scrollbar", self.outdated_scroll.clone())
+                        .auto_hide()
                         .render(theme),
                 ),
         )
     }
 
     fn divider(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("gh-files-resize")
-            .group("gh-files-resize")
-            .relative()
-            .flex_none()
-            .w(scale.px(6.0))
-            .h_full()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .child(resize_grip(
-                theme,
-                scale,
-                "gh-files-resize",
-                ResizeGripAxis::Vertical,
-                self.resizing.is_some(),
-                Some(theme.colors.stroke.default),
-            ))
-            .on_drag(ListResize, |_, _, _, cx| cx.new(|_| ResizeGhost))
-            .drag_move_refresh(DragMoveRefresh::Preview)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.resizing = Some((event.position.x, this.list_width));
+        SplitDivider::new(
+            "gh-files-resize",
+            "gh-files-resize",
+            ResizeGripAxis::Vertical,
+        )
+        .thickness(scale.px(6.0))
+        .dragging(self.resizing.is_some())
+        .idle_line(Some(theme.colors.stroke.hairline))
+        .on_drag_start(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            gitcomet_ui_kit::press_gesture::claim_press(cx);
+            this.resizing = Some((event.position.x, this.list_width));
+            cx.notify();
+        }))
+        .on_double_click(cx.listener(|this, _, _, cx| {
+            this.resizing = None;
+            this.list_width = LIST_WIDTH;
+            let window = this.context.window.clone();
+            let _ = update_workspace_state(&window, cx, |state| {
+                state.insert(
+                    LIST_WIDTH_KEY.to_string(),
+                    Value::from(f64::from(LIST_WIDTH)),
+                );
+            });
+            cx.notify();
+        }))
+        .render(theme, scale)
+        .on_drag(ListResize, |_, _, _, cx| cx.new(|_| ResizeGhost))
+        .drag_move_refresh(DragMoveRefresh::Preview)
+        .on_drag_move(
+            cx.listener(|this, event: &DragMoveEvent<ListResize>, _, cx| {
+                let Some((start, width)) = this.resizing else {
+                    return;
+                };
+                let scale = UiScale::current(cx);
+                let moved = scale.design_units_from_pixels(event.event.position.x - start);
+                let width = (width + moved).clamp(LIST_MIN_WIDTH, LIST_MAX_WIDTH);
+                if (width - this.list_width).abs() >= 0.5 {
+                    this.list_width = width;
                     cx.notify();
-                }),
-            )
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<ListResize>, _, cx| {
-                    let Some((start, width)) = this.resizing else {
-                        return;
-                    };
-                    let scale = UiScale::current(cx);
-                    let moved = scale.design_units_from_pixels(event.event.position.x - start);
-                    let width = (width + moved).clamp(LIST_MIN_WIDTH, LIST_MAX_WIDTH);
-                    if (width - this.list_width).abs() >= 0.5 {
-                        this.list_width = width;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_resize(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_resize(cx)),
-            )
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.finish_resize(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.finish_resize(cx)),
+        )
     }
 }
 
@@ -1465,19 +1636,12 @@ impl Render for FilesView {
         match &self.stage {
             Stage::Fetching => return root.child(ui::empty(theme, "Fetching the pull request…")),
             Stage::Failed(error) => {
-                return root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .child(ui::error_text(theme, error.clone()))
-                        .child(Button::new("gh-files-retry", "Try again").on_click(
-                            theme,
-                            cx,
-                            |this, _, _, cx| this.fetch(cx),
-                        )),
-                );
+                return root.child(ui::error_state(
+                    theme,
+                    scale,
+                    error.clone(),
+                    cx.listener(|this, _, _, cx| this.fetch(cx)),
+                ));
             }
             Stage::Ready(_) => {}
         }
@@ -1497,7 +1661,7 @@ impl Render for FilesView {
                     .px_3()
                     .py_1()
                     .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
+                    .border_color(theme.colors.stroke.hairline)
                     .child(ui::error_text(theme, error))
             }))
             .children(self.outdated_drawer(theme, scale))
@@ -1516,632 +1680,6 @@ impl Render for FilesView {
                     .child(divider)
                     .child(div().flex_1().min_w_0().h_full().child(pane)),
             )
-    }
-}
-
-/// A review box in the diff: capped so it reads on an ultrawide screen, with
-/// an accent rule down its left edge.
-fn box_style(theme: AppTheme, scale: UiScale, accent: Rgba) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .mx_3()
-        .my_1()
-        .p_2()
-        .max_w(scale.px(BOX_MAX_WIDTH))
-        .rounded(px(theme.radii.panel))
-        .border_l_2()
-        .border_color(accent)
-        .bg(theme.colors.surface.raised)
-        .text_size(theme.ui_text(TypeScale::CAPTION))
-        .text_color(theme.colors.foreground.primary)
-}
-
-/// One comment in a thread.
-struct ThreadComment {
-    id: String,
-    who: String,
-    when: String,
-    body: String,
-    view: Option<MarkdownView>,
-}
-
-/// A review thread between the lines it discusses.
-pub struct ThreadView {
-    window: WindowHost,
-    thread: ReviewThread,
-    comments: Vec<ThreadComment>,
-    reply: Entity<TextInput>,
-    _reply: [Subscription; 2],
-    reply_open: bool,
-    focus_reply: bool,
-    expanded: bool,
-    busy: bool,
-    error: Option<SharedString>,
-    owner: WeakEntity<FilesView>,
-}
-
-impl ThreadView {
-    fn comment_menu(&self, index: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(owner) = self.owner.upgrade() else {
-            return;
-        };
-        let files = owner.read(cx);
-        let Some(comment) = self.comments.get(index) else {
-            return;
-        };
-        let context = files.context.clone();
-        let number = files.number;
-        let branch = files.head_branch.clone();
-        cx.stop_propagation();
-        crate::hobotnica::comment_menu(
-            &context,
-            event.position,
-            number,
-            Some(&branch),
-            (&comment.who, &comment.body),
-            Some(&self.thread),
-            cx,
-        );
-    }
-
-    fn new(
-        window: WindowHost,
-        thread: ReviewThread,
-        owner: WeakEntity<FilesView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let reply = ui::text_input("Reply", true, cx);
-        reply.update(cx, |input, cx| {
-            input.set_submit_on_secondary_enter(true, cx);
-            input.set_scrollable(ScrollHandle::new(), 180.0, cx);
-        });
-        let events = [
-            cx.subscribe(&reply, |this, _, _: &TextInputSecondarySubmit, cx| {
-                this.send_reply(cx)
-            }),
-            cx.subscribe(&reply, |_, _, _: &TextInputChanged, cx| cx.notify()),
-        ];
-        let mut this = Self {
-            reply,
-            _reply: events,
-            reply_open: false,
-            focus_reply: false,
-            window,
-            expanded: !thread.is_resolved,
-            thread: ReviewThread {
-                comments: crate::api::Nodes {
-                    nodes: Vec::new(),
-                    page_info: None,
-                },
-                ..thread.clone()
-            },
-            comments: Vec::new(),
-            busy: false,
-            error: None,
-            owner,
-        };
-        this.set_thread(thread, cx);
-        this
-    }
-
-    fn set_thread(&mut self, thread: ReviewThread, cx: &mut Context<Self>) {
-        if thread.comments != self.thread.comments {
-            let mut old: HashMap<String, ThreadComment> = self
-                .comments
-                .drain(..)
-                .map(|comment| (comment.id.clone(), comment))
-                .collect();
-            self.comments = thread
-                .comments
-                .iter()
-                .map(|comment| {
-                    let view = match old.remove(&comment.id) {
-                        Some(kept) if kept.body == comment.body => kept.view,
-                        _ => ui::markdown(&self.window, &comment.body, cx),
-                    };
-                    ThreadComment {
-                        id: comment.id.clone(),
-                        who: login(&comment.author).to_string(),
-                        when: comment.created_at.clone(),
-                        body: comment.body.clone(),
-                        view,
-                    }
-                })
-                .collect();
-        }
-        if thread.is_resolved != self.thread.is_resolved {
-            self.expanded = !thread.is_resolved;
-        }
-        self.thread = thread;
-        cx.notify();
-    }
-
-    fn finished(&mut self, result: Result<(), String>, replied: bool, cx: &mut Context<Self>) {
-        self.busy = false;
-        match result {
-            Ok(()) if replied => {
-                ui::set_input(&self.reply, "", cx);
-                self.reply_open = false;
-            }
-            Ok(()) => {}
-            Err(error) => self.error = Some(error.into()),
-        }
-        cx.notify();
-    }
-
-    fn open_reply(&mut self, cx: &mut Context<Self>) {
-        self.reply_open = true;
-        self.expanded = true;
-        self.focus_reply = true;
-        cx.notify();
-    }
-
-    fn send_reply(&mut self, cx: &mut Context<Self>) {
-        let body = ui::input_text(&self.reply, cx);
-        if body.is_empty() || self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        cx.notify();
-        let thread = self.thread.clone();
-        if !self
-            .owner
-            .update(cx, |files, cx| files.reply(&thread, body, cx))
-            .unwrap_or(false)
-        {
-            self.finished(
-                Err("This thread is no longer available for replies.".into()),
-                false,
-                cx,
-            );
-        }
-    }
-
-    fn toggle_resolved(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        cx.notify();
-        let thread = self.thread.clone();
-        let resolved = !thread.is_resolved;
-        if !self
-            .owner
-            .update(cx, |files, cx| files.resolve(&thread, resolved, cx))
-            .unwrap_or(false)
-        {
-            self.finished(Err("This thread is no longer available.".into()), false, cx);
-        }
-    }
-}
-
-impl Render for ThreadView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_reply) {
-            let focus = self.reply.read(cx).focus_handle();
-            window.focus(&focus, cx);
-        }
-        let theme = self.window.theme(cx);
-        let scale = UiScale::current(cx);
-        let secondary = theme.colors.foreground.secondary;
-        let id = self.thread.id.clone();
-        let count = self.comments.len();
-        let people = self.thread.people().join(", ");
-        let title = if self.thread.is_resolved {
-            format!("Resolved conversation · {people}")
-        } else {
-            format!(
-                "{count} comment{} · {people}",
-                if count == 1 { "" } else { "s" }
-            )
-        };
-        let offside = self.thread.line.is_none();
-        let accent = if self.thread.is_resolved {
-            theme.colors.stroke.default
-        } else {
-            theme.colors.status.info.border
-        };
-        let header = div()
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event, _, cx| this.comment_menu(0, event, cx)),
-            )
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(ui::icon(ui::ICON_COMMENT, secondary, scale.scale_f32(12.0)))
-            .when(offside, |row| {
-                row.child(mono_chip(theme, self.thread.path.clone())).when(
-                    self.thread.is_outdated,
-                    |row| {
-                        row.child(ui::pill(
-                            theme,
-                            "Outdated",
-                            theme.colors.status.warning.foreground,
-                        ))
-                    },
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(secondary)
-                    .child(title),
-            )
-            .child(
-                Button::new(
-                    SharedString::from(format!("gh-thread-resolve-{id}")),
-                    if self.thread.is_resolved {
-                        "Unresolve"
-                    } else {
-                        "Resolve"
-                    },
-                )
-                .disabled(self.busy)
-                .busy(self.busy && !self.reply_open)
-                .on_click(theme, cx, |this, _, _, cx| this.toggle_resolved(cx)),
-            )
-            .child(
-                Button::new(
-                    SharedString::from(format!("gh-thread-toggle-{id}")),
-                    if self.expanded { "Hide" } else { "Show" },
-                )
-                .on_click(theme, cx, |this, _, _, cx| {
-                    this.expanded = !this.expanded;
-                    cx.notify();
-                }),
-            );
-        let card = box_style(theme, scale, accent).child(header);
-        if !self.expanded {
-            return card;
-        }
-        let hunk = self
-            .thread
-            .diff_hunk()
-            .filter(|_| offside)
-            .map(|hunk| hunk_tail(hunk, HUNK_TAIL_LINES))
-            .map(|hunk| {
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(theme.radii.row))
-                    .bg(theme.hover_overlay())
-                    .font_family(UI_MONOSPACE_FONT_FAMILY)
-                    .text_color(secondary)
-                    .children(
-                        hunk.lines()
-                            .map(|line| div().whitespace_nowrap().child(line.to_string()))
-                            .collect::<Vec<_>>(),
-                    )
-            });
-        let comments = self.comments.iter().enumerate().map(|(index, comment)| {
-            div()
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event, _, cx| this.comment_menu(index, event, cx)),
-                )
-                .flex()
-                .flex_col()
-                .gap_1()
-                .when(index > 0, |row| {
-                    row.pt_2()
-                        .border_t_1()
-                        .border_color(theme.colors.stroke.subtle)
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .text_color(secondary)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.colors.foreground.primary)
-                                .child(comment.who.clone()),
-                        )
-                        .child(format!("· {}", ago(&comment.when))),
-                )
-                .children(comment.view.as_ref().map(MarkdownView::view))
-        });
-        let card = card
-            .children(hunk)
-            .children(comments)
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
-        if !self.reply_open {
-            return card.child(
-                Button::new(
-                    SharedString::from(format!("gh-thread-open-reply-{id}")),
-                    "Reply…",
-                )
-                .style(ButtonStyle::Outlined)
-                .on_click(theme, cx, |this, _, _, cx| this.open_reply(cx)),
-            );
-        }
-        let empty = self.reply.read(cx).text().trim().is_empty();
-        card.child(
-            div()
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape"
-                        && this.reply.read(cx).text().trim().is_empty()
-                    {
-                        this.reply_open = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .child(self.reply.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(ui::muted(theme, "Ctrl+Enter to reply")),
-                )
-                .child(
-                    Button::new(
-                        SharedString::from(format!("gh-thread-cancel-{id}")),
-                        "Cancel",
-                    )
-                    .on_click(theme, cx, |this, _, _, cx| {
-                        this.reply_open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("gh-thread-reply-{id}")), "Reply")
-                        .style(ButtonStyle::Filled)
-                        .disabled(self.busy || empty)
-                        .busy(self.busy)
-                        .on_click(theme, cx, |this, _, _, cx| this.send_reply(cx)),
-                ),
-        )
-    }
-}
-
-/// A comment being written on some lines.
-pub struct DraftView {
-    id: u64,
-    window: WindowHost,
-    anchor: Anchor,
-    input: Entity<TextInput>,
-    _input: [Subscription; 2],
-    focus_input: bool,
-    busy: bool,
-    error: Option<SharedString>,
-    owner: WeakEntity<FilesView>,
-}
-
-impl DraftView {
-    fn new(
-        id: u64,
-        window: WindowHost,
-        anchor: Anchor,
-        owner: WeakEntity<FilesView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let input = ui::text_input("Leave a comment", true, cx);
-        input.update(cx, |input, cx| {
-            input.set_submit_on_secondary_enter(true, cx);
-            input.set_scrollable(ScrollHandle::new(), 180.0, cx);
-        });
-        let events = [
-            // Ctrl+Enter adds to the review; with Shift it posts on its own.
-            cx.subscribe(&input, |this, _, event: &TextInputSecondarySubmit, cx| {
-                if event.shift {
-                    this.send_single(cx)
-                } else {
-                    this.add_to_review(cx)
-                }
-            }),
-            cx.subscribe(&input, |_, _, _: &TextInputChanged, cx| cx.notify()),
-        ];
-        Self {
-            id,
-            window,
-            anchor,
-            input,
-            _input: events,
-            focus_input: true,
-            busy: false,
-            error: None,
-            owner,
-        }
-    }
-
-    fn failed(&mut self, error: String, cx: &mut Context<Self>) {
-        self.busy = false;
-        self.error = Some(error.into());
-        cx.notify();
-    }
-
-    fn body(&self, cx: &App) -> Option<String> {
-        let body = ui::input_text(&self.input, cx);
-        (!body.is_empty()).then_some(body)
-    }
-
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        let id = self.id;
-        let _ = self.owner.update(cx, |files, cx| files.close_draft(id, cx));
-    }
-
-    fn send_single(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(body) = self.body(cx) else {
-            return;
-        };
-        self.busy = true;
-        self.error = None;
-        cx.notify();
-        let (id, comment) = (self.id, self.anchor.draft(body));
-        if !self
-            .owner
-            .update(cx, |files, cx| files.send_single(id, comment, cx))
-            .unwrap_or(false)
-        {
-            self.failed(
-                "This comment's comparison is no longer available.".into(),
-                cx,
-            );
-        }
-    }
-
-    fn add_to_review(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(body) = self.body(cx) else {
-            return;
-        };
-        let (id, comment) = (self.id, self.anchor.draft(body));
-        let _ = self
-            .owner
-            .update(cx, |files, cx| files.add_pending(id, comment, cx));
-    }
-}
-
-impl Render for DraftView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_input) {
-            let focus = self.input.read(cx).focus_handle();
-            window.focus(&focus, cx);
-        }
-        let theme = self.window.theme(cx);
-        let scale = UiScale::current(cx);
-        let id = self.id;
-        let empty = self.input.read(cx).text().trim().is_empty();
-        box_style(theme, scale, theme.colors.status.info.border)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.body(cx).is_none() {
-                    cx.stop_propagation();
-                    this.cancel(cx);
-                }
-            }))
-            .child(ui::muted(
-                theme,
-                format!("Comment on {}", self.anchor.describe()),
-            ))
-            .child(self.input.clone())
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_1()
-                    .child(div().flex_1().child(ui::muted(
-                        theme,
-                        "Ctrl+Enter adds to the review · Ctrl+Shift+Enter comments now",
-                    )))
-                    .child(
-                        Button::new(
-                            SharedString::from(format!("gh-draft-cancel-{id}")),
-                            "Cancel",
-                        )
-                        .on_click(theme, cx, |this, _, _, cx| this.cancel(cx)),
-                    )
-                    .child(
-                        Button::new(
-                            SharedString::from(format!("gh-draft-single-{id}")),
-                            "Add single comment",
-                        )
-                        .disabled(self.busy || empty)
-                        .busy(self.busy)
-                        .on_click(theme, cx, |this, _, _, cx| this.send_single(cx)),
-                    )
-                    .child(
-                        Button::new(
-                            SharedString::from(format!("gh-draft-review-{id}")),
-                            "Add to review",
-                        )
-                        .style(ButtonStyle::Filled)
-                        .disabled(self.busy || empty)
-                        .on_click(theme, cx, |this, _, _, cx| this.add_to_review(cx)),
-                    ),
-            )
-    }
-}
-
-/// A comment waiting in the pending review.
-pub struct PendingView {
-    id: u64,
-    window: WindowHost,
-    comment: DraftComment,
-    body: Option<MarkdownView>,
-    owner: WeakEntity<FilesView>,
-}
-
-impl PendingView {
-    fn new(
-        id: u64,
-        window: WindowHost,
-        comment: DraftComment,
-        owner: WeakEntity<FilesView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let body = ui::markdown(&window, &comment.body, cx);
-        Self {
-            id,
-            window,
-            comment,
-            body,
-            owner,
-        }
-    }
-}
-
-impl Render for PendingView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.window.theme(cx);
-        let scale = UiScale::current(cx);
-        let id = self.id;
-        let lines = match self
-            .comment
-            .start_line
-            .filter(|start| *start < self.comment.line)
-        {
-            Some(start) => format!("lines {start}–{}", self.comment.line),
-            None => format!("line {}", self.comment.line),
-        };
-        let warning = theme.colors.status.warning.foreground;
-        box_style(theme, scale, warning)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(warning)
-                            .child(format!("Pending review comment on {lines}")),
-                    )
-                    .child(
-                        Button::new(
-                            SharedString::from(format!("gh-pending-remove-{id}")),
-                            "Remove",
-                        )
-                        .on_click(theme, cx, |this, _, _, cx| {
-                            let id = this.id;
-                            let _ = this
-                                .owner
-                                .update(cx, |files, cx| files.remove_pending(id, cx));
-                        }),
-                    ),
-            )
-            .children(self.body.as_ref().map(MarkdownView::view))
     }
 }
 

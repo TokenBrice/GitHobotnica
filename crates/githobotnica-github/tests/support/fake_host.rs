@@ -235,6 +235,7 @@ fn signed_in(login: &str) -> Account {
     Account::SignedIn {
         client: Client::new(SecretToken::new("fixture-token".into())),
         login: login.into(),
+        avatar_url: None,
         source: TokenSource::Environment("GH_TOKEN"),
     }
 }

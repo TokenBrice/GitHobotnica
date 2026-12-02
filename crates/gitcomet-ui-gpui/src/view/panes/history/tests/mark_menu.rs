@@ -408,3 +408,345 @@ fn a_mark_menus_invoker_names_its_row_and_chip() {
         history_mark_chip(&MarkTarget::new(MarkEdge::Trailing, 0..1))
     );
 }
+
+#[gpui::test]
+fn a_left_click_and_hover_on_marks_trigger_click_handler_and_lazy_tooltip(
+    cx: &mut gpui::TestAppContext,
+) {
+    let clicks: Rc<RefCell<Vec<(String, MarkTarget)>>> = Rc::new(RefCell::new(Vec::new()));
+    struct InteractiveMarks(Rc<RefCell<Vec<(String, MarkTarget)>>>);
+
+    impl Extension for InteractiveMarks {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::new("com.example.interactive_marks").unwrap()
+        }
+
+        fn register(&self, r: &mut Registrar) {
+            let clicks = self.0.clone();
+            r.history_annotator(
+                "interactive",
+                HistoryAnnotator::new(SlotSignal::default(), |_, commit, _| {
+                    if commit.id.as_ref() != "c00" {
+                        return HistoryRowAnnotation::default();
+                    }
+                    HistoryRowAnnotation::default()
+                        .with_trailing(
+                            RowMark::new(gpui::blue())
+                                .with_key("item-42")
+                                .with_label("#42")
+                                .with_tooltip("Item #42 · Open"),
+                        )
+                        .with_trailing(
+                            RowMark::new(gpui::green())
+                                .with_key("status-ok")
+                                .with_glyph(gitcomet_extension_api::RowGlyph::Text("✓".into()))
+                                .with_tooltip("Status passed")
+                                .borderless(),
+                        )
+                })
+                .with_mark_click(move |_, commit_id, target, _| {
+                    clicks
+                        .borrow_mut()
+                        .push((commit_id.as_ref().to_owned(), target.clone()));
+                }),
+            );
+        }
+    }
+
+    cx.update(|cx| {
+        crate::view::extension_host::install(
+            Registry::build(vec![Box::new(InteractiveMarks(clicks.clone()))]).unwrap(),
+            cx,
+        )
+    });
+    let (store, events) = AppStore::new_test(Arc::new(BlockingBackend));
+    let (view, cx) =
+        cx.add_window_view(|window, cx| GitCometView::new(store, events, None, window, cx));
+    let repo_id = RepoId(1);
+    let commits = vec![
+        commit("c00", &[], "annotated commit"),
+        commit("c01", &[], "plain commit"),
+    ];
+    let page = Arc::new(log_page(commits, None));
+    let mut repo = RepoState::new_opening(
+        repo_id,
+        RepoSpec {
+            workdir: PathBuf::from("/tmp/history-mark-click"),
+        },
+    );
+    repo.open = Loadable::Ready(());
+    repo.repository_mode = Some(gitcomet_core::domain::RepositoryMode::WorkingTree);
+    repo.history_state.history_scope = LogScope::AllBranches;
+    repo.branches = Loadable::Ready(Arc::new(vec![branch("main", "c00")]));
+    repo.branches_rev = 1;
+    repo.remote_branches = Loadable::Ready(Arc::new(Vec::new()));
+    repo.remote_branches_rev = 1;
+    repo.tags = Loadable::Ready(Arc::new(Vec::new()));
+    repo.tags_rev = 1;
+    repo.worktrees = Loadable::Ready(Arc::new(Vec::new()));
+    repo.submodules = Loadable::Ready(Arc::new(Vec::new()));
+    repo.stashes = Loadable::Ready(Arc::new(Vec::new()));
+    repo.history_state.log = Loadable::Ready(page);
+    repo.history_state.log_rev = 1;
+    let state = Arc::new(AppState {
+        repos: vec![repo],
+        active_repo: Some(repo_id),
+        ..AppState::test_default()
+    });
+    set_history_view_state_for_tests(cx, &view, state.clone());
+    ensure_history_cache_for_tests(cx, &view, state);
+    wait_until(cx, "history rows", |cx| {
+        cx.debug_bounds("history_row_1").is_some()
+    });
+
+    let row0 = cx.debug_bounds("history_row_0").expect("row 0");
+    let message = cx
+        .debug_bounds("history_message_header_cell")
+        .expect("message column");
+
+    // Sweep across the trailing edge of row 0 to find both marks' tooltips.
+    let mut found_item_pos = None;
+    let mut found_status_pos = None;
+    let mut x = message.right() - px(2.0);
+    while x > message.right() - px(96.0) {
+        let pos = point(x, row0.center().y);
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        match crate::view::test_support::tooltip_text(cx, &view).as_deref() {
+            Some("Status passed") if found_status_pos.is_none() => found_status_pos = Some(pos),
+            Some("Item #42 · Open") if found_item_pos.is_none() => found_item_pos = Some(pos),
+            _ => {}
+        }
+        x -= px(2.0);
+    }
+    let status_pos = found_status_pos.expect("borderless status mark tooltip");
+    let item_pos = found_item_pos.expect("item chip tooltip");
+
+    // Left-click both marks and verify the annotator's click callback receives each target.
+    for pos in [item_pos, status_pos] {
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(pos, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(pos, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    let recorded = clicks.borrow();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "both marks should fire click: {recorded:?}"
+    );
+    assert_eq!(recorded[0].0, "c00");
+    assert_eq!(recorded[0].1.keys, vec![SharedString::from("item-42")]);
+    assert_eq!(recorded[1].0, "c00");
+    assert_eq!(recorded[1].1.keys, vec![SharedString::from("status-ok")]);
+}
+
+#[gpui::test]
+fn left_click_on_mark_rejects_drag_release_outside_and_stale_press(cx: &mut gpui::TestAppContext) {
+    let clicks: Rc<RefCell<Vec<(String, MarkTarget)>>> = Rc::new(RefCell::new(Vec::new()));
+    struct WideMark(Rc<RefCell<Vec<(String, MarkTarget)>>>);
+
+    impl Extension for WideMark {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::new("com.example.wide_mark").unwrap()
+        }
+
+        fn register(&self, r: &mut Registrar) {
+            let clicks = self.0.clone();
+            r.history_annotator(
+                "wide",
+                HistoryAnnotator::new(SlotSignal::default(), |_, commit, _| {
+                    if commit.id.as_ref() != "c00" {
+                        return HistoryRowAnnotation::default();
+                    }
+                    HistoryRowAnnotation::default().with_trailing(
+                        RowMark::new(gpui::blue())
+                            .with_key("pr-12345")
+                            .with_label("#12345")
+                            .with_tooltip("PR #12345 · Open"),
+                    )
+                })
+                .with_mark_click(move |_, commit_id, target, _| {
+                    clicks
+                        .borrow_mut()
+                        .push((commit_id.as_ref().to_owned(), target.clone()));
+                }),
+            );
+        }
+    }
+
+    cx.update(|cx| {
+        crate::view::extension_host::install(
+            Registry::build(vec![Box::new(WideMark(clicks.clone()))]).unwrap(),
+            cx,
+        )
+    });
+    let (store, events) = AppStore::new_test(Arc::new(BlockingBackend));
+    let (view, cx) =
+        cx.add_window_view(|window, cx| GitCometView::new(store, events, None, window, cx));
+    let repo_id = RepoId(1);
+    let commits = vec![
+        commit("c00", &[], "annotated commit"),
+        commit("c01", &[], "plain commit"),
+    ];
+    let page = Arc::new(log_page(commits, None));
+    let mut repo = RepoState::new_opening(
+        repo_id,
+        RepoSpec {
+            workdir: PathBuf::from("/tmp/history-mark-drag-cancel"),
+        },
+    );
+    repo.open = Loadable::Ready(());
+    repo.repository_mode = Some(gitcomet_core::domain::RepositoryMode::WorkingTree);
+    repo.history_state.history_scope = LogScope::AllBranches;
+    repo.branches = Loadable::Ready(Arc::new(vec![branch("main", "c00")]));
+    repo.branches_rev = 1;
+    repo.remote_branches = Loadable::Ready(Arc::new(Vec::new()));
+    repo.remote_branches_rev = 1;
+    repo.tags = Loadable::Ready(Arc::new(Vec::new()));
+    repo.tags_rev = 1;
+    repo.worktrees = Loadable::Ready(Arc::new(Vec::new()));
+    repo.submodules = Loadable::Ready(Arc::new(Vec::new()));
+    repo.stashes = Loadable::Ready(Arc::new(Vec::new()));
+    repo.history_state.log = Loadable::Ready(page);
+    repo.history_state.log_rev = 1;
+    let state = Arc::new(AppState {
+        repos: vec![repo],
+        active_repo: Some(repo_id),
+        ..AppState::test_default()
+    });
+    set_history_view_state_for_tests(cx, &view, state.clone());
+    ensure_history_cache_for_tests(cx, &view, state);
+    wait_until(cx, "history rows", |cx| {
+        cx.debug_bounds("history_row_1").is_some()
+    });
+
+    let row0 = cx.debug_bounds("history_row_0").expect("row 0");
+    let message = cx
+        .debug_bounds("history_message_header_cell")
+        .expect("message column");
+
+    // Locate the full horizontal span of the `#12345` chip via its tooltip.
+    let mut chip_xs = Vec::new();
+    let mut x = message.right() - px(2.0);
+    while x > message.right() - px(120.0) {
+        let pos = point(x, row0.center().y);
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        if crate::view::test_support::tooltip_text(cx, &view).as_deref() == Some("PR #12345 · Open")
+        {
+            chip_xs.push(x);
+        }
+        x -= px(2.0);
+    }
+    assert!(
+        chip_xs.len() >= 5,
+        "expected chip wide enough for >4px drag test, got {} samples",
+        chip_xs.len()
+    );
+    let chip_right = chip_xs[0];
+    let chip_left = *chip_xs.last().unwrap();
+    let chip_mid = point((chip_left + chip_right) * 0.5, row0.center().y);
+    let outside = point(message.center().x, row0.center().y);
+
+    // 1. Press on chip, release outside chip: must not fire click.
+    cx.simulate_mouse_move(chip_mid, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        chip_mid,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        outside,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(outside, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        clicks.borrow().is_empty(),
+        "release outside chip must not click"
+    );
+
+    // 2. Stale press reset after release outside: a bare mouse_up back on the chip must not fire.
+    cx.simulate_mouse_move(chip_mid, None, gpui::Modifiers::default());
+    cx.simulate_mouse_up(
+        chip_mid,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(
+        clicks.borrow().is_empty(),
+        "stale press must be cleared after mouse_up"
+    );
+
+    // 3. Stale press reset when mouse moves with no button pressed (e.g., released outside window).
+    cx.simulate_mouse_move(chip_mid, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        chip_mid,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(chip_mid, None, gpui::Modifiers::default());
+    cx.simulate_mouse_up(
+        chip_mid,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(
+        clicks.borrow().is_empty(),
+        "pointer move with no pressed button must clear pending mark press"
+    );
+
+    // 4. Drag > 4px inside the same chip: must cancel the click.
+    let drag_start = point(chip_left + px(1.0), row0.center().y);
+    let drag_end = point(chip_right - px(1.0), row0.center().y);
+    assert!(
+        (drag_end - drag_start).magnitude() > 4.0,
+        "drag test span must exceed 4px"
+    );
+    cx.simulate_mouse_move(drag_start, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        drag_start,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        drag_end,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        drag_end,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(
+        clicks.borrow().is_empty(),
+        "drag >4px inside chip must cancel click"
+    );
+
+    // 5. A normal single click within 4px still fires cleanly.
+    cx.simulate_mouse_move(chip_mid, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        chip_mid,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        chip_mid,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(clicks.borrow().len(), 1);
+    assert_eq!(clicks.borrow()[0].0, "c00");
+    assert_eq!(
+        clicks.borrow()[0].1.keys,
+        vec![SharedString::from("pr-12345")]
+    );
+}

@@ -1137,9 +1137,9 @@ impl JobLogView {
                     .text_size(theme.ui_text(TypeScale::BODY))
                     .child(job.name.clone()),
             )
-            .child(state.badge(theme))
+            .child(state.badge(theme, scale))
             .children(duration.map(|duration| {
-                ui::pill(theme, duration, quiet).font_family(UI_MONOSPACE_FONT_FAMILY)
+                ui::pill(theme, scale, duration, quiet).font_family(UI_MONOSPACE_FONT_FAMILY)
             }));
         let runner = job.runner_name.as_ref().filter(|name| !name.is_empty());
         let meta = (runner.is_some() || !job.labels.is_empty()).then(|| {
@@ -1247,7 +1247,7 @@ impl JobLogView {
                 } else {
                     format!("{}s", label.to_lowercase())
                 };
-                ui::pill(theme, format!("{count} {noun}"), color)
+                ui::pill(theme, scale, format!("{count} {noun}"), color)
             });
         let open = self.annotations_open;
         let header = panel_header(

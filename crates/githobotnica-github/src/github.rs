@@ -3,8 +3,10 @@
 
 use crate::api::Client;
 use crate::auth::{self, SecretToken, Token, TokenSource};
+use gitcomet_core::identity::WindowKind;
+use gitcomet_extension_api::{HostError, RepositoryHandle, WindowHost};
 use gitcomet_ui_kit::gpui::prelude::*;
-use gitcomet_ui_kit::gpui::{App, BackgroundExecutor, Context, Entity, Global, Task};
+use gitcomet_ui_kit::gpui::{App, BackgroundExecutor, Context, Entity, Global, Task, WindowId};
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,7 @@ pub enum Account {
     SignedIn {
         client: Client,
         login: String,
+        avatar_url: Option<String>,
         source: TokenSource,
     },
     SignedOut(String),
@@ -33,6 +36,69 @@ pub struct GitHub {
 struct GitHubGlobal(Entity<GitHub>);
 
 impl Global for GitHubGlobal {}
+
+#[derive(Default)]
+struct OpenMainWindows(Vec<WindowHost>);
+
+impl Global for OpenMainWindows {}
+
+/// Registers an open main repository window so standalone Settings windows can
+/// inspect detected remotes and open a sign-in terminal in it.
+pub(crate) fn register_main_window(host: WindowHost, cx: &mut App) {
+    if host.kind() != WindowKind::Main {
+        return;
+    }
+    let windows = &mut cx.default_global::<OpenMainWindows>().0;
+    windows.retain(|existing| existing.id() != host.id());
+    windows.push(host);
+}
+
+/// Promotes `host` to the most recently active open main window.
+pub(crate) fn touch_main_window(host: &WindowHost, cx: &mut App) {
+    if host.kind() != WindowKind::Main {
+        return;
+    }
+    let windows = &mut cx.default_global::<OpenMainWindows>().0;
+    windows.retain(|existing| existing.id() != host.id());
+    windows.push(host.clone());
+}
+
+/// Removes a closed window from the open main window registry.
+pub(crate) fn unregister_main_window(window_id: WindowId, cx: &mut App) {
+    if cx.has_global::<OpenMainWindows>() {
+        cx.global_mut::<OpenMainWindows>()
+            .0
+            .retain(|existing| existing.id() != window_id);
+    }
+}
+
+/// Returns the most recently active open main `WindowHost` with an active
+/// repository, pruning any handles that report `HostError::WindowClosed`.
+pub(crate) fn active_main_repository(cx: &mut App) -> Option<(WindowHost, RepositoryHandle)> {
+    if !cx.has_global::<OpenMainWindows>() {
+        return None;
+    }
+    let hosts = cx.global::<OpenMainWindows>().0.clone();
+    let mut closed = Vec::new();
+    let mut found = None;
+    for host in hosts.into_iter().rev() {
+        match host.active_repository(cx) {
+            Ok(Some(repo)) => {
+                found = Some((host, repo));
+                break;
+            }
+            Ok(None) => {}
+            Err(HostError::WindowClosed) => closed.push(host.id()),
+            Err(_) => {}
+        }
+    }
+    if !closed.is_empty() {
+        cx.global_mut::<OpenMainWindows>()
+            .0
+            .retain(|existing| !closed.contains(&existing.id()));
+    }
+    found
+}
 
 /// The account, checked on first use.
 pub fn github(cx: &mut App) -> Entity<GitHub> {
@@ -80,10 +146,11 @@ impl GitHub {
             let account = match token {
                 Some(token) => IoPool::Api.run(&executor, move || {
                     let client = Client::for_host(token.value, host);
-                    match client.viewer() {
-                        Ok(login) => Account::SignedIn {
+                    match client.viewer_actor() {
+                        Ok(viewer) => Account::SignedIn {
                             client,
-                            login,
+                            login: viewer.login,
+                            avatar_url: viewer.avatar_url,
                             source: token.source,
                         },
                         Err(error) => Account::SignedOut(format!(

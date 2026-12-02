@@ -11,29 +11,30 @@ use crate::api::{
 use crate::files::FilesView;
 use crate::git::{PullCommits, PullRevision};
 use crate::github::{GitHub, IoPool, github, spawn_git_then_api, spawn_git_work};
-use crate::pull_detail::{PullDetailView, mono_chip};
+use crate::pull_detail::PullDetailView;
 use crate::remotes::{GitHubRemote, github_remotes};
 use crate::review_drafts::{self, ReviewChanges, ReviewKey, SavedComment};
 use crate::router::{self, Open};
 use crate::ui;
 use crate::util::auth_session;
 use gitcomet_extension_api::{
-    DialogHandle, DialogOptions, HostedAction, NotificationKind, RefMenuContext, RefMenuTarget,
-    RepositoryHandle, WindowHost,
+    DialogHandle, DialogOptions, HostedAction, HostedMenuItem, NotificationKind, RefMenuContext,
+    RefMenuTarget, RepositoryHandle, WindowHost,
 };
 use gitcomet_state::model::AppState;
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, Scrollbar, ScrollbarAxis, Segment, SegmentedControl, TextInput,
-    TextInputSecondarySubmit,
+    Banner, BannerTone, Button, ButtonStyle, Checkbox, ControlActivation,
+    ControlInteractionExt as _, InteractionState, InteractionStyle, MonoChip, Scrollbar,
+    ScrollbarAxis, Segment, SegmentedControl, TextInput, TextInputSecondarySubmit,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    App, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, ScrollHandle, SharedString,
-    Subscription, WeakEntity, Window, div, px,
+    App, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Pixels, Point, ScrollHandle,
+    SharedString, Subscription, WeakEntity, Window, div, point, px,
 };
 use gitcomet_ui_kit::restrict_scroll_to_vertical_axis;
-use gitcomet_ui_kit::theme::{AppTheme, StatusColorSet};
+use gitcomet_ui_kit::theme::{AppTheme, with_alpha};
 use gitcomet_ui_kit::ui_scale::UiScale;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -147,9 +148,14 @@ fn frame(
                         .overflow_y_scroll()
                         .track_scroll(scroll)
                         .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                        .child(body.flex().flex_col().gap_3().py_2()),
+                        // >= 3px horizontal inset preserves TextInput focus halos.
+                        .child(body.flex().flex_col().gap_3().px_1().py_2()),
                 ))
-                .child(Scrollbar::new("gh-dialog-scrollbar", scroll.clone()).render(theme)),
+                .child(
+                    Scrollbar::new("gh-dialog-scrollbar", scroll.clone())
+                        .auto_hide()
+                        .render(theme),
+                ),
         )
         .child(footer)
 }
@@ -164,7 +170,7 @@ fn footer(theme: AppTheme, cancel: impl IntoElement, primary: impl IntoElement) 
         .pt_2()
         .pb_1()
         .border_t_1()
-        .border_color(theme.colors.stroke.default)
+        .border_color(theme.colors.stroke.hairline)
         .child(cancel)
         .child(div().flex_1())
         .child(primary)
@@ -179,33 +185,6 @@ fn cancel_button<V: 'static>(
         let slot = slot(this).clone();
         close(&slot, cx);
     })
-}
-
-/// A notice in a status colour: a blocker or a warning.
-fn banner(
-    theme: AppTheme,
-    scale: UiScale,
-    tone: StatusColorSet,
-    text: impl Into<SharedString>,
-) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap_2()
-        .px_2()
-        .py_1p5()
-        .rounded(px(theme.radii.row))
-        .border_1()
-        .border_color(tone.border)
-        .bg(tone.background)
-        .text_color(tone.foreground)
-        .text_size(theme.ui_text(TypeScale::CAPTION))
-        .child(ui::icon(
-            "icons/warning.svg",
-            tone.foreground,
-            scale.scale_f32(13.0),
-        ))
-        .child(div().flex_1().min_w_0().child(text.into()))
 }
 
 // Merge ----------------------------------------------------------------------
@@ -291,8 +270,11 @@ pub fn open_merge(
                 &mut subscriptions,
                 cx,
             );
+            let preferred = crate::preferences::current().default_merge_method;
             MergeDialog {
-                method: if methods.contains(&MergeMethod::Squash) {
+                method: if methods.contains(&preferred) {
+                    preferred
+                } else if methods.contains(&MergeMethod::Squash) {
                     MergeMethod::Squash
                 } else {
                     methods[0]
@@ -420,7 +402,6 @@ impl Render for MergeDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
         let scale = UiScale::current(cx);
-        let status = theme.colors.status;
         let checks = &self.checks;
         let short = self.head.get(..7).unwrap_or(&self.head).to_string();
         let target = div()
@@ -435,64 +416,53 @@ impl Render for MergeDialog {
                     .text_color(theme.colors.foreground.primary)
                     .child(self.repo.slug()),
             )
-            .child(mono_chip(theme, self.head_label.clone()))
+            .child(MonoChip::new(self.head_label.clone()).render(theme, scale))
             .child("→")
-            .child(mono_chip(theme, self.base.clone()))
+            .child(MonoChip::new(self.base.clone()).render(theme, scale))
             .child("at")
-            .child(mono_chip(theme, short));
-        let mut banners = Vec::new();
+            .child(MonoChip::new(short).render(theme, scale));
+        let mut checklist = Vec::new();
         if checks.conflicting {
-            banners.push(banner(
-                theme,
-                scale,
-                status.danger,
-                format!(
-                    "This branch has conflicts with {}. Resolve them before merging.",
-                    self.base
-                ),
-            ));
+            checklist.push(format!("Conflicts with {}", self.base));
         }
         if checks.failing > 0 {
-            banners.push(banner(
-                theme,
-                scale,
-                status.danger,
-                format!(
-                    "{} failing.",
-                    plural(checks.failing, "check is", "checks are")
-                ),
+            checklist.push(format!(
+                "{} failing",
+                plural(checks.failing, "check", "checks")
             ));
         }
         if checks.running > 0 {
-            banners.push(banner(
-                theme,
-                scale,
-                status.warning,
-                format!(
-                    "{} still running.",
-                    plural(checks.running, "check is", "checks are")
-                ),
+            checklist.push(format!(
+                "{} running",
+                plural(checks.running, "check", "checks")
             ));
         }
         if checks.changes_requested {
-            banners.push(banner(
-                theme,
-                scale,
-                status.warning,
-                "A reviewer requested changes.",
-            ));
+            checklist.push("Changes requested".to_string());
         }
         if checks.unresolved > 0 {
-            banners.push(banner(
-                theme,
-                scale,
-                status.warning,
-                format!(
-                    "{} unresolved.",
-                    plural(checks.unresolved, "review thread is", "review threads are")
-                ),
+            checklist.push(format!(
+                "{} unresolved",
+                plural(checks.unresolved, "review thread", "review threads")
             ));
         }
+        let summary_banner = (!checklist.is_empty()).then(|| {
+            let tone = if checks.conflicting || checks.failing > 0 {
+                BannerTone::Danger
+            } else {
+                BannerTone::Warning
+            };
+            let title = if checks.conflicting {
+                "Resolve merge conflicts before merging"
+            } else if checks.failing > 0 {
+                "Checks are failing"
+            } else {
+                "Review before merging"
+            };
+            Banner::new(tone, checklist.join(" · "))
+                .title(title)
+                .render(theme, scale)
+        });
         let mut methods = SegmentedControl::new("gh-merge-method");
         for method in &self.methods {
             methods = methods.segment(
@@ -521,7 +491,7 @@ impl Render for MergeDialog {
         });
         let body = div()
             .child(target)
-            .children(banners)
+            .children(summary_banner)
             .child(div().flex().child(methods))
             .when(self.method != MergeMethod::Rebase, |column| {
                 column
@@ -530,7 +500,7 @@ impl Render for MergeDialog {
             })
             .children(self.error.clone().map(|error| ui::error_text(theme, error)));
         let confirm = Button::new("gh-merge-confirm", "Confirm merge")
-            .style(ButtonStyle::Filled)
+            .style(ButtonStyle::Accent)
             .disabled(self.busy || checks.conflicting)
             .busy(self.busy)
             .on_click(theme, cx, |this, _, _, cx| this.merge(cx));
@@ -547,10 +517,14 @@ impl Render for MergeDialog {
 
 // Review ---------------------------------------------------------------------
 
-const VERDICTS: [(ReviewEvent, &str); 3] = [
-    (ReviewEvent::Comment, "Comment"),
-    (ReviewEvent::Approve, "Approve"),
-    (ReviewEvent::RequestChanges, "Request changes"),
+const VERDICTS: [(ReviewEvent, &str, &str); 3] = [
+    (ReviewEvent::Comment, "Comment", ui::ICON_COMMENT),
+    (ReviewEvent::Approve, "Approve", "icons/circle_check.svg"),
+    (
+        ReviewEvent::RequestChanges,
+        "Request changes",
+        "icons/circle_alert.svg",
+    ),
 ];
 
 /// GitHub takes an approval on its own; a comment or a change request needs
@@ -609,6 +583,7 @@ pub fn open_review(
                 key,
                 changes,
                 scroll: ScrollHandle::new(),
+                pending_scroll: ScrollHandle::new(),
                 error: None,
                 owner,
                 close,
@@ -632,6 +607,7 @@ pub struct ReviewDialog {
     _inputs: Vec<Subscription>,
     verdict: ReviewEvent,
     scroll: ScrollHandle,
+    pending_scroll: ScrollHandle,
     error: Option<SharedString>,
     owner: WeakEntity<PullDetailView>,
     close: CloseSlot,
@@ -761,16 +737,17 @@ impl Render for ReviewDialog {
         let theme = self.window.theme(cx);
         let scale = UiScale::current(cx);
         let account_changed = self.session != auth_session(self.github.read(cx));
-        let (pending, needs_comparison, recovery) = if account_changed {
-            (0, false, String::new())
+        let (pending_comments, needs_comparison, recovery) = if account_changed {
+            (Vec::new(), false, String::new())
         } else {
             let comparison = self.comparison(cx);
             (
-                self.pending(comparison.as_ref(), cx).len(),
+                self.pending(comparison.as_ref(), cx),
                 comparison.is_none() && self.key.has_drafts(&self.window, cx),
                 self.key.recover(&self.window, comparison.as_ref(), cx),
             )
         };
+        let pending = pending_comments.len();
         let busy = self.key.submitting(self.changes.read(cx));
         let note = match pending {
             _ if account_changed => {
@@ -784,30 +761,151 @@ impl Render for ReviewDialog {
             1 => "1 line comment will be submitted with this review.".to_string(),
             n => format!("{n} line comments will be submitted with this review."),
         };
-        let mut verdicts = SegmentedControl::new("gh-review-verdict");
-        for (index, (event, label)) in VERDICTS.into_iter().enumerate() {
-            verdicts = verdicts.segment(
-                Segment::new(
-                    SharedString::from(format!("gh-review-verdict-{index}")),
-                    label,
-                )
-                .selected(event == self.verdict)
-                .disabled(busy),
+        let status = theme.colors.status;
+        let verdict_tint = |event| match event {
+            ReviewEvent::Comment => theme.colors.accent.foreground,
+            ReviewEvent::Approve => status.success.foreground,
+            ReviewEvent::RequestChanges => status.danger.foreground,
+        };
+        let verdicts = div()
+            .id("gh-review-verdict")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .children(
+                VERDICTS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (event, label, icon))| {
+                        let interaction = InteractionStyle::new(theme).dim_when_disabled(true);
+                        let selected = event == self.verdict;
+                        let tint = verdict_tint(event);
+                        let selected_bg = with_alpha(tint, if theme.is_dark { 0.16 } else { 0.12 });
+                        let border = if selected {
+                            with_alpha(tint, if theme.is_dark { 0.50 } else { 0.40 })
+                        } else {
+                            theme.colors.stroke.hairline
+                        };
+                        let icon_color = if selected || event != ReviewEvent::Comment {
+                            tint
+                        } else {
+                            theme.colors.foreground.secondary
+                        };
+                        let text_color = if selected {
+                            theme.colors.foreground.primary
+                        } else {
+                            theme.colors.foreground.secondary
+                        };
+                        let state = InteractionState::default()
+                            .disabled(busy)
+                            .selected(selected, selected_bg);
+                        div()
+                            .id(SharedString::from(format!("gh-review-verdict-{index}")))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(theme.radii.row))
+                            .rounded_smoothing_ios()
+                            .border_1()
+                            .border_color(border)
+                            .when(!selected, |el| el.bg(theme.colors.surface.input))
+                            .text_size(theme.ui_text(TypeScale::CAPTION))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(text_color)
+                            .tab_index(0)
+                            .tab_stop(!busy)
+                            .control_interaction(interaction, state)
+                            .on_activate(
+                                busy,
+                                ControlActivation::ManagedFocus,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.key.submitting(this.changes.read(cx)) {
+                                        return;
+                                    }
+                                    this.verdict = event;
+                                    this.error = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(ui::icon(icon, icon_color, scale.scale_f32(13.0)))
+                            .child(div().truncate().child(label))
+                    }),
             );
-        }
-        let verdicts = verdicts.render(theme, scale, cx, |this, index, _, cx| {
-            if this.key.submitting(this.changes.read(cx)) {
-                return;
-            }
-            this.verdict = VERDICTS[index].0;
-            this.error = None;
-            cx.notify();
+        let pending_preview = (!pending_comments.is_empty()).then(|| {
+            let list = div()
+                .id("gh-review-pending-preview")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .max_h(scale.px(120.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.pending_scroll)
+                .p_2()
+                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
+                .children(pending_comments.iter().enumerate().map(|(ix, saved)| {
+                    let first_line = saved
+                        .comment
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or_default()
+                        .to_string();
+                    div()
+                        .id(("gh-review-pending-item", ix))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .text_size(theme.ui_text(TypeScale::CAPTION))
+                        .child(
+                            ui::tabular_div()
+                                .flex_none()
+                                .font_family(
+                                    gitcomet_ui_kit::font_preferences::EDITOR_MONOSPACE_FONT_FAMILY,
+                                )
+                                .text_color(theme.colors.foreground.secondary)
+                                .child(format!("{}:{}", saved.comment.path, saved.comment.line)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.colors.foreground.primary)
+                                .child(first_line),
+                        )
+                }));
+            div()
+                .relative()
+                .rounded(px(theme.radii.row))
+                .rounded_smoothing_ios()
+                .border_1()
+                .border_color(theme.colors.stroke.hairline)
+                .bg(theme.colors.surface.panel)
+                .overflow_hidden()
+                .child(restrict_scroll_to_vertical_axis(list))
+                .child(
+                    Scrollbar::new("gh-review-pending-scrollbar", self.pending_scroll.clone())
+                        .auto_hide()
+                        .render(theme),
+                )
         });
         let blocked = review_needs_words(self.verdict, self.body.read(cx).text(), pending);
         let body = div()
-            .child(div().flex().child(verdicts))
+            .child(verdicts)
             .child(self.body.clone())
             .child(ui::muted(theme, note))
+            .children(pending_preview)
             .when(!recovery.is_empty(), |body| {
                 body.child(
                     Button::new("gh-review-recover", "Copy previous review drafts").on_click(
@@ -826,7 +924,7 @@ impl Render for ReviewDialog {
             .style(if self.verdict == ReviewEvent::RequestChanges {
                 ButtonStyle::Danger
             } else {
-                ButtonStyle::Filled
+                ButtonStyle::Accent
             })
             .disabled(busy || blocked || needs_comparison || account_changed)
             .busy(busy)
@@ -1123,6 +1221,86 @@ impl CreatePullDialog {
         }
     }
 
+    fn base_branches(&self, cx: &App) -> Vec<String> {
+        let target = &self.targets[self.target];
+        let mut names = Vec::new();
+        if let Some(default) = &target.default_branch
+            && !default.is_empty()
+        {
+            names.push(default.clone());
+        }
+        if let Ok(state) = self.window.state(cx)
+            && let Some(repo) = state
+                .repos
+                .iter()
+                .find(|repo| repo.id == self.repository.repo_id())
+        {
+            if let Some(remote_branches) = repo.remote_branches.ready() {
+                for branch in remote_branches.iter() {
+                    if branch.remote == target.remote
+                        && branch.name != "HEAD"
+                        && !names.contains(&branch.name)
+                    {
+                        names.push(branch.name.clone());
+                    }
+                }
+            }
+            if let Some(local_branches) = repo.branches.ready() {
+                for branch in local_branches.iter() {
+                    if !branch.name.is_empty() && !names.contains(&branch.name) {
+                        names.push(branch.name.clone());
+                    }
+                }
+            }
+        }
+        if names.len() > 1 {
+            let start = usize::from(
+                target
+                    .default_branch
+                    .as_deref()
+                    .is_some_and(|d| !d.is_empty()),
+            );
+            names[start..].sort();
+        }
+        names
+    }
+
+    fn open_base_branch_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let current = ui::input_text(&self.base, cx);
+        let branches = self.base_branches(cx);
+        let mut items: Vec<_> = branches
+            .into_iter()
+            .map(|branch| {
+                let selected = branch == current;
+                let dialog = cx.weak_entity();
+                let label = branch.clone();
+                let item = HostedMenuItem::action(HostedAction::new(label, move |cx| {
+                    let _ = dialog.update(cx, |this, cx| {
+                        ui::set_input(&this.base, branch.clone(), cx);
+                        this.prefill(cx);
+                        cx.notify();
+                    });
+                }));
+                if selected {
+                    item.with_icon("icons/check.svg")
+                } else {
+                    item
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            items.push(HostedMenuItem::Header(
+                "No branches are available in this clone.".into(),
+            ));
+        }
+        if let Err(error) = self.window.open_menu(anchor, items, cx) {
+            let _ = self.window.report_error(error.to_string(), Vec::new(), cx);
+        }
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -1270,49 +1448,6 @@ fn humanize(branch: &str) -> String {
     }
 }
 
-/// A labelled on/off box.
-fn checkbox<V: 'static>(
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    theme: AppTheme,
-    scale: UiScale,
-    cx: &mut Context<V>,
-    toggle: impl Fn(&mut V, &mut Context<V>) + 'static,
-) -> impl IntoElement {
-    let size = scale.px(14.0);
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(size)
-                .rounded(px(theme.radii.row))
-                .border_1()
-                .border_color(if checked {
-                    theme.colors.accent.solid
-                } else {
-                    theme.colors.stroke.control
-                })
-                .when(checked, |box_| {
-                    box_.bg(theme.colors.accent.solid).child(ui::icon(
-                        "icons/check.svg",
-                        theme.colors.accent.on_solid,
-                        scale.scale_f32(11.0),
-                    ))
-                }),
-        )
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
-}
-
 impl Render for CreatePullDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
@@ -1324,7 +1459,7 @@ impl Render for CreatePullDialog {
             .items_center()
             .gap_1p5()
             .text_color(theme.colors.foreground.secondary)
-            .child(mono_chip(theme, self.head_label()))
+            .child(MonoChip::new(self.head_label()).render(theme, scale))
             .child("→")
             .child(
                 div()
@@ -1353,24 +1488,46 @@ impl Render for CreatePullDialog {
                     this.set_target(index, cx)
                 }))
         });
-        let draft = checkbox(
-            "gh-create-draft",
-            "Create as draft",
-            self.draft,
-            theme,
-            scale,
-            cx,
-            |this, cx| {
+        let base_field = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(ui::muted(theme, "Base branch"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().flex_1().min_w_0().child(self.base.clone()))
+                    .child(
+                        Button::new("gh-create-base-picker", "Branches")
+                            .end_slot(ui::icon(
+                                "icons/chevron_down.svg",
+                                theme.colors.foreground.secondary,
+                                scale.scale_f32(12.0),
+                            ))
+                            .disabled(self.busy.is_some())
+                            .on_click_with_bounds(theme, cx, |this, _, bounds, _, cx| {
+                                this.open_base_branch_menu(
+                                    point(bounds.left(), bounds.bottom()),
+                                    cx,
+                                );
+                            }),
+                    ),
+            );
+        let draft = Checkbox::new("gh-create-draft", self.draft)
+            .label("Create as draft")
+            .disabled(self.busy.is_some())
+            .on_toggle(theme, cx, |this, next, _, cx| {
                 if this.busy.is_none() {
-                    this.draft = !this.draft;
+                    this.draft = next;
                     cx.notify();
                 }
-            },
-        );
+            });
         let body = div()
             .child(route)
             .children(targets)
-            .child(ui::field(theme, "Base branch", &self.base))
+            .child(base_field)
             .child(ui::field(theme, "Title", &self.title))
             .child(ui::field(theme, "Description", &self.body))
             .child(draft)
@@ -1384,7 +1541,7 @@ impl Render for CreatePullDialog {
                 "Create pull request"
             },
         )
-        .style(ButtonStyle::Filled)
+        .style(ButtonStyle::Accent)
         .disabled(self.busy.is_some())
         .busy(self.busy.is_some())
         .on_click(theme, cx, |this, _, _, cx| this.create(cx));
@@ -1553,7 +1710,7 @@ impl Render for NewIssueDialog {
             .child(ui::field(theme, "Description", &self.body))
             .children(self.error.clone().map(|error| ui::error_text(theme, error)));
         let create = Button::new("gh-issue-create", "Create issue")
-            .style(ButtonStyle::Filled)
+            .style(ButtonStyle::Accent)
             .disabled(self.busy)
             .busy(self.busy)
             .on_click(theme, cx, |this, _, _, cx| this.create(cx));

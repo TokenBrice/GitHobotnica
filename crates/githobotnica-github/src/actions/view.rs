@@ -28,7 +28,6 @@ use gitcomet_ui_kit::gpui::{
     Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window, div, point, uniform_list,
 };
-use gitcomet_ui_kit::interaction::focus_outline;
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
@@ -1605,68 +1604,70 @@ impl ActionsView {
             .flex_col()
             .justify_center()
             .gap_1()
-            .px_2()
+            .pl(scale.px(10.0))
+            .pr_2()
             .interactive_row(
                 InteractiveRowStyle::new(theme, theme.colors.surface.canvas),
                 InteractiveRowState::default()
                     .selected(selected, theme.colors.interaction.selected_background),
-            )
-            .when(focused && self.cursor == Some(id), |row| {
-                row.shadow(vec![focus_outline(theme.colors.interaction.focus_ring)])
-            })
-            .when(selected, |row| {
-                row.child(search_list::selection_bar(theme, scale))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.show_from_list(id, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .id(("gh-actions-run-state", id))
-                            .flex_none()
-                            .child(state.indicator(
-                                ("gh-actions-run-indicator", id),
-                                theme,
-                                scale.scale_f32(14.0),
-                            ))
-                            .gitcomet_tooltip(theme, state.label().into()),
-                    )
-                    .child(
-                        div()
-                            .id(("gh-actions-run-title", id))
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone())
-                            .gitcomet_tooltip(theme, title.into()),
-                    ),
-            )
-            .child(
-                div()
-                    .id(("gh-actions-run-meta", id))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .text_size(theme.ui_text(TypeScale::CAPTION))
-                    .text_color(theme.colors.foreground.secondary)
-                    .child(div().min_w_0().truncate().child(workflow))
-                    .when(!branch.is_empty(), |line| {
-                        line.child(branch_chip(theme, branch.to_owned()))
-                    })
-                    .child(div().min_w_0().truncate().child(actor.to_owned()))
-                    .child(div().flex_none().child(age))
-                    .when_some(duration, |line, duration| {
-                        line.child(div().flex_none().child(duration))
-                    })
-                    .gitcomet_tooltip(theme, metadata.into()),
             );
+        let row = search_list::apply_row_focus_and_selection(
+            row,
+            selected,
+            focused && self.cursor == Some(id),
+            theme,
+            scale,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.show_from_list(id, window, cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .id(("gh-actions-run-state", id))
+                        .flex_none()
+                        .child(state.indicator(
+                            ("gh-actions-run-indicator", id),
+                            theme,
+                            scale.scale_f32(14.0),
+                        ))
+                        .gitcomet_tooltip(theme, state.label().into()),
+                )
+                .child(
+                    div()
+                        .id(("gh-actions-run-title", id))
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone())
+                        .gitcomet_tooltip(theme, title.into()),
+                ),
+        )
+        .child(
+            div()
+                .id(("gh-actions-run-meta", id))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .text_size(theme.ui_text(TypeScale::CAPTION))
+                .text_color(theme.colors.foreground.secondary)
+                .child(div().min_w_0().truncate().child(workflow))
+                .when(!branch.is_empty(), |line| {
+                    line.child(branch_chip(theme, branch.to_owned()))
+                })
+                .child(div().min_w_0().truncate().child(actor.to_owned()))
+                .child(div().flex_none().child(age))
+                .when_some(duration, |line, duration| {
+                    line.child(div().flex_none().child(duration))
+                })
+                .gitcomet_tooltip(theme, metadata.into()),
+        );
         div()
             .h(row_height(scale))
             .flex_none()
@@ -1921,7 +1922,15 @@ impl Render for ActionsView {
             cx.defer_in(window, |_, _, cx| cx.notify());
         }
         let list = if hidden {
-            search_list::collapsed_pane("gh-actions-show", theme, cx, Self::toggle_pane)
+            search_list::collapsed_pane(
+                "gh-actions-show",
+                theme,
+                scale,
+                None,
+                cx,
+                Self::toggle_pane,
+                Self::toggle_pane,
+            )
         } else {
             div()
                 .flex()
@@ -2271,6 +2280,7 @@ mod tests {
                 Account::SignedIn {
                     client,
                     login: "octo".into(),
+                    avatar_url: None,
                     source: TokenSource::GitHubCli,
                 },
                 cx,

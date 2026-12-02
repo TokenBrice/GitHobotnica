@@ -1940,7 +1940,10 @@ impl GitCometView {
             Slot::Details => self.details_pane.update(cx, |_, cx| cx.notify()),
             Slot::Sidebar => self.sidebar_pane.update(cx, |_, cx| cx.notify()),
             Slot::History => self.main_pane.update(cx, |pane, cx| {
-                pane.history_view.update(cx, |_, cx| cx.notify());
+                pane.history_view.update(cx, |history, cx| {
+                    history.clear_annotation_mark_hover(cx);
+                    cx.notify();
+                });
             }),
             _ => cx.notify(),
         }

@@ -463,9 +463,11 @@ fn line_range(start: u32, offset: u32) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn comment_menu(
     context: &RepositoryViewContext,
     anchor: Point<Pixels>,
+    noun: &str,
     number: u64,
     branch: Option<&str>,
     (author, body): (&str, &str),
@@ -483,7 +485,7 @@ pub(crate) fn comment_menu(
     });
     let mut draft = Draft::new(
         context,
-        format!("PR #{number} comment by {author}"),
+        format!("{noun} #{number} comment by {author}"),
         body.to_owned(),
         DraftKind::PrComment {
             pr_number: number,

@@ -576,6 +576,7 @@ fn history_table_row(
     let crate::view::panes::history::annotations::RowAnnotation {
         annotation,
         mark_menus,
+        mark_clicks,
     } = row;
     let context_menu_active = active_context_menu_invoker.is_some_and(|active| {
         history_canvas::history_row_menu_is_open(active, repo_id, commit.id.as_ref())
@@ -635,6 +636,7 @@ fn history_table_row(
         comparison_mark,
         worktree_chips_left.clone(),
         mark_menus,
+        mark_clicks,
         mark_menus
             .iter()
             .any(Option::is_some)

@@ -11,6 +11,7 @@ mod git;
 mod github;
 mod hobotnica;
 mod issues;
+mod preferences;
 mod pull_detail;
 mod pulls;
 pub mod remotes;
@@ -48,10 +49,11 @@ impl Extension for GitHubExtension {
 
     fn window_opened(
         &self,
-        _: WindowHost,
+        host: WindowHost,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Option<Box<dyn WindowExtension>> {
+        github::register_main_window(host, cx);
         Some(Box::new(GitHubWindow))
     }
 
@@ -123,7 +125,9 @@ impl Extension for GitHubExtension {
                     cx.new(|cx| settings::AccountSettings::new(context, cx))
                         .into()
                 })
-                .with_keywords("github account token login gh pull request"),
+                .with_keywords(
+                    "github account token login gh pull request rate limit merge history badges",
+                ),
             )
             .command(
                 "show-pulls",
@@ -295,11 +299,15 @@ impl WindowExtension for GitHubWindow {
     fn on_event(&mut self, event: &ShellEvent, host: &WindowHost, cx: &mut App) {
         match event {
             ShellEvent::WindowClosed => {
+                github::unregister_main_window(host.id(), cx);
                 hobotnica::forget(host.id(), None, cx);
                 commit_details::CommitDetails::new().close_window(host.id());
                 router::close_window(host.id(), cx);
                 review_drafts::close_window(host.id(), cx);
                 status::close_window(host.id(), cx);
+            }
+            ShellEvent::RepositoryOpened(_) => {
+                github::touch_main_window(host, cx);
             }
             ShellEvent::RepositoryClosed(repository) => {
                 hobotnica::forget(host.id(), Some(repository), cx);
@@ -308,6 +316,7 @@ impl WindowExtension for GitHubWindow {
                 router::close_repository(repository, cx);
             }
             ShellEvent::RepositoryHandoff(repository, handoff) => {
+                github::touch_main_window(host, cx);
                 cx.default_global::<hobotnica::Handoffs>()
                     .0
                     .insert(repository.clone(), handoff.clone());
@@ -324,6 +333,7 @@ impl WindowExtension for GitHubWindow {
                 }
             }
             ShellEvent::ActiveRepositoryChanged(active) => {
+                github::touch_main_window(host, cx);
                 router::suspend_reads(host.id(), active.as_ref(), cx)
             }
             ShellEvent::ThemeChanged => commit_details::CommitDetails::new().redraw(),

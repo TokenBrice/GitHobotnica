@@ -11,21 +11,24 @@ use crate::util::auth_session;
 use gitcomet_extension_api::{RepositoryHandle, RepositoryViewContext, SettingsTarget};
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
-    Button, ButtonSlot, ButtonStyle, ROW_HIGHLIGHT_INSET_PX, ResizeGripAxis, TextInput,
-    TextInputOptions, resize_grip, skeleton,
+    Button, ButtonSlot, ButtonStyle, ROW_HIGHLIGHT_INSET_PX, ResizeGripAxis, SplitDivider,
+    TextInput, TextInputOptions, inline_icon_button, shortcut_keys_compact, skeleton_shimmer,
 };
+use gitcomet_ui_kit::font_preferences::ui_tabular_font_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, App, Context, CursorStyle, DragMoveEvent, DragMoveRefresh, Entity, Keystroke,
-    MouseButton, MouseDownEvent, Pixels, ScrollStrategy, SharedString, Subscription,
+    AnyElement, App, Context, Div, DragMoveEvent, DragMoveRefresh, Entity, Keystroke, MouseButton,
+    MouseDownEvent, Pixels, ScrollStrategy, SharedString, Stateful, Subscription,
     UniformListScrollHandle, WeakEntity, Window, div, px, relative, uniform_list,
 };
+use gitcomet_ui_kit::interaction::focus_outline;
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
 use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, restrict_scroll_to_vertical_axis};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -162,12 +165,18 @@ pub enum SearchAction {
     Leave,
 }
 
+/// Optional client-side filter predicate for [`SearchList`].
+pub type RowFilter<T> = Rc<dyn Fn(&T) -> bool>;
+
 /// One list's rows, search, selection, and pane.
 pub struct SearchList<T> {
     pub list: Load<Page<T>>,
     /// A reload in flight while the loaded rows stay up.
     refreshing: bool,
     loading_more: bool,
+    /// Prevents queuing duplicate deferred auto-pagination calls across frames
+    /// before `load_more` sets `loading_more = true`.
+    auto_load_queued: bool,
     /// A reload or next page that failed while rows were up.
     error: Option<(SharedString, Retry)>,
     request: u64,
@@ -183,6 +192,8 @@ pub struct SearchList<T> {
     text: String,
     /// Filters loaded rows as the user types, lowercased.
     needle: String,
+    /// Optional client-side filter predicate (e.g., Drafts / Failing CI chips).
+    extra_filter: Option<RowFilter<T>>,
     /// Indices into the page of the rows shown.
     visible: Vec<usize>,
     scroll: UniformListScrollHandle,
@@ -214,6 +225,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
             list: Load::Idle,
             refreshing: false,
             loading_more: false,
+            auto_load_queued: false,
             error: None,
             request: 0,
             read_task: None,
@@ -224,6 +236,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
             search: cx.new(|cx| TextInput::new_inert(options, cx)),
             text: String::new(),
             needle: String::new(),
+            extra_filter: None,
             visible: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             row_height: px(0.0),
@@ -256,6 +269,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         self.resume_read = false;
         self.request += 1;
         self.loading_more = false;
+        self.auto_load_queued = false;
         self.error = None;
         let Some(fetch) = fetch else {
             self.list = Load::Idle;
@@ -311,6 +325,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         access: fn(&mut V) -> &mut Self,
         cx: &mut Context<V>,
     ) {
+        self.auto_load_queued = false;
         if self.loading_more || self.refreshing || self.session != session {
             return;
         }
@@ -338,7 +353,13 @@ impl<T: Listed + Send + 'static> SearchList<T> {
                     return;
                 }
                 match (result, &mut list.list) {
-                    (Ok(more), Load::Ready(page)) => page.append(more),
+                    (Ok(more), Load::Ready(page)) => {
+                        let empty = more.items.is_empty();
+                        page.append(more);
+                        if empty {
+                            page.next = None;
+                        }
+                    }
                     (Err(error), _) => {
                         list.error = Some((error.to_string().into(), Retry::More));
                     }
@@ -356,6 +377,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         if self.read_task.take().is_some() {
             self.resume_read = matches!(self.list, Load::Loading) || self.refreshing;
             self.loading_more = false;
+            self.auto_load_queued = false;
             self.refreshing = false;
         }
     }
@@ -381,6 +403,41 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         self.list.ready().map_or(&[], |page| page.items.as_slice())
     }
 
+    pub fn total_count(&self) -> Option<u64> {
+        self.list.ready().map(|page| page.total)
+    }
+
+    /// Sets an optional client-side predicate (such as quick-filter chips) and
+    /// immediately recomputes the visible indices.
+    pub fn set_extra_filter(&mut self, filter: Option<RowFilter<T>>) {
+        self.extra_filter = filter;
+        self.auto_load_queued = false;
+        self.refilter();
+    }
+
+    /// Whether rendering `range` nears the bottom of the loaded rows and should
+    /// fetch the next page automatically. Strictly guards against error,
+    /// rate-limit, and client-filter loops by refusing to auto-trigger when
+    /// `self.error.is_some()`, `self.needle` is non-empty, or `self.extra_filter`
+    /// is active (manual "Load more" in the footer still works while filtered).
+    pub fn should_auto_load_more(&self, range: &Range<usize>) -> bool {
+        !self.loading_more
+            && !self.refreshing
+            && !self.auto_load_queued
+            && self.error.is_none()
+            && self.needle.is_empty()
+            && self.extra_filter.is_none()
+            && self.list.ready().is_some_and(|page| page.next.is_some())
+            && !self.visible.is_empty()
+            && range.end.saturating_add(6) >= self.visible.len()
+    }
+
+    /// Marks an auto-pagination fetch as queued so consecutive frames do not
+    /// schedule duplicate deferred loads before `load_more` runs.
+    pub fn mark_auto_load_queued(&mut self) {
+        self.auto_load_queued = true;
+    }
+
     /// Whether `number` is newer than every loaded row: one just created.
     pub fn is_newer(&self, number: u64) -> bool {
         self.list.ready().is_some() && self.items().iter().all(|item| item.number() < number)
@@ -397,13 +454,17 @@ impl<T: Listed + Send + 'static> SearchList<T> {
 
     fn refilter(&mut self) {
         let needle = &self.needle;
+        let extra = self.extra_filter.as_deref();
         self.visible.clear();
         if let Load::Ready(page) = &self.list {
             self.visible.extend(
                 page.items
                     .iter()
                     .enumerate()
-                    .filter(|(_, item)| needle.is_empty() || item.matches(needle))
+                    .filter(|(_, item)| {
+                        (needle.is_empty() || item.matches(needle))
+                            && extra.is_none_or(|pred| pred(item))
+                    })
                     .map(|(index, _)| index),
             );
         }
@@ -421,6 +482,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
             return false;
         }
         self.needle = needle;
+        self.auto_load_queued = false;
         self.refilter();
         true
     }
@@ -614,7 +676,48 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         self.width = width.clamp(PANE_MIN, PANE_MAX);
     }
 
-    /// The draggable split between the list and what it shows.
+    /// Clearable full-width search bar with a trailing `×` clear button when
+    /// text is present and a compact `/` shortcut keycap hint when empty.
+    /// Keeps >= 3px outer padding so the text input's 2.5px focus halo is never
+    /// clipped by an ancestor container.
+    pub fn search_bar<V: 'static>(
+        &self,
+        clear_id: &'static str,
+        theme: AppTheme,
+        scale: UiScale,
+        on_clear: fn(&mut V, &mut Context<V>),
+        cx: &mut Context<V>,
+    ) -> AnyElement {
+        let has_text = self.has_text();
+        let trailing: AnyElement = if has_text {
+            inline_icon_button(
+                clear_id,
+                theme,
+                scale.px(20.0),
+                "icons/close.svg",
+                scale.px(12.0),
+                theme.colors.foreground.secondary,
+                true,
+            )
+            .on_click(cx.listener(move |view, _, _, cx| on_clear(view, cx)))
+            .gitcomet_tooltip(theme, "Clear search (Esc)".into())
+            .into_any_element()
+        } else {
+            shortcut_keys_compact("/", theme.colors.foreground.secondary, scale).into_any_element()
+        };
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p(scale.px(3.0))
+            .child(div().flex_1().min_w_0().child(self.search.clone()))
+            .child(div().flex_none().child(trailing))
+            .into_any_element()
+    }
+
+    /// The draggable split between the list and what it shows, backed by the
+    /// shared `SplitDivider`. Double-clicking resets to the default pane width.
     pub fn divider<V: 'static>(
         &self,
         id: &'static str,
@@ -630,33 +733,26 @@ impl<T: Listed + Send + 'static> SearchList<T> {
                 cx.notify();
             }
         };
-        div()
-            .id(id)
-            .group(id)
-            .flex_none()
-            .w(scale.px(6.0))
-            .h_full()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .child(resize_grip(
-                theme,
-                scale,
-                id,
-                ResizeGripAxis::Vertical,
-                self.resize.is_some(),
-                Some(theme.colors.stroke.default),
-            ))
+        SplitDivider::new(id, id, ResizeGripAxis::Vertical)
+            .thickness(scale.px(6.0))
+            .dragging(self.resize.is_some())
+            .idle_line(Some(theme.colors.stroke.hairline))
+            .on_drag_start(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                gitcomet_ui_kit::press_gesture::claim_press(cx);
+                let list = access(view);
+                list.resize = Some((event.position.x, list.width));
+                cx.notify();
+            }))
+            .on_double_click(cx.listener(move |view, _, _, cx| {
+                let list = access(view);
+                list.resize = None;
+                list.set_width(PANE_DEFAULT);
+                ended(view, cx);
+                cx.notify();
+            }))
+            .render(theme, scale)
             .on_drag(PaneResize, |_, _, _, cx| cx.new(|_| DragGhost))
             .drag_move_refresh(DragMoveRefresh::Preview)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    gitcomet_ui_kit::press_gesture::claim_press(cx);
-                    let list = access(view);
-                    list.resize = Some((event.position.x, list.width));
-                    cx.notify();
-                }),
-            )
             .on_drag_move(
                 cx.listener(move |view, event: &DragMoveEvent<PaneResize>, _, cx| {
                     let list = access(view);
@@ -700,7 +796,8 @@ impl<T: Listed + Send + 'static> SearchList<T> {
     }
 
     /// The list area: placeholder rows while loading, the failure with a
-    /// retry, the rows, or why there are none.
+    /// retry, the rows (with guarded auto-pagination near the end), or why
+    /// there are none.
     #[allow(clippy::too_many_arguments)]
     pub fn content<V: 'static>(
         &mut self,
@@ -709,14 +806,18 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         row_height: Pixels,
         theme: AppTheme,
         scale: UiScale,
+        window: &Window,
         cx: &mut Context<V>,
+        access: fn(&mut V) -> &mut Self,
         rows: impl Fn(&mut V, Range<usize>, &mut Window, &mut Context<V>) -> Vec<AnyElement> + 'static,
         more: fn(&mut V, &mut Context<V>),
         reload: fn(&mut V, &mut Context<V>),
     ) -> AnyElement {
         self.row_height = row_height;
         let page = match &self.list {
-            Load::Idle | Load::Loading => return placeholder_rows(theme, scale, row_height),
+            Load::Idle | Load::Loading => {
+                return placeholder_rows(theme, scale, row_height, window, cx);
+            }
             Load::Failed(error) => {
                 return ui::error_state(
                     theme,
@@ -737,20 +838,32 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         }
         let footer = self.footer(noun, theme, scale, cx, more, reload);
         let body = if self.visible.is_empty() {
-            ui::empty(
-                theme,
+            let msg = if self.has_text() {
                 format!(
                     "Nothing loaded matches “{}”. Press Enter to search GitHub.",
                     self.text.trim()
-                ),
-            )
-            .into_any_element()
+                )
+            } else {
+                format!("No loaded {noun} match the active quick filters.")
+            };
+            ui::empty(theme, msg).into_any_element()
         } else {
-            let list = uniform_list(id, self.visible.len(), cx.processor(rows))
-                .size_full()
-                .pt(scale.px(2.0))
-                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                .track_scroll(&self.scroll);
+            let list = uniform_list(
+                id,
+                self.visible.len(),
+                cx.processor(move |view, range: Range<usize>, window, cx| {
+                    let list = access(view);
+                    if list.should_auto_load_more(&range) {
+                        list.mark_auto_load_queued();
+                        cx.defer_in(window, move |view, _, cx| more(view, cx));
+                    }
+                    rows(view, range, window, cx)
+                }),
+            )
+            .size_full()
+            .pt(scale.px(2.0))
+            .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
+            .track_scroll(&self.scroll);
             div()
                 .relative()
                 .size_full()
@@ -760,6 +873,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
                         SharedString::from(format!("{id}-scrollbar")),
                         self.scroll.clone(),
                     )
+                    .auto_hide()
                     .render(theme),
                 )
                 .into_any_element()
@@ -788,7 +902,7 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         };
         let shown = page.items.len();
         let mut summary = format!("{shown} of {} {noun}", page.total);
-        if !self.needle.is_empty() {
+        if !self.needle.is_empty() || self.extra_filter.is_some() {
             summary.push_str(&format!(" · {} shown", self.visible.len()));
         }
         let row = div()
@@ -800,9 +914,10 @@ impl<T: Listed + Send + 'static> SearchList<T> {
             .px_3()
             .py_1p5()
             .border_t_1()
-            .border_color(theme.colors.stroke.default)
+            .border_color(theme.colors.stroke.hairline)
             .text_size(theme.ui_text(TypeScale::CAPTION))
             .text_color(theme.colors.foreground.secondary)
+            .font_features(ui_tabular_font_features())
             .child(div().min_w(px(0.0)).truncate().child(summary));
         let action = if let Some((error, retry)) = &self.error {
             let retry = *retry;
@@ -855,8 +970,14 @@ impl<T: Listed + Send + 'static> SearchList<T> {
     }
 }
 
-/// Stand-in rows shaped like the ones on their way.
-fn placeholder_rows(theme: AppTheme, scale: UiScale, row_height: Pixels) -> AnyElement {
+/// Structured avatar + 2-line shimmer skeleton rows matching row anatomy.
+pub fn placeholder_rows(
+    theme: AppTheme,
+    scale: UiScale,
+    row_height: Pixels,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     div()
         .size_full()
         .overflow_hidden()
@@ -864,46 +985,100 @@ fn placeholder_rows(theme: AppTheme, scale: UiScale, row_height: Pixels) -> AnyE
         .flex_col()
         .px(scale.px(ROW_HIGHLIGHT_INSET_PX))
         .pt(scale.px(2.0))
-        .children((0..12).map(|index| {
+        .children((0usize..10).map(|index| {
+            let avatar = scale.px(18.0);
             div()
                 .h(row_height)
                 .flex_none()
                 .flex()
-                .flex_col()
-                .justify_center()
-                .gap(scale.px(6.0))
-                .px_2()
+                .items_center()
+                .gap_2()
+                .px(scale.px(10.0))
                 .child(
-                    skeleton(theme)
-                        .h(scale.px(10.0))
-                        .w(relative(0.55 + (index % 3) as f32 * 0.12)),
+                    div()
+                        .size(avatar)
+                        .flex_none()
+                        .rounded(avatar * 0.5)
+                        .overflow_hidden()
+                        .child(skeleton_shimmer(
+                            ("gh-skel-avatar", index),
+                            theme,
+                            window,
+                            cx,
+                        )),
                 )
-                .child(skeleton(theme).h(scale.px(8.0)).w(relative(0.35)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(scale.px(6.0))
+                        .child(
+                            div()
+                                .h(scale.px(11.0))
+                                .w(relative(0.58 + (index % 3) as f32 * 0.11))
+                                .child(skeleton_shimmer(
+                                    ("gh-skel-title", index),
+                                    theme,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h(scale.px(8.0))
+                                .w(relative(0.36 + (index % 2) as f32 * 0.12))
+                                .child(skeleton_shimmer(
+                                    ("gh-skel-meta", index),
+                                    theme,
+                                    window,
+                                    cx,
+                                )),
+                        ),
+                )
         }))
         .into_any_element()
 }
 
-/// The selected row's leading accent: selection reads without colour
-/// filling the whole row, and hover never hides it.
+/// The selected row's leading accent, inset cleanly from the left edge so it
+/// never collides with the 2px inset keyboard focus ring.
 pub fn selection_bar(theme: AppTheme, scale: UiScale) -> AnyElement {
     div()
         .absolute()
-        .left_0()
-        .top(scale.px(6.0))
-        .bottom(scale.px(6.0))
+        .left(scale.px(3.0))
+        .top(scale.px(7.0))
+        .bottom(scale.px(7.0))
         .w(scale.px(2.0))
         .rounded(scale.px(1.0))
         .bg(theme.colors.accent.foreground)
         .into_any_element()
 }
 
-/// A row's comment count.
+/// Applies unified keyboard focus ring and inset left selection bar styling so
+/// the focus ring never clips or collides with `selection_bar`.
+pub fn apply_row_focus_and_selection(
+    row: Stateful<Div>,
+    selected: bool,
+    focused_cursor: bool,
+    theme: AppTheme,
+    scale: UiScale,
+) -> Stateful<Div> {
+    row.when(focused_cursor, |row| {
+        row.shadow(vec![focus_outline(theme.colors.interaction.focus_ring)])
+    })
+    .when(selected, |row| row.child(selection_bar(theme, scale)))
+}
+
+/// A row's comment count, formatted with tabular numerals.
 pub fn comment_chip(theme: AppTheme, scale: UiScale, count: u64) -> AnyElement {
     div()
         .flex()
         .flex_none()
         .items_center()
         .gap_0p5()
+        .font_features(ui_tabular_font_features())
         .child(ui::icon(
             ui::ICON_COMMENT,
             theme.colors.foreground.secondary,
@@ -913,24 +1088,67 @@ pub fn comment_chip(theme: AppTheme, scale: UiScale, count: u64) -> AnyElement {
         .into_any_element()
 }
 
-/// The hidden list's stand-in: a strip with a way back.
+/// The hidden list's stand-in: a sleek 28px vertical icon rail with expand
+/// chevron, search shortcut button, and an active filter indicator.
 pub fn collapsed_pane<V: 'static>(
     id: &'static str,
     theme: AppTheme,
+    scale: UiScale,
+    active_filter: Option<SharedString>,
     cx: &mut Context<V>,
     show: fn(&mut V, &mut Context<V>),
+    focus_search: fn(&mut V, &mut Context<V>),
 ) -> AnyElement {
+    let search_id: SharedString = format!("{id}-search").into();
+    let filter_id: SharedString = format!("{id}-filter-dot").into();
     div()
         .flex_none()
+        .w(scale.px(28.0))
         .h_full()
-        .p_1()
+        .py_1p5()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1p5()
+        .bg(theme.colors.surface.panel)
         .border_r_1()
-        .border_color(theme.colors.stroke.default)
+        .border_color(theme.colors.stroke.hairline)
         .child(
-            Button::new(id, "List")
-                .on_click(theme, cx, move |view, _, _, cx| show(view, cx))
-                .gitcomet_tooltip(theme, "Show the list ([)".into()),
+            inline_icon_button(
+                id,
+                theme,
+                scale.px(22.0),
+                "icons/chevron_right.svg",
+                scale.px(13.0),
+                theme.colors.foreground.secondary,
+                true,
+            )
+            .on_click(cx.listener(move |view, _, _, cx| show(view, cx)))
+            .gitcomet_tooltip(theme, "Show list ([)".into()),
         )
+        .child(
+            inline_icon_button(
+                search_id,
+                theme,
+                scale.px(22.0),
+                ui::ICON_SEARCH,
+                scale.px(13.0),
+                theme.colors.foreground.secondary,
+                true,
+            )
+            .on_click(cx.listener(move |view, _, _, cx| focus_search(view, cx)))
+            .gitcomet_tooltip(theme, "Search list (/)".into()),
+        )
+        .when_some(active_filter, |rail, label| {
+            rail.child(
+                div()
+                    .id(filter_id)
+                    .size(scale.px(6.0))
+                    .rounded(scale.px(3.0))
+                    .bg(theme.colors.accent.foreground)
+                    .gitcomet_tooltip(theme, format!("Active filter: {label}").into()),
+            )
+        })
         .into_any_element()
 }
 
@@ -1186,5 +1404,74 @@ mod tests {
         assert!(matches_any(1234, "itl", ["Title"]));
         assert!(!matches_any(1234, "#9", ["Title"]));
         assert!(!matches_any(1234, "zzz", ["Title"]));
+    }
+
+    #[gpui::test]
+    fn auto_pagination_guards_against_error_and_in_flight_loops(cx: &mut gpui::TestAppContext) {
+        struct Dummy(u64);
+        impl Listed for Dummy {
+            fn number(&self) -> u64 {
+                self.0
+            }
+            fn matches(&self, needle: &str) -> bool {
+                self.0.to_string().contains(needle)
+            }
+        }
+        struct Holder(SearchList<Dummy>);
+
+        let holder = cx.new(|cx| {
+            let mut list = SearchList::<Dummy>::new("Search", cx);
+            list.list = Load::Ready(Page::for_test(
+                (1..=20).map(Dummy).collect(),
+                50,
+                Some("cursor-2".into()),
+            ));
+            list.refilter();
+            Holder(list)
+        });
+
+        holder.update(cx, |holder, cx| {
+            let list = &mut holder.0;
+            assert!(!list.should_auto_load_more(&(0..10)));
+            assert!(list.should_auto_load_more(&(8..14)));
+            assert!(list.should_auto_load_more(&(14..20)));
+
+            // Queued guard prevents duplicate triggers on consecutive frames.
+            list.mark_auto_load_queued();
+            assert!(!list.should_auto_load_more(&(14..20)));
+
+            // An early return from `load_more` must clear `auto_load_queued` so
+            // pagination cannot wedge.
+            list.load_more(Some(999), None, |h: &mut Holder| &mut h.0, cx);
+            assert!(!list.auto_load_queued);
+            assert!(list.should_auto_load_more(&(14..20)));
+
+            // Active client-side needle blocks auto-load and clears queued state.
+            list.mark_auto_load_queued();
+            list.text = "1".to_string();
+            assert!(list.sync_needle());
+            assert!(!list.auto_load_queued);
+            assert!(!list.should_auto_load_more(&(0..list.visible.len())));
+            list.text.clear();
+            assert!(list.sync_needle());
+            assert!(list.should_auto_load_more(&(14..20)));
+
+            // Active client-side extra_filter blocks auto-load and clears queued state.
+            list.mark_auto_load_queued();
+            list.set_extra_filter(Some(Rc::new(|item: &Dummy| item.0.is_multiple_of(2))));
+            assert!(!list.auto_load_queued);
+            assert!(!list.should_auto_load_more(&(0..list.visible.len())));
+            list.set_extra_filter(None);
+            assert!(list.should_auto_load_more(&(14..20)));
+
+            // Error guard strictly blocks automatic retry loops until manual Retry.
+            list.error = Some(("Rate limit exceeded".into(), Retry::More));
+            assert!(!list.should_auto_load_more(&(14..20)));
+            list.error = None;
+
+            // Loading guard prevents overlapping requests.
+            list.loading_more = true;
+            assert!(!list.should_auto_load_more(&(14..20)));
+        });
     }
 }

@@ -11,19 +11,20 @@ use crate::search_list::{
 use crate::ui;
 use crate::util::{ago, auth_session};
 use gitcomet_extension_api::{
-    NotificationKind, RepositoryHandle, RepositoryViewContext, StateSubscription,
+    HostedAction, HostedMenuItem, NotificationKind, RepositoryHandle, RepositoryViewContext,
+    StateSubscription, WindowHost,
 };
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
-    InteractiveRowExt, InteractiveRowState, InteractiveRowStyle, ROW_HIGHLIGHT_INSET_PX, Segment,
-    SegmentedControl,
+    Button, ButtonStyle, EmptyState, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle,
+    MonoChip, ROW_HIGHLIGHT_INSET_PX,
 };
+use gitcomet_ui_kit::font_preferences::ui_tabular_font_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels,
-    SharedString, Subscription, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    Pixels, SharedString, Subscription, Window, div, px,
 };
-use gitcomet_ui_kit::interaction::focus_outline;
 use gitcomet_ui_kit::search_keys::{SearchKey, on_search_keys};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
@@ -32,6 +33,7 @@ use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Pull requests shown recently, kept with their tab and scroll position.
 const RECENT: NonZeroUsize = NonZeroUsize::new(6).expect("six is not zero");
@@ -47,6 +49,8 @@ pub struct PullsView {
     remotes: Vec<GitHubRemote>,
     remote: usize,
     filter: PullFilter,
+    drafts_only: bool,
+    failing_ci_only: bool,
     rows: SearchList<PullSummary>,
     detail: Option<Entity<PullDetailView>>,
     pending_open: Option<Open>,
@@ -59,6 +63,17 @@ pub struct PullsView {
     _remotes: Option<StateSubscription>,
     _search: Subscription,
     _activation: Subscription,
+}
+
+/// One pull request entry handed to the searchable quick switcher.
+#[derive(Clone, Debug)]
+pub struct PullPickerItem {
+    pub number: u64,
+    pub title: String,
+    pub head_ref_name: String,
+    pub author: String,
+    pub state: String,
+    pub is_draft: bool,
 }
 
 /// How a row is drawn this frame.
@@ -114,6 +129,8 @@ impl PullsView {
             remotes,
             remote: 0,
             filter: PullFilter::Open,
+            drafts_only: false,
+            failing_ci_only: false,
             rows,
             detail: None,
             pending_open: None,
@@ -319,6 +336,84 @@ impl PullsView {
         }
     }
 
+    fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
+        self.drafts_only = !self.drafts_only;
+        self.sync_quick_filters();
+        cx.notify();
+    }
+
+    fn toggle_failing_ci(&mut self, cx: &mut Context<Self>) {
+        self.failing_ci_only = !self.failing_ci_only;
+        self.sync_quick_filters();
+        cx.notify();
+    }
+
+    fn sync_quick_filters(&mut self) {
+        let drafts = self.drafts_only;
+        let failing = self.failing_ci_only;
+        if !drafts && !failing {
+            self.rows.set_extra_filter(None);
+            return;
+        }
+        self.rows
+            .set_extra_filter(Some(Rc::new(move |pull: &PullSummary| {
+                (!drafts || pull.is_draft)
+                    && (!failing
+                        || pull.checks().map(CheckOutcome::of_rollup) == Some(CheckOutcome::Failed))
+            })));
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if self.rows.clear_search(cx) {
+            self.branch_search = None;
+            self.reload(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_remote_menu(&mut self, event: &ClickEvent, cx: &mut Context<Self>) {
+        if self.remotes.len() <= 1 {
+            return;
+        }
+        let view = cx.weak_entity();
+        let items: Vec<HostedMenuItem> = self
+            .remotes
+            .iter()
+            .enumerate()
+            .map(|(index, remote)| {
+                let view = view.clone();
+                let label = format!("{} ({})", remote.remote, remote.repo.slug());
+                let action = HostedAction::new(label, move |cx| {
+                    let _ = view.update(cx, |this, cx| this.set_remote(index, cx));
+                });
+                let item = HostedMenuItem::action(action);
+                if index == self.remote {
+                    item.with_icon("icons/check.svg")
+                } else {
+                    item
+                }
+            })
+            .collect();
+        let _ = self.context.window.open_menu(event.position(), items, cx);
+    }
+
+    fn active_filter_summary(&self) -> Option<SharedString> {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.filter != PullFilter::Open {
+            parts.push(self.filter.label());
+        }
+        if self.drafts_only {
+            parts.push("Drafts");
+        }
+        if self.failing_ci_only {
+            parts.push("Failing CI");
+        }
+        if self.rows.has_text() {
+            parts.push("Search");
+        }
+        (!parts.is_empty()).then(|| SharedString::from(parts.join(" · ")))
+    }
+
     fn set_remote(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.remote != index && index < self.remotes.len() {
             self.remote = index;
@@ -450,14 +545,19 @@ impl PullsView {
         self.persist(cx);
     }
 
-    /// The first `limit` open pull requests loaded, for a quick switcher.
-    pub fn open_pulls(&self, limit: usize) -> Vec<(u64, String)> {
+    /// Loaded pull requests for the searchable quick switcher.
+    pub fn loaded_pulls(&self) -> Vec<PullPickerItem> {
         self.rows
             .items()
             .iter()
-            .filter(|pull| pull.state == "OPEN")
-            .take(limit)
-            .map(|pull| (pull.number, pull.title.clone()))
+            .map(|pull| PullPickerItem {
+                number: pull.number,
+                title: pull.title.clone(),
+                head_ref_name: pull.head_ref_name.clone(),
+                author: login(&pull.author).to_string(),
+                state: pull.state.clone(),
+                is_draft: pull.is_draft,
+            })
             .collect()
     }
 
@@ -518,69 +618,181 @@ impl PullsView {
     }
 
     fn header(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
-        let remotes = (self.remotes.len() > 1).then(|| {
-            let control = self.remotes.iter().enumerate().fold(
-                SegmentedControl::new("gh-pulls-remotes").adaptive(),
-                |control, (index, remote)| {
-                    control.segment(
-                        Segment::new(format!("gh-pulls-remote-{index}"), remote.remote.clone())
-                            .selected(index == self.remote)
-                            .tooltip(remote.repo.slug(), Vec::new()),
-                    )
-                },
-            );
+        let count = self.rows.total_count();
+        let status_pills = [
+            (PullFilter::Open, "Open"),
+            (PullFilter::Merged, "Merged"),
+            (PullFilter::Closed, "Closed"),
+        ]
+        .into_iter()
+        .map(|(filter, label)| {
+            let active = match filter {
+                PullFilter::Open => matches!(
+                    self.filter,
+                    PullFilter::Open | PullFilter::Mine | PullFilter::ReviewRequested
+                ),
+                other => self.filter == other,
+            };
+            let text: SharedString = if self.filter == filter {
+                match count {
+                    Some(total) => format!("{label} {total}").into(),
+                    None => label.into(),
+                }
+            } else {
+                label.into()
+            };
+            Button::new(format!("gh-pulls-status-{filter:?}"), text)
+                .style(if active {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(theme, cx, move |this, _, _, cx| this.set_filter(filter, cx))
+                .font_features(ui_tabular_font_features())
+        })
+        .collect::<Vec<_>>();
+
+        let repo_control: AnyElement = if self.remotes.len() > 1 {
+            let remote_label = self
+                .remote()
+                .map(|r| r.remote.clone())
+                .unwrap_or_else(|| "Remote".to_string());
+            let slug = self
+                .remote()
+                .map(|r| r.repo.slug())
+                .unwrap_or_else(|| "Select remote".to_string());
+            Button::new("gh-pulls-remote-menu", remote_label)
+                .style(ButtonStyle::Subtle)
+                .end_slot(ui::icon(
+                    "icons/chevron_down.svg",
+                    theme.colors.foreground.secondary,
+                    scale.scale_f32(12.0),
+                ))
+                .on_click(theme, cx, |this, event, _, cx| {
+                    this.open_remote_menu(event, cx)
+                })
+                .gitcomet_tooltip(theme, slug.into())
+                .into_any_element()
+        } else {
             div()
-                .flex()
-                .w_full()
-                .child(control.render(theme, scale, cx, |this, index, _, cx| {
-                    this.set_remote(index, cx)
-                }))
-        });
-        let filters = PullFilter::ALL.into_iter().fold(
-            SegmentedControl::new("gh-pulls-filters").adaptive(),
-            |control, filter| {
-                control.segment(
-                    Segment::new(format!("gh-pulls-filter-{filter:?}"), filter.label())
-                        .selected(filter == self.filter),
-                )
-            },
-        );
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme.ui_text(TypeScale::BODY_SM))
+                .child(match self.remote() {
+                    Some(remote) => remote.repo.slug(),
+                    None => "Pull requests".to_string(),
+                })
+                .into_any_element()
+        };
+
+        let band1 = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .min_w(px(0.0))
+            .child(repo_control)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(status_pills)
+                    .children(self.rows.busy_indicator("gh-pulls-busy", theme, scale)),
+            );
+
+        let quick_chip = |id: &'static str,
+                          label: &'static str,
+                          active: bool,
+                          on_click: fn(&mut Self, &mut Context<Self>),
+                          cx: &mut Context<Self>| {
+            Button::new(id, label)
+                .style(if active {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(theme, cx, move |this, _, _, cx| on_click(this, cx))
+        };
+
+        let mine_active = self.filter == PullFilter::Mine;
+        let review_active = self.filter == PullFilter::ReviewRequested;
+        let quick_filters = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px(scale.px(3.0))
+            .child(quick_chip(
+                "gh-pulls-chip-mine",
+                "Mine",
+                mine_active,
+                |this, cx| {
+                    let next = if this.filter == PullFilter::Mine {
+                        PullFilter::Open
+                    } else {
+                        PullFilter::Mine
+                    };
+                    this.set_filter(next, cx);
+                },
+                cx,
+            ))
+            .child(quick_chip(
+                "gh-pulls-chip-review",
+                "Review requested",
+                review_active,
+                |this, cx| {
+                    let next = if this.filter == PullFilter::ReviewRequested {
+                        PullFilter::Open
+                    } else {
+                        PullFilter::ReviewRequested
+                    };
+                    this.set_filter(next, cx);
+                },
+                cx,
+            ))
+            .child(quick_chip(
+                "gh-pulls-chip-drafts",
+                "Drafts",
+                self.drafts_only,
+                Self::toggle_drafts,
+                cx,
+            ))
+            .child(quick_chip(
+                "gh-pulls-chip-failing",
+                "Failing CI",
+                self.failing_ci_only,
+                Self::toggle_failing_ci,
+                cx,
+            ));
+
+        let band2 = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.rows.search_bar(
+                "gh-pulls-clear-search",
+                theme,
+                scale,
+                Self::clear_search,
+                cx,
+            ))
+            .child(quick_filters);
+
         div()
             .flex()
             .flex_none()
             .flex_col()
-            .gap_2()
-            .p_2()
+            .gap_1p5()
+            .px_2()
+            .py_2()
             .border_b_1()
-            .border_color(theme.colors.stroke.default)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(theme.ui_text(TypeScale::BODY))
-                            .child(match self.remote() {
-                                Some(remote) => remote.repo.slug(),
-                                None => "Pull requests".to_string(),
-                            }),
-                    )
-                    .children(self.rows.busy_indicator("gh-pulls-busy", theme, scale)),
-            )
-            .children(remotes)
-            .child(div().flex().w_full().child(filters.render(
-                theme,
-                scale,
-                cx,
-                |this, index, _, cx| this.set_filter(PullFilter::ALL[index], cx),
-            )))
-            .child(self.rows.search.clone())
+            .border_color(theme.colors.stroke.hairline)
+            .child(band1)
+            .child(band2)
             .into_any_element()
     }
 
@@ -598,18 +810,25 @@ impl PullsView {
             // The keyboard's row is ringed only while the keyboard drives.
             focused: self.focus.is_focused(window) && keyboard_focus_shown(),
         };
+        let host = self.context.window.clone();
         range
             .filter_map(|index| {
                 let pull = self.rows.row(index)?;
-                Some(pull_row(&self.rows, pull, look, cx))
+                Some(pull_row(&host, &self.rows, pull, look, cx))
             })
             .collect()
     }
 
-    fn list(&mut self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
+    fn list(
+        &mut self,
+        theme: AppTheme,
+        scale: UiScale,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match self.github.read(cx).account.clone() {
             Account::Checking => {
-                return ui::empty(theme, "Connecting to GitHub…").into_any_element();
+                return search_list::placeholder_rows(theme, scale, row_height(scale), window, cx);
             }
             Account::SignedOut(reason) => {
                 return search_list::signed_out(&self.context, reason, theme, scale, cx);
@@ -617,11 +836,15 @@ impl PullsView {
             Account::SignedIn { .. } => {}
         }
         if self.remotes.is_empty() {
-            return ui::empty(theme, "This repository has no remote on github.com.")
+            return EmptyState::new(theme, "No GitHub remote")
+                .icon(ui::ICON_PULL)
+                .subtitle("Add a github.com remote to this repository to browse pull requests.")
+                .render(scale)
+                .size_full()
                 .into_any_element();
         }
         if self.rows.session != auth_session(self.github.read(cx)) {
-            return ui::empty(theme, "Loading…").into_any_element();
+            return search_list::placeholder_rows(theme, scale, row_height(scale), window, cx);
         }
         self.rows.content(
             "gh-pulls-list",
@@ -629,7 +852,9 @@ impl PullsView {
             row_height(scale),
             theme,
             scale,
+            window,
             cx,
+            Self::rows_of,
             Self::render_rows,
             Self::load_more,
             Self::retry,
@@ -638,12 +863,13 @@ impl PullsView {
 }
 
 fn row_height(scale: UiScale) -> Pixels {
-    scale.row_height(50.0, 58.0)
+    scale.row_height(56.0, 64.0)
 }
 
-/// Two lines: state, title and checks; then number, author and age, with
-/// the review decision and comment count at the end.
+/// Two lines: 18px author avatar, `#num`, title, state glyph & CI on line 1;
+/// author, branch MonoChip, review badge, comments and relative time on line 2.
 fn pull_row(
+    window: &WindowHost,
     rows: &SearchList<PullSummary>,
     pull: &PullSummary,
     look: RowLook,
@@ -662,11 +888,17 @@ fn pull_row(
     let title: SharedString = pull.title.clone().into();
     let checks = pull.checks().map(CheckOutcome::of_rollup);
     let comments = pull.comments.total_count;
-    let meta = format!(
-        "#{number} · {} · {}",
-        login(&pull.author),
-        ago(&pull.updated_at)
-    );
+    let author_name = login(&pull.author);
+    let updated = ago(&pull.updated_at);
+    let avatar = ui::actor_avatar(window, theme, scale.px(18.0), &pull.author, cx);
+    let branch_chip = (!pull.head_ref_name.is_empty()).then(|| {
+        MonoChip::new(pull.head_ref_name.clone())
+            .icon("icons/git_branch.svg")
+            .render(theme, scale)
+            .max_w(scale.px(130.0))
+            .overflow_hidden()
+            .truncate()
+    });
     let row = div()
         .id(("gh-pull", number))
         .relative()
@@ -674,77 +906,106 @@ fn pull_row(
         .flex()
         .flex_col()
         .justify_center()
-        .gap(scale.px(2.0))
-        .px_2()
+        .gap(scale.px(4.0))
+        .pl(scale.px(10.0))
+        .pr_2()
         .interactive_row(
             InteractiveRowStyle::new(theme, theme.colors.surface.canvas),
             InteractiveRowState::default()
                 .selected(selected, theme.colors.interaction.selected_background),
-        )
-        .when(focused && rows.cursor == Some(number), |row| {
-            row.shadow(vec![focus_outline(theme.colors.interaction.focus_ring)])
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.show(number, true, cx)))
-        .when(selected, |row| {
-            row.child(search_list::selection_bar(theme, scale))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.0))
-                .child(
-                    div()
-                        .id(("gh-pull-state", number))
-                        .flex_none()
-                        .child(ui::icon(state_icon, state_color, scale.scale_f32(14.0)))
-                        .gitcomet_tooltip(theme, state_label.into()),
-                )
-                .child(
-                    div()
-                        .id(("gh-pull-title", number))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(theme.ui_text(TypeScale::BODY_SM))
-                        .text_color(theme.colors.foreground.primary)
-                        .when(selected, |title| title.font_weight(FontWeight::MEDIUM))
-                        .child(title.clone())
-                        .gitcomet_tooltip(theme, title),
-                )
-                .children(checks.map(|outcome| {
-                    let (_, _, label) = ui::check_look(theme, outcome);
-                    div()
-                        .id(("gh-pull-checks", number))
-                        .flex_none()
-                        .child(ui::checks_indicator(
-                            ("gh-pull-checks-spinner", number),
-                            theme,
-                            outcome,
-                            scale.scale_f32(14.0),
-                        ))
-                        .gitcomet_tooltip(theme, label.into())
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.0))
-                .text_size(theme.ui_text(TypeScale::CAPTION))
-                .text_color(secondary)
-                .child(div().flex_1().min_w(px(0.0)).truncate().child(meta))
-                .children(
-                    pull.review_decision
-                        .as_deref()
-                        .and_then(|decision| ui::review_badge(theme, decision)),
-                )
-                .when(comments > 0, |line| {
-                    line.child(search_list::comment_chip(theme, scale, comments))
-                }),
         );
+    let row = search_list::apply_row_focus_and_selection(
+        row,
+        selected,
+        focused && rows.cursor == Some(number),
+        theme,
+        scale,
+    )
+    .on_click(cx.listener(move |this, _, _, cx| this.show(number, true, cx)))
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .min_w(px(0.0))
+            .child(avatar)
+            .child(
+                ui::tabular_div()
+                    .flex_none()
+                    .text_size(theme.ui_text(TypeScale::CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(secondary)
+                    .child(format!("#{number}")),
+            )
+            .child(
+                div()
+                    .id(("gh-pull-title", number))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(theme.ui_text(TypeScale::BODY_SM))
+                    .text_color(theme.colors.foreground.primary)
+                    .when(selected, |title| title.font_weight(FontWeight::MEDIUM))
+                    .child(title.clone())
+                    .gitcomet_tooltip(theme, title),
+            )
+            .child(
+                div()
+                    .id(("gh-pull-state", number))
+                    .flex_none()
+                    .child(ui::icon(state_icon, state_color, scale.scale_f32(14.0)))
+                    .gitcomet_tooltip(theme, state_label.into()),
+            )
+            .children(checks.map(|outcome| {
+                let (_, _, label) = ui::check_look(theme, outcome);
+                div()
+                    .id(("gh-pull-checks", number))
+                    .flex_none()
+                    .child(ui::checks_indicator(
+                        ("gh-pull-checks-spinner", number),
+                        theme,
+                        outcome,
+                        scale.scale_f32(14.0),
+                    ))
+                    .gitcomet_tooltip(theme, label.into())
+            })),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .pl(scale.px(24.0))
+            .min_w(px(0.0))
+            .text_size(theme.ui_text(TypeScale::CAPTION))
+            .text_color(secondary)
+            .child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w(scale.px(44.0))
+                    .truncate()
+                    .child(author_name.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .children(branch_chip)
+                    .children(
+                        pull.review_decision
+                            .as_deref()
+                            .and_then(|decision| ui::review_badge(theme, scale, decision)),
+                    ),
+            )
+            .when(comments > 0, |line| {
+                line.child(search_list::comment_chip(theme, scale, comments))
+            })
+            .child(ui::tabular_div().flex_none().child(updated)),
+    );
     div()
         .h(height)
         .flex_none()
@@ -810,7 +1071,26 @@ impl Render for PullsView {
         let scale = UiScale::current(cx);
         let detail = match &self.detail {
             Some(detail) => div().size_full().child(detail.clone()).into_any_element(),
-            None => ui::empty(theme, "Pick a pull request").into_any_element(),
+            None => {
+                let mut empty = EmptyState::new(theme, "Pick a pull request")
+                    .icon(ui::ICON_PULL)
+                    .subtitle(
+                        "Inspect conversation, checks, and changed files without leaving the workspace.",
+                    )
+                    .shortcuts(vec![
+                        ("↑ ↓".into(), "Navigate".into()),
+                        ("/".into(), "Search".into()),
+                        ("R".into(), "Refresh".into()),
+                    ]);
+                if self.remote().is_some() {
+                    empty = empty.action(
+                        Button::new("gh-pulls-empty-new", "New pull request")
+                            .style(ButtonStyle::Accent)
+                            .on_click(theme, cx, |this, _, _, cx| this.create(cx)),
+                    );
+                }
+                empty.render(scale).size_full().into_any_element()
+            }
         };
         let shown = !(self.rows.hidden && self.detail.is_some());
         let list_pane = if shown {
@@ -825,13 +1105,19 @@ impl Render for PullsView {
                     div()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(self.list(theme, scale, cx)),
+                        .child(self.list(theme, scale, window, cx)),
                 )
                 .into_any_element()
         } else {
-            search_list::collapsed_pane("gh-pulls-show", theme, cx, |this: &mut Self, cx| {
-                this.toggle_pane(cx)
-            })
+            search_list::collapsed_pane(
+                "gh-pulls-show",
+                theme,
+                scale,
+                self.active_filter_summary(),
+                cx,
+                |this: &mut Self, cx| this.toggle_pane(cx),
+                |this: &mut Self, cx| this.request_search_focus(cx),
+            )
         };
         let divider = shown.then(|| {
             self.rows.divider(

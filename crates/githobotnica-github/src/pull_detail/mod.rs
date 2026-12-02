@@ -1,10 +1,15 @@
 //! One pull request: its conversation, its changes with review threads in
 //! the diff, and its checks.
 
+mod checks;
+mod conversation;
+mod rail;
+
+use self::checks::{CheckCounts, CheckFilter, CheckRow, check_rows};
+use self::rail::mergeability_summary;
 use crate::actions::OpenActions;
 use crate::api::{
-    Actor, CheckContext, CheckOutcome, Client, Comment, Label, Nodes, PullDetail, PullPage,
-    RepoRef, ReviewThread, login,
+    Actor, Client, Comment, Label, Nodes, PullDetail, PullPage, RepoRef, ReviewThread, login,
 };
 use crate::files::FilesView;
 use crate::git::PullRevision;
@@ -14,228 +19,39 @@ use crate::github::{
 use crate::pulls::PullsView;
 use crate::remotes::GitHubRemote;
 use crate::ui::{self, Load};
-use crate::util::{ago, auth_session};
+use crate::util::auth_session;
 use gitcomet_core::services::WorktreeCheckout;
 use gitcomet_extension_api::{MarkdownView, NotificationKind, RepositoryViewContext};
 use gitcomet_state::msg::Msg;
+use gitcomet_ui_kit::TextInputChanged;
 use gitcomet_ui_kit::appearance::TypeScale;
-use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle, Scrollbar,
-    ScrollbarAxis, Segment, SegmentedControl, TextInput, TextInputSecondarySubmit, author_avatar,
-    author_avatar_sized, diff_stat,
+    BarTab, BarTabStrip, Button, ButtonStyle, ControlActivation, ControlInteractionExt as _,
+    MonoChip, TextInput, TextInputSecondarySubmit, diff_stat, skeleton_shimmer,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Rgba,
-    ScrollHandle, SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window,
-    container_query, div, uniform_list,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Rgba, ScrollHandle,
+    SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, px, relative,
 };
-use gitcomet_ui_kit::icons::svg_spinner;
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use gitcomet_ui_kit::{TextInputChanged, restrict_scroll_to_vertical_axis};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The metadata rail's width beside the conversation, in design pixels.
-const RAIL_WIDTH: f32 = 280.0;
-/// The conversation's reading measure.
-const PROSE_MAX_WIDTH: f32 = 760.0;
-/// From this pane width on, metadata moves into a rail of its own.
-const WIDE_LAYOUT_WIDTH: f32 = 1280.0;
-const CHECKS_MAX_WIDTH: f32 = 960.0;
-const CHECK_ROW_HEIGHT: f32 = 36.0;
 /// Timeline entries drawn at first, and added per "Show earlier".
-const TIMELINE_PAGE: usize = 50;
+pub(super) const TIMELINE_PAGE: usize = 50;
 /// Lines of an outdated thread's diff hunk shown above its comments.
 pub(crate) const HUNK_TAIL_LINES: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab {
+pub(super) enum Tab {
     Conversation,
     Files,
     Checks,
-}
-
-const TABS: [Tab; 3] = [Tab::Conversation, Tab::Files, Tab::Checks];
-
-/// Which checks the Checks tab lists.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CheckFilter {
-    #[default]
-    All,
-    Failed,
-    Running,
-}
-
-const CHECK_FILTERS: [CheckFilter; 3] =
-    [CheckFilter::All, CheckFilter::Failed, CheckFilter::Running];
-
-impl CheckFilter {
-    fn admits(self, outcome: CheckOutcome) -> bool {
-        match self {
-            Self::All => true,
-            Self::Failed => outcome == CheckOutcome::Failed,
-            Self::Running => outcome == CheckOutcome::Pending,
-        }
-    }
-}
-
-/// A check as the Checks tab lists it, worked out once per load.
-#[derive(Clone, Debug, PartialEq)]
-struct CheckRow {
-    name: SharedString,
-    outcome: CheckOutcome,
-    detail: SharedString,
-    url: Option<String>,
-    run_id: Option<u64>,
-    rerunnable: bool,
-}
-
-/// Failed first, then running, passed and skipped; by name within each.
-fn check_tier(outcome: CheckOutcome) -> u8 {
-    match outcome {
-        CheckOutcome::Failed => 0,
-        CheckOutcome::Pending => 1,
-        CheckOutcome::Passed => 2,
-        CheckOutcome::Skipped => 3,
-    }
-}
-
-fn check_rows(pull: &PullDetail) -> Vec<CheckRow> {
-    let Some(checks) = pull.checks() else {
-        return Vec::new();
-    };
-    let mut rows: Vec<CheckRow> = checks
-        .contexts
-        .iter()
-        .map(|check| CheckRow {
-            name: check.name().to_string().into(),
-            outcome: check.outcome(),
-            detail: sentence_case(&check.detail()).into(),
-            url: check.url().map(str::to_string),
-            run_id: check.workflow_run_id(),
-            rerunnable: matches!(
-                check,
-                CheckContext::CheckRun { status, conclusion, .. }
-                    if status == "COMPLETED"
-                        && matches!(conclusion.as_deref(), Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE"))
-            ),
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        check_tier(a.outcome)
-            .cmp(&check_tier(b.outcome))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    rows
-}
-
-/// "timed out" → "Timed out".
-fn sentence_case(text: &str) -> String {
-    let mut chars = text.trim().chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CheckCounts {
-    failed: usize,
-    pending: usize,
-    passed: usize,
-    skipped: usize,
-}
-
-impl CheckCounts {
-    fn of(rows: &[CheckRow]) -> Self {
-        let mut counts = Self::default();
-        for row in rows {
-            match row.outcome {
-                CheckOutcome::Failed => counts.failed += 1,
-                CheckOutcome::Pending => counts.pending += 1,
-                CheckOutcome::Passed => counts.passed += 1,
-                CheckOutcome::Skipped => counts.skipped += 1,
-            }
-        }
-        counts
-    }
-
-    fn total(self) -> usize {
-        self.failed + self.pending + self.passed + self.skipped
-    }
-
-    /// "2 failing · 1 running · 21 passed".
-    fn summary(self) -> String {
-        let parts: Vec<String> = [
-            (self.failed, "failing"),
-            (self.pending, "running"),
-            (self.passed, "passed"),
-            (self.skipped, "skipped"),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("{count} {what}"))
-        .collect();
-        if parts.is_empty() {
-            "No checks".to_string()
-        } else {
-            parts.join(" · ")
-        }
-    }
-
-    fn outcome(self) -> Option<CheckOutcome> {
-        if self.failed > 0 {
-            Some(CheckOutcome::Failed)
-        } else if self.pending > 0 {
-            Some(CheckOutcome::Pending)
-        } else if self.passed > 0 {
-            Some(CheckOutcome::Passed)
-        } else if self.skipped > 0 {
-            Some(CheckOutcome::Skipped)
-        } else {
-            None
-        }
-    }
-}
-
-fn extract_job_id_from_url(url: &str, expected_host: &str, expected_run_id: u64) -> Option<u64> {
-    let url = url::Url::parse(url).ok()?;
-    if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case(expected_host) {
-        return None;
-    }
-    let parse_id = |id: &str| {
-        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        id.parse::<u64>().ok().filter(|id| *id > 0)
-    };
-    let segments: Vec<_> = url.path_segments()?.collect();
-    let id = match segments.as_slice() {
-        [_, _, "actions", "runs", run, "job", job, ..]
-        | ["actions", "runs", run, "job", job, ..]
-        | [_, _, "runs", run, "jobs", job, ..]
-        | ["runs", run, "jobs", job, ..] => {
-            if parse_id(run)? != expected_run_id {
-                return None;
-            }
-            *job
-        }
-        // With a workflowRun, the bare /runs/<id> is the check-run/job database ID.
-        [_, _, "runs", job, rest @ ..] | ["runs", job, rest @ ..]
-            if rest.first() != Some(&"jobs") =>
-        {
-            *job
-        }
-        _ => return None,
-    };
-    parse_id(id)
 }
 
 /// Where "Review in worktree" puts the pull request: beside the repository.
@@ -285,40 +101,6 @@ pub(crate) fn hunk_tail(hunk: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-/// Each reviewer once, with their latest decisive review, then everyone
-/// still asked for one.
-fn reviewer_states(pull: &PullDetail) -> Vec<(String, &'static str)> {
-    let mut states: Vec<(String, &'static str)> = Vec::new();
-    for review in pull.reviews.iter() {
-        let state = match review.state.as_str() {
-            "APPROVED" => "APPROVED",
-            "CHANGES_REQUESTED" => "CHANGES_REQUESTED",
-            "DISMISSED" => "DISMISSED",
-            "COMMENTED" => "COMMENTED",
-            _ => continue,
-        };
-        let who = login(&review.author).to_string();
-        match states.iter_mut().find(|(name, _)| *name == who) {
-            // A later comment does not undo an approval or a change request.
-            Some((_, existing))
-                if state != "COMMENTED"
-                    || !matches!(*existing, "APPROVED" | "CHANGES_REQUESTED") =>
-            {
-                *existing = state
-            }
-            Some(_) => {}
-            None => states.push((who, state)),
-        }
-    }
-    for requested in pull.requested_reviewers() {
-        match states.iter_mut().find(|(name, _)| *name == requested) {
-            Some((_, state)) => *state = "REQUESTED",
-            None => states.push((requested, "REQUESTED")),
-        }
-    }
-    states
-}
-
 /// Plain keys only, and none while the user types in a field.
 pub(crate) fn shortcut_key<'a>(event: &'a KeyDownEvent, window: &Window) -> Option<&'a str> {
     let modifiers = event.keystroke.modifiers;
@@ -335,22 +117,8 @@ pub(crate) fn shortcut_key<'a>(event: &'a KeyDownEvent, window: &Window) -> Opti
     Some(event.keystroke.key.as_str())
 }
 
-/// Monospace ref chip: a branch, a path, a commit.
-pub(crate) fn mono_chip(theme: AppTheme, text: impl Into<SharedString>) -> Div {
-    div()
-        .flex_none()
-        .px_1p5()
-        .py_0p5()
-        .rounded(gitcomet_ui_kit::gpui::px(theme.radii.row))
-        .bg(theme.hover_overlay())
-        .font_family(UI_MONOSPACE_FONT_FAMILY)
-        .text_size(theme.ui_text(TypeScale::CAPTION))
-        .text_color(theme.colors.foreground.primary)
-        .child(text.into())
-}
-
 /// A review's state as a colour and a phrase.
-fn review_phrase(theme: AppTheme, state: &str) -> (&'static str, Rgba) {
+pub(super) fn review_phrase(theme: AppTheme, state: &str) -> (&'static str, Rgba) {
     let status = theme.colors.status;
     match state {
         "APPROVED" => ("approved", status.success.foreground),
@@ -371,9 +139,9 @@ fn shown_markdown(source: &str) -> String {
 
 /// Labels and assignees, read beside the pull request.
 #[derive(Clone, Debug, Deserialize)]
-struct PullMeta {
-    labels: Nodes<Label>,
-    assignees: Nodes<Actor>,
+pub(super) struct PullMeta {
+    pub(super) labels: Nodes<Label>,
+    pub(super) assignees: Nodes<Actor>,
 }
 
 fn pull_meta(client: &Client, repo: &RepoRef, number: u64) -> crate::api::Result<Option<PullMeta>> {
@@ -400,25 +168,26 @@ fn pull_meta(client: &Client, repo: &RepoRef, number: u64) -> crate::api::Result
 }
 
 /// A comment or a review in the conversation.
-struct Entry {
+pub(super) struct Entry {
     /// The comment's or review's id.
-    key: String,
-    who: String,
-    when: String,
+    pub(super) key: String,
+    pub(super) who: String,
+    pub(super) avatar_url: Option<String>,
+    pub(super) when: String,
     /// The review's state, for a review.
-    review: Option<String>,
+    pub(super) review: Option<String>,
     /// What it says, when it says anything.
-    source: Option<String>,
+    pub(super) source: Option<String>,
     /// Its markdown, made only once it is within the shown window.
-    body: Option<MarkdownView>,
+    pub(super) body: Option<MarkdownView>,
 }
 
 /// An unresolved thread whose lines are no longer in the diff.
-struct OutdatedThread {
-    id: String,
-    path: String,
-    hunk: Option<SharedString>,
-    comments: Vec<(String, String, Option<MarkdownView>)>,
+pub(super) struct OutdatedThread {
+    pub(super) id: String,
+    pub(super) path: String,
+    pub(super) hunk: Option<SharedString>,
+    pub(super) comments: Vec<(String, Option<String>, String, Option<MarkdownView>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,12 +197,12 @@ enum Busy {
 }
 
 pub struct PullDetailView {
-    context: RepositoryViewContext,
+    pub(super) context: RepositoryViewContext,
     github: Entity<GitHub>,
-    remote: GitHubRemote,
-    number: u64,
-    page: Load<Rc<PullPage>>,
-    meta: Option<Rc<PullMeta>>,
+    pub(super) remote: GitHubRemote,
+    pub(super) number: u64,
+    pub(super) page: Load<Rc<PullPage>>,
+    pub(super) meta: Option<Rc<PullMeta>>,
     request: u64,
     read_task: Option<CancellableTask>,
     meta_task: Option<CancellableTask>,
@@ -444,26 +213,28 @@ pub struct PullDetailView {
     focus: FocusHandle,
     /// Markdown views by comment or review id, with the source each shows.
     markdown: HashMap<String, (String, MarkdownView)>,
-    description: Option<MarkdownView>,
-    timeline: Vec<Entry>,
+    pub(super) description: Option<MarkdownView>,
+    pub(super) timeline: Vec<Entry>,
     /// How many of the latest timeline entries are drawn.
-    timeline_shown: usize,
-    outdated: Vec<OutdatedThread>,
-    resolving: HashSet<String>,
+    pub(super) timeline_shown: usize,
+    pub(super) outdated: Vec<OutdatedThread>,
+    pub(super) resolving: HashSet<String>,
     unresolved: usize,
-    conversation_scroll: ScrollHandle,
-    rail_scroll: ScrollHandle,
-    checks: Vec<CheckRow>,
-    check_counts: CheckCounts,
-    check_filter: CheckFilter,
-    check_visible: Vec<usize>,
-    checks_scroll: UniformListScrollHandle,
-    rerunning: HashSet<u64>,
-    composer: Entity<TextInput>,
+    pub(super) conversation_scroll: ScrollHandle,
+    pub(super) rail_scroll: ScrollHandle,
+    pub(in crate::pull_detail) checks: Vec<CheckRow>,
+    pub(in crate::pull_detail) check_counts: CheckCounts,
+    pub(in crate::pull_detail) check_filter: CheckFilter,
+    pub(super) check_visible: Vec<usize>,
+    pub(super) checks_scroll: UniformListScrollHandle,
+    pub(super) rerunning: HashSet<u64>,
+    pub(super) composer: Entity<TextInput>,
+    pub(super) previewing: bool,
+    pub(super) preview: Option<MarkdownView>,
     _composer: [Subscription; 2],
-    commenting: bool,
+    pub(super) commenting: bool,
     posted_comments: Vec<Comment>,
-    files: Option<Entity<FilesView>>,
+    pub(super) files: Option<Entity<FilesView>>,
     _files: Option<Subscription>,
     /// Pending comments in the files view, as last seen.
     pending: usize,
@@ -527,6 +298,8 @@ impl PullDetailView {
             checks_scroll: UniformListScrollHandle::new(),
             rerunning: HashSet::new(),
             composer,
+            previewing: false,
+            preview: None,
             _composer: composer_events,
             commenting: false,
             posted_comments: Vec::new(),
@@ -553,6 +326,22 @@ impl PullDetailView {
             .filter(|client| Some(client.session()) == self.session)
     }
 
+    pub(super) fn set_previewing(&mut self, previewing: bool, cx: &mut Context<Self>) {
+        self.previewing = previewing;
+        if previewing {
+            let source = ui::input_text(&self.composer, cx);
+            let text = if source.is_empty() {
+                "*Nothing to preview.*".to_string()
+            } else {
+                source
+            };
+            self.preview = ui::markdown(&self.context.window, &text, cx);
+        } else {
+            self.preview = None;
+        }
+        cx.notify();
+    }
+
     fn account_changed(&mut self, cx: &mut Context<Self>) {
         let session = auth_session(self.github.read(cx));
         if self.session != session {
@@ -575,6 +364,8 @@ impl PullDetailView {
             self.pending = 0;
             self.busy = None;
             self.commenting = false;
+            self.previewing = false;
+            self.preview = None;
             self.posted_comments.clear();
             self.error = None;
             self.checkout_blocked = None;
@@ -703,7 +494,7 @@ impl PullDetailView {
     }
 
     /// Works out everything drawn from the page once, not on every frame.
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.page.ready().cloned() else {
             return;
         };
@@ -717,6 +508,10 @@ impl PullDetailView {
             timeline.push(Entry {
                 key: comment.id.clone(),
                 who: login(&comment.author).to_string(),
+                avatar_url: comment
+                    .author
+                    .as_ref()
+                    .and_then(|actor| actor.avatar_url.clone()),
                 when: comment.created_at.clone(),
                 review: None,
                 source: Some(comment.body.clone()),
@@ -735,6 +530,10 @@ impl PullDetailView {
             timeline.push(Entry {
                 key: review.id.clone(),
                 who: login(&review.author).to_string(),
+                avatar_url: review
+                    .author
+                    .as_ref()
+                    .and_then(|actor| actor.avatar_url.clone()),
                 when,
                 review: Some(review.state.clone()),
                 source: has_body.then(|| review.body.clone()),
@@ -763,6 +562,10 @@ impl PullDetailView {
                 .map(|comment| {
                     (
                         login(&comment.author).to_string(),
+                        comment
+                            .author
+                            .as_ref()
+                            .and_then(|actor| actor.avatar_url.clone()),
                         comment.created_at.clone(),
                         self.markdown_view(&comment.id, &comment.body, &mut used, cx),
                     )
@@ -790,18 +593,7 @@ impl PullDetailView {
         cx.notify();
     }
 
-    fn filter_checks(&mut self) {
-        let filter = self.check_filter;
-        self.check_visible = self
-            .checks
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| filter.admits(row.outcome))
-            .map(|(index, _)| index)
-            .collect();
-    }
-
-    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(super) fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.suspend_read();
         }
@@ -870,7 +662,7 @@ impl PullDetailView {
         cx.stop_propagation();
     }
 
-    fn comment(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn comment(&mut self, cx: &mut Context<Self>) {
         if self.commenting {
             return;
         }
@@ -898,6 +690,8 @@ impl PullDetailView {
                 match result {
                     Ok(comment) => {
                         ui::set_input(&this.composer, "", cx);
+                        this.previewing = false;
+                        this.preview = None;
                         this.apply_comment(comment, cx);
                     }
                     Err(error) => this.error = Some(error.to_string().into()),
@@ -949,7 +743,7 @@ impl PullDetailView {
     }
 
     /// Resolves an outdated thread from the conversation.
-    fn resolve_outdated(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn resolve_outdated(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(client) = self.client(cx) else {
             return;
         };
@@ -1220,7 +1014,7 @@ impl PullDetailView {
         cx.notify();
     }
 
-    fn open_action_run(&self, run_id: u64, job_id: Option<u64>, cx: &mut Context<Self>) {
+    pub(super) fn open_action_run(&self, run_id: u64, job_id: Option<u64>, cx: &mut Context<Self>) {
         crate::router::show_action_run(
             &self.context.window,
             &self.context.repository,
@@ -1233,7 +1027,7 @@ impl PullDetailView {
         );
     }
 
-    fn rerun_failed(&mut self, run_id: u64, cx: &mut Context<Self>) {
+    pub(super) fn rerun_failed(&mut self, run_id: u64, cx: &mut Context<Self>) {
         let Some(client) = self.client(cx) else {
             return;
         };
@@ -1325,6 +1119,80 @@ impl PullDetailView {
         self.reload(true, cx);
     }
 
+    fn loading_skeleton(theme: AppTheme, scale: UiScale, window: &Window, cx: &App) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .h(scale.px(22.0))
+                    .w(relative(0.58))
+                    .child(skeleton_shimmer("gh-pr-skel-title", theme, window, cx)),
+            )
+            .child(
+                div()
+                    .h(scale.px(14.0))
+                    .w(relative(0.38))
+                    .child(skeleton_shimmer("gh-pr-skel-meta", theme, window, cx)),
+            )
+            .child(
+                div()
+                    .h(scale.px(28.0))
+                    .w(relative(0.45))
+                    .child(skeleton_shimmer("gh-pr-skel-tabs", theme, window, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .gap_4()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().h(scale.px(160.0)).w_full().child(skeleton_shimmer(
+                                "gh-pr-skel-body",
+                                theme,
+                                window,
+                                cx,
+                            )))
+                            .child(div().h(scale.px(110.0)).w_full().child(skeleton_shimmer(
+                                "gh-pr-skel-c1",
+                                theme,
+                                window,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .w(scale.px(260.0))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().h(scale.px(72.0)).w_full().child(skeleton_shimmer(
+                                "gh-pr-skel-r1",
+                                theme,
+                                window,
+                                cx,
+                            )))
+                            .child(div().h(scale.px(72.0)).w_full().child(skeleton_shimmer(
+                                "gh-pr-skel-r2",
+                                theme,
+                                window,
+                                cx,
+                            ))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn header(
         &self,
         page: &PullPage,
@@ -1344,8 +1212,16 @@ impl PullDetailView {
         let conflicting = pull.is_open() && pull.mergeable == "CONFLICTING";
         let busy = self.busy.as_ref().map(|(busy, _)| *busy);
         let pending = self.pending;
+        // Enforce a single ButtonStyle::Accent primary CTA across the view:
+        // on the Files tab with pending comments, `FilesView::header` owns the
+        // Accent "Finish review (N)…" button so the top header downgrades to
+        // Outlined; otherwise pending > 0 promotes "Finish review (N)", else
+        // Merge (when mergeable) or Review takes the single Accent slot.
+        let files_has_finish_cta = self.tab == Tab::Files && pending > 0;
+        let review_is_primary = !files_has_finish_cta && (pending > 0 || !can_merge || conflicting);
+        let merge_is_primary = can_merge && !conflicting && pending == 0;
         let review_label: SharedString = if pending > 0 {
-            format!("Review ({pending})…").into()
+            format!("Finish review ({pending})").into()
         } else {
             "Review…".into()
         };
@@ -1357,8 +1233,8 @@ impl PullDetailView {
             .when(pull.is_open(), |row| {
                 row.child(
                     Button::new("gh-pull-review", review_label)
-                        .style(if pending > 0 || !can_merge {
-                            ButtonStyle::Filled
+                        .style(if review_is_primary {
+                            ButtonStyle::Accent
                         } else {
                             ButtonStyle::Outlined
                         })
@@ -1368,7 +1244,11 @@ impl PullDetailView {
             .when(can_merge, |row| {
                 row.child(
                     Button::new("gh-pull-merge", "Merge…")
-                        .style(ButtonStyle::Filled)
+                        .style(if merge_is_primary {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Outlined
+                        })
                         .disabled(conflicting)
                         .on_click(theme, cx, |this, _, _, cx| this.open_merge(cx))
                         .when(conflicting, |button| {
@@ -1408,7 +1288,7 @@ impl PullDetailView {
                             .child(pull.title.clone()),
                     )
                     .child(
-                        div()
+                        ui::tabular_div()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(secondary)
                             .child(format!("#{}", pull.number)),
@@ -1428,11 +1308,11 @@ impl PullDetailView {
             .gap_2()
             .text_size(theme.ui_text(TypeScale::CAPTION))
             .text_color(secondary)
-            .child(ui::pill(theme, state_label, state_color))
+            .child(ui::pill(theme, scale, state_label, state_color))
             .child(merge_summary(pull))
-            .child(mono_chip(theme, head))
+            .child(MonoChip::new(head).render(theme, scale))
             .child("→")
-            .child(mono_chip(theme, pull.base_ref_name.clone()))
+            .child(MonoChip::new(pull.base_ref_name.clone()).render(theme, scale))
             .child(diff_stat(
                 theme,
                 scale,
@@ -1499,7 +1379,7 @@ impl PullDetailView {
             .px_3()
             .py_2()
             .border_b_1()
-            .border_color(theme.colors.stroke.subtle)
+            .border_color(theme.colors.stroke.hairline)
             .child(title_row)
             .child(refs_row)
             .children(
@@ -1514,13 +1394,14 @@ impl PullDetailView {
 
     fn tabs(
         &self,
+        page: &PullPage,
         pull: &PullDetail,
         theme: AppTheme,
         scale: UiScale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let counts = self.check_counts;
-        let files = if self.unresolved > 0 {
+        let files_label = if self.unresolved > 0 {
             format!(
                 "Files ({}) · {} unresolved",
                 pull.changed_files, self.unresolved
@@ -1528,916 +1409,139 @@ impl PullDetailView {
         } else {
             format!("Files ({})", pull.changed_files)
         };
-        let checks = if counts.failed > 0 {
+        let checks_label = if counts.failed > 0 {
             format!("Checks ({} failed / {})", counts.failed, counts.total())
         } else {
             format!("Checks ({})", counts.total())
         };
-        let control = SegmentedControl::new("gh-pull-tabs")
-            .segment(
-                Segment::new(
+
+        let make_tab = |id: &'static str,
+                        label: String,
+                        icon: Option<&'static str>,
+                        tab: Tab,
+                        tooltip: SharedString,
+                        cx: &mut Context<Self>| {
+            let mut item = BarTab::new(id)
+                .label(label)
+                .selected(self.tab == tab)
+                .without_underline();
+            if let Some(icon) = icon {
+                item = item.icon(icon);
+            }
+            item.render(theme, scale)
+                .on_activate(
+                    false,
+                    ControlActivation::ManagedFocus,
+                    cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)),
+                )
+                .gitcomet_tooltip(theme, tooltip)
+        };
+
+        let strip = BarTabStrip::new("gh-pull-tabs")
+            .tab(
+                self.tab == Tab::Conversation,
+                make_tab(
                     "gh-pull-tab-conversation",
                     format!("Conversation ({})", self.timeline.len()),
-                )
-                .selected(self.tab == Tab::Conversation)
-                .tooltip("Conversation", vec!["1".into()]),
-            )
-            .segment(
-                Segment::new("gh-pull-tab-files", files)
-                    .selected(self.tab == Tab::Files)
-                    .tooltip("Files changed", vec!["2".into(), "[".into(), "]".into()]),
-            )
-            .segment({
-                let segment = Segment::new("gh-pull-tab-checks", checks)
-                    .selected(self.tab == Tab::Checks)
-                    .tooltip("Checks", vec!["3".into()]);
-                if counts.failed > 0 {
-                    segment.icon("icons/circle_alert.svg")
-                } else {
-                    segment
-                }
-            })
-            .render(theme, scale, cx, |this, index, _, cx| {
-                this.show_tab(TABS[index], cx)
-            });
-        div()
-            .flex()
-            .px_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.colors.stroke.subtle)
-            .child(control)
-            .into_any_element()
-    }
-
-    /// A comment or review in a card, with a header band; a review without a
-    /// body as a single line.
-    fn entry(
-        &self,
-        entry: &Entry,
-        author: &str,
-        theme: AppTheme,
-        scale: UiScale,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let secondary = theme.colors.foreground.secondary;
-        let review = entry
-            .review
-            .as_deref()
-            .map(|state| review_phrase(theme, state));
-        let who = div()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.colors.foreground.primary)
-            .child(entry.who.clone());
-        let Some(body) = &entry.body else {
-            return div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .text_size(theme.ui_text(TypeScale::CAPTION))
-                .text_color(secondary)
-                .child(author_avatar_sized(theme, scale.px(16.0), &entry.who))
-                .child(who)
-                .children(review.map(|(what, color)| div().text_color(color).child(what)))
-                .child(format!("· {}", ago(&entry.when)))
-                .into_any_element();
-        };
-        let key = entry.key.clone();
-        div()
-            .on_mouse_down(
-                gitcomet_ui_kit::gpui::MouseButton::Right,
-                cx.listener(
-                    move |this, event: &gitcomet_ui_kit::gpui::MouseDownEvent, _, cx| {
-                        let Some(entry) = this.timeline.iter().find(|entry| entry.key == key)
-                        else {
-                            return;
-                        };
-                        let Some(body) = &entry.source else { return };
-                        let branch = this
-                            .page
-                            .ready()
-                            .and_then(|page| page.pull_request.as_ref())
-                            .map(|pull| pull.head_ref_name.as_str());
-                        cx.stop_propagation();
-                        crate::hobotnica::comment_menu(
-                            &this.context,
-                            event.position,
-                            this.number,
-                            branch,
-                            (&entry.who, body),
-                            None,
-                            cx,
-                        );
-                    },
+                    Some(ui::ICON_COMMENT),
+                    Tab::Conversation,
+                    "Conversation (1)".into(),
+                    cx,
                 ),
             )
-            .flex()
-            .flex_col()
-            .rounded(gitcomet_ui_kit::gpui::px(theme.radii.panel))
-            .border_1()
-            .border_color(theme.colors.stroke.subtle)
-            .bg(theme.colors.surface.raised)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
-                    .bg(theme.hover_overlay())
-                    .text_size(theme.ui_text(TypeScale::CAPTION))
-                    .text_color(secondary)
-                    .child(author_avatar(theme, scale, &entry.who))
-                    .child(who)
-                    .when(entry.who == author, |row| {
-                        row.child(ui::pill(theme, "Author", secondary))
-                    })
-                    .children(review.map(|(what, color)| div().text_color(color).child(what)))
-                    .child(div().flex_1())
-                    .child(ago(&entry.when)),
+            .tab(
+                self.tab == Tab::Files,
+                make_tab(
+                    "gh-pull-tab-files",
+                    files_label,
+                    Some("icons/file.svg"),
+                    Tab::Files,
+                    "Files changed (2 · [ / ])".into(),
+                    cx,
+                ),
             )
-            .child(div().p_3().child(body.view()))
-            .into_any_element()
-    }
+            .tab(
+                self.tab == Tab::Checks,
+                make_tab(
+                    "gh-pull-tab-checks",
+                    checks_label,
+                    (counts.failed > 0).then_some("icons/circle_alert.svg"),
+                    Tab::Checks,
+                    "Checks (3)".into(),
+                    cx,
+                ),
+            )
+            .render(theme, scale);
 
-    fn outdated_comment_menu(
-        &self,
-        id: &str,
-        index: usize,
-        event: &gitcomet_ui_kit::gpui::MouseDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pull) = self
-            .page
-            .ready()
-            .and_then(|page| page.pull_request.as_ref())
-        else {
-            return;
-        };
-        let Some(thread) = pull.review_threads.iter().find(|thread| thread.id == id) else {
-            return;
-        };
-        let Some(comment) = thread.comments.iter().nth(index) else {
-            return;
-        };
-        cx.stop_propagation();
-        crate::hobotnica::comment_menu(
-            &self.context,
-            event.position,
-            self.number,
-            Some(&pull.head_ref_name),
-            (login(&comment.author), &comment.body),
-            Some(thread),
-            cx,
-        );
-    }
-
-    fn outdated_card(
-        &self,
-        thread: &OutdatedThread,
-        theme: AppTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = thread.id.clone();
-        let target = id.clone();
-        let resolving = self.resolving.contains(&thread.id);
-        let secondary = theme.colors.foreground.secondary;
-        let header_id = id.clone();
-        let header = div()
-            .on_mouse_down(
-                gitcomet_ui_kit::gpui::MouseButton::Right,
-                cx.listener(move |this, event, _, cx| {
-                    this.outdated_comment_menu(&header_id, 0, event, cx)
-                }),
-            )
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.colors.stroke.subtle)
-            .bg(theme.hover_overlay())
-            .text_size(theme.ui_text(TypeScale::CAPTION))
-            .text_color(secondary)
-            .child(mono_chip(theme, thread.path.clone()))
-            .child(ui::pill(
-                theme,
-                "Outdated",
-                theme.colors.status.warning.foreground,
-            ))
-            .child(div().flex_1())
-            .child(
-                Button::new(
-                    SharedString::from(format!("gh-outdated-files-{id}")),
-                    "Show in Files",
-                )
-                .on_click(theme, cx, move |this, _, _, cx| {
-                    this.show_tab(Tab::Files, cx);
-                    if let Some(files) = &this.files {
-                        files.update(cx, |files, cx| files.show_outdated(Some(&target), cx));
-                    }
-                }),
-            )
-            .child({
-                let id = id.clone();
-                Button::new(
-                    SharedString::from(format!("gh-outdated-resolve-{id}")),
-                    "Resolve",
-                )
-                .disabled(resolving)
-                .busy(resolving)
-                .on_click(theme, cx, move |this, _, _, cx| {
-                    this.resolve_outdated(id.clone(), cx)
-                })
-            });
-        let hunk = thread.hunk.clone().map(|hunk| {
-            div()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.colors.stroke.subtle)
-                .font_family(UI_MONOSPACE_FONT_FAMILY)
-                .text_size(theme.ui_text(TypeScale::CAPTION))
-                .text_color(secondary)
-                .children(
-                    hunk.lines()
-                        .map(|line| div().whitespace_nowrap().child(line.to_string()))
-                        .collect::<Vec<_>>(),
-                )
-        });
-        let comments = thread
-            .comments
-            .iter()
-            .enumerate()
-            .map(|(index, (who, when, body))| {
-                let id = thread.id.clone();
-                div()
-                    .on_mouse_down(
-                        gitcomet_ui_kit::gpui::MouseButton::Right,
-                        cx.listener(move |this, event, _, cx| {
-                            this.outdated_comment_menu(&id, index, event, cx)
-                        }),
-                    )
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .when(index > 0, |comment| {
-                        comment
-                            .border_t_1()
-                            .border_color(theme.colors.stroke.subtle)
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .text_size(theme.ui_text(TypeScale::CAPTION))
-                            .text_color(secondary)
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.colors.foreground.primary)
-                                    .child(who.clone()),
-                            )
-                            .child(format!("· {}", ago(when))),
-                    )
-                    .children(body.as_ref().map(MarkdownView::view))
-            })
-            .collect::<Vec<_>>();
-        div()
-            .flex()
-            .flex_col()
-            .rounded(gitcomet_ui_kit::gpui::px(theme.radii.panel))
-            .border_1()
-            .border_color(theme.colors.status.warning.border)
-            .bg(theme.colors.surface.raised)
-            .overflow_hidden()
-            .child(header)
-            .children(hunk)
-            .children(comments)
-            .into_any_element()
-    }
-
-    fn composer(&self, theme: AppTheme, cx: &mut Context<Self>) -> AnyElement {
-        let empty = self.composer.read(cx).text().trim().is_empty();
-        ui::card(theme)
-            .child(self.composer.clone())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(ui::muted(theme, "Ctrl+Enter to comment")),
-                    )
-                    .child(
-                        Button::new("gh-pull-comment", "Comment")
-                            .style(ButtonStyle::Filled)
-                            .disabled(empty || self.commenting)
-                            .busy(self.commenting)
-                            .on_click(theme, cx, |this, _, _, cx| this.comment(cx)),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The metadata beside the conversation: reviewers, assignees, labels,
-    /// refs, mergeability and checks.
-    fn meta_sections(
-        &self,
-        pull: &PullDetail,
-        theme: AppTheme,
-        scale: UiScale,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let secondary = theme.colors.foreground.secondary;
-        let status = theme.colors.status;
-        let section = |title: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .min_w(scale.px(160.0))
-                .child(
-                    div()
-                        .text_size(theme.ui_text(TypeScale::CAPTION))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(secondary)
-                        .child(title),
-                )
-        };
-        let person = |name: &str, state: Option<(&'static str, Rgba)>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_size(theme.ui_text(TypeScale::BODY_SM))
-                .child(author_avatar_sized(theme, scale.px(18.0), name))
-                .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
-                .children(state.map(|(label, color)| {
-                    div()
-                        .text_size(theme.ui_text(TypeScale::CAPTION))
-                        .text_color(color)
-                        .child(label)
-                }))
-        };
-        let mut sections = Vec::new();
-        let reviewers = reviewer_states(pull);
-        sections.push(
-            section("Reviewers")
-                .when(reviewers.is_empty(), |section| {
-                    section.child(ui::muted(theme, "No reviews yet"))
-                })
-                .children(reviewers.iter().map(|(name, state)| {
-                    let look = match *state {
-                        "APPROVED" => ("Approved", status.success.foreground),
-                        "CHANGES_REQUESTED" => ("Changes requested", status.danger.foreground),
-                        "REQUESTED" => ("Requested", status.warning.foreground),
-                        "DISMISSED" => ("Dismissed", secondary),
-                        _ => ("Commented", secondary),
-                    };
-                    person(name, Some(look))
-                }))
-                .into_any_element(),
-        );
-        if let Some(meta) = &self.meta {
-            let assignees: Vec<&Actor> = meta.assignees.iter().collect();
-            sections.push(
-                section("Assignees")
-                    .when(assignees.is_empty(), |section| {
-                        section.child(ui::muted(theme, "No one assigned"))
-                    })
-                    .children(assignees.iter().map(|actor| person(&actor.login, None)))
-                    .into_any_element(),
-            );
-            let labels: Vec<&Label> = meta.labels.iter().collect();
-            sections.push(
-                section("Labels")
-                    .when(labels.is_empty(), |section| {
-                        section.child(ui::muted(theme, "None yet"))
-                    })
-                    .child(
-                        div().flex().flex_wrap().gap_1().children(
-                            labels
-                                .iter()
-                                .map(|label| ui::label_pill(theme, &label.name, &label.color)),
-                        ),
-                    )
-                    .into_any_element(),
-            );
-        }
-        let head = match (&pull.head_repository_owner, pull.is_cross_repository) {
-            (Some(owner), true) => format!("{}:{}", owner.login, pull.head_ref_name),
-            _ => pull.head_ref_name.clone(),
-        };
-        sections.push(
-            section("Branches")
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .text_color(secondary)
-                        .child(mono_chip(theme, head))
-                        .child("→")
-                        .child(mono_chip(theme, pull.base_ref_name.clone())),
-                )
-                .into_any_element(),
-        );
-        let counts = self.check_counts;
-        let (title, detail, color) = if pull.merged {
-            (
-                "Merged",
-                format!("Into {}", pull.base_ref_name),
-                ui::merged_color_for(theme),
-            )
-        } else if !pull.is_open() {
-            ("Closed", "Closed without merging".to_string(), secondary)
-        } else if pull.is_draft {
-            (
-                "Draft",
-                "Mark it ready for review to merge".to_string(),
-                secondary,
-            )
-        } else if pull.mergeable == "CONFLICTING" {
-            (
-                "Merge conflicts",
-                format!("Resolve conflicts with {} first", pull.base_ref_name),
-                status.danger.foreground,
-            )
-        } else if pull.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
-            (
-                "Changes requested",
-                "A reviewer asked for changes".to_string(),
-                status.danger.foreground,
-            )
-        } else if counts.failed > 0 {
-            ("Checks failing", counts.summary(), status.danger.foreground)
-        } else if pull.review_decision.as_deref() == Some("REVIEW_REQUIRED") {
-            (
-                "Review required",
-                "Waiting on an approving review".to_string(),
-                status.warning.foreground,
-            )
-        } else if counts.pending > 0 {
-            (
-                "Checks running",
-                counts.summary(),
-                status.warning.foreground,
-            )
-        } else if pull.mergeable == "MERGEABLE" {
-            (
-                "Ready to merge",
-                "No conflicts with the base branch".to_string(),
-                status.success.foreground,
-            )
-        } else {
-            (
-                "Checking mergeability…",
-                "GitHub is still comparing the branches".to_string(),
-                secondary,
-            )
-        };
-        sections.push(
-            section("Merge")
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .pl_2()
-                        .border_l_2()
-                        .border_color(color)
-                        .child(
-                            div()
-                                .text_size(theme.ui_text(TypeScale::BODY_SM))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color)
-                                .child(title),
-                        )
-                        .child(ui::muted(theme, detail)),
-                )
-                .into_any_element(),
-        );
-        if let Some(outcome) = counts.outcome() {
+        // Persistent compact Mergeability & Checks strip visible across all tabs.
+        let (merge_title, merge_detail, merge_color) = mergeability_summary(pull, counts, theme);
+        let can_open_merge =
+            pull.is_open() && !pull.is_draft && page.can_write() && pull.mergeable != "CONFLICTING";
+        let checks_pill = counts.outcome().map(|outcome| {
             let (_, color, _) = ui::check_look(theme, outcome);
-            sections.push(
-                section("Checks")
-                    .child(
-                        div()
-                            .id("gh-pull-rail-checks")
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .text_size(theme.ui_text(TypeScale::BODY_SM))
-                            .text_color(color)
-                            .child(ui::checks_icon(theme, outcome, scale.scale_f32(13.0)))
-                            .child(counts.summary())
-                            .on_click(cx.listener(|this, _, _, cx| this.show_tab(Tab::Checks, cx))),
-                    )
-                    .into_any_element(),
-            );
-        }
-        sections
-    }
-
-    fn conversation(
-        &self,
-        pull: &PullDetail,
-        theme: AppTheme,
-        scale: UiScale,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let author = login(&pull.author).to_string();
-        let description = div()
-            .flex()
-            .flex_col()
-            .rounded(gitcomet_ui_kit::gpui::px(theme.radii.panel))
-            .border_1()
-            .border_color(theme.colors.stroke.subtle)
-            .bg(theme.colors.surface.raised)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
-                    .bg(theme.hover_overlay())
-                    .text_size(theme.ui_text(TypeScale::CAPTION))
-                    .text_color(theme.colors.foreground.secondary)
-                    .child(author_avatar(theme, scale, &author))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.colors.foreground.primary)
-                            .child(author.clone()),
-                    )
-                    .child("opened this")
-                    .child(div().flex_1())
-                    .child(ago(&pull.created_at)),
-            )
-            .children(
-                self.description
-                    .as_ref()
-                    .map(|body| div().p_3().child(body.view())),
-            );
-        let hidden = self.timeline.len().saturating_sub(self.timeline_shown);
-        let earlier = (hidden > 0).then(|| {
-            Button::new(
-                "gh-pull-earlier",
-                format!(
-                    "Show {} earlier · {hidden} hidden",
-                    hidden.min(TIMELINE_PAGE)
-                ),
-            )
-            .style(ButtonStyle::Outlined)
-            .on_click(theme, cx, |this, _, _, cx| {
-                this.timeline_shown += TIMELINE_PAGE;
-                this.rebuild(cx);
-            })
-            .into_any_element()
-        });
-        let entries: Vec<AnyElement> = earlier
-            .into_iter()
-            .chain(
-                self.timeline[hidden..]
-                    .iter()
-                    .map(|entry| self.entry(entry, &author, theme, scale, cx)),
-            )
-            .collect();
-        let outdated: Vec<AnyElement> = self
-            .outdated
-            .iter()
-            .map(|thread| self.outdated_card(thread, theme, cx))
-            .collect();
-        let outdated_heading = (!outdated.is_empty()).then(|| {
-            ui::muted(
-                theme,
-                format!(
-                    "{} unresolved outdated thread{}",
-                    outdated.len(),
-                    if outdated.len() == 1 { "" } else { "s" }
-                ),
-            )
-        });
-        let composer = self.composer(theme, cx);
-        let prose: Vec<AnyElement> = std::iter::once(description.into_any_element())
-            .chain(entries)
-            .chain(outdated_heading.map(IntoElement::into_any_element))
-            .chain(outdated)
-            .chain(std::iter::once(composer))
-            .collect();
-        let rail = self.meta_sections(pull, theme, scale, cx);
-        let compact = self.meta_sections(pull, theme, scale, cx);
-        let rail_scroll = self.rail_scroll.clone();
-        let scroll = self.conversation_scroll.clone();
-        let wide = scale.px(WIDE_LAYOUT_WIDTH);
-        container_query(move |size, _, _| {
-            let wide = size.width >= wide;
-            let column = div()
+            div()
+                .id("gh-pull-strip-checks")
                 .flex()
-                .flex_col()
-                .gap_3()
-                .w_full()
-                .max_w(scale.px(PROSE_MAX_WIDTH))
-                .mx_auto()
-                .when(!wide, |column| {
-                    column.child(
-                        ui::card(theme)
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_x_6()
-                            .gap_y_3()
-                            .children(compact),
-                    )
-                })
-                .children(prose);
-            let pane = div()
-                .relative()
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w_0()
-                .h_full()
-                .child(restrict_scroll_to_vertical_axis(
-                    div()
-                        .id("gh-pull-conversation")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                        .child(div().p_3().pb_6().child(column)),
-                ))
-                .child(Scrollbar::new("gh-pull-conversation-scrollbar", scroll).render(theme));
-            div().size_full().flex().child(pane).when(wide, |row| {
-                row.child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .w(scale.px(RAIL_WIDTH))
-                        .h_full()
-                        .border_l_1()
-                        .border_color(theme.colors.stroke.default)
-                        .bg(theme.colors.surface.panel)
-                        .child(restrict_scroll_to_vertical_axis(
-                            div()
-                                .id("gh-pull-rail")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&rail_scroll)
-                                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                                .child(div().flex().flex_col().gap_4().p_3().children(rail)),
-                        ))
-                        .child(Scrollbar::new("gh-pull-rail-scrollbar", rail_scroll).render(theme)),
-                )
-            })
-        })
-        .into_any_element()
-    }
-
-    fn check_row_elements(
-        &mut self,
-        range: Range<usize>,
-        theme: AppTheme,
-        scale: UiScale,
-        can_write: bool,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut rows = Vec::with_capacity(range.len());
-        for position in range {
-            let Some(row) = self
-                .check_visible
-                .get(position)
-                .and_then(|index| self.checks.get(*index))
-            else {
-                continue;
-            };
-            let (_, color, _) = ui::check_look(theme, row.outcome);
-            let icon_size = scale.px(14.0);
-            let icon = if row.outcome == CheckOutcome::Pending {
-                svg_spinner(
-                    SharedString::from(format!("gh-check-spinner-{position}")),
-                    color,
-                    icon_size,
-                )
-                .into_any_element()
-            } else {
-                ui::checks_icon(theme, row.outcome, scale.scale_f32(14.0)).into_any_element()
-            };
-            let failed = row.outcome == CheckOutcome::Failed;
-            let detail_color = if failed {
-                theme.colors.status.danger.foreground
-            } else {
-                theme.colors.foreground.secondary
-            };
-            let url = row.url.clone();
-            let browser_url = url.clone();
-            let run_id = row.run_id;
-            let job_id = run_id.and_then(|run_id| {
-                extract_job_id_from_url(url.as_deref()?, &self.remote.repo.host, run_id)
-            });
-            let failed_run = run_id.filter(|_| row.rerunnable);
-            let rerunning = failed_run.is_some_and(|run| self.rerunning.contains(&run));
-            let line = div()
-                .id(SharedString::from(format!("gh-check-{position}")))
-                .h(scale.px(CHECK_ROW_HEIGHT))
-                .w_full()
-                .max_w(scale.px(CHECKS_MAX_WIDTH))
-                .mx_auto()
-                .flex()
+                .overflow_hidden()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .border_b_1()
-                .border_color(theme.colors.stroke.subtle)
-                .when(run_id.is_some() || url.is_some(), |line| {
-                    line.cursor_pointer()
-                })
-                .interactive_row(
-                    InteractiveRowStyle::new(theme, theme.colors.surface.canvas).flat(),
-                    InteractiveRowState::default(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(run_id) = run_id {
-                        this.open_action_run(run_id, job_id, cx);
-                    } else if let Some(url) = &url {
-                        crate::util::open_https_url(&this.context.window, url, cx);
-                    }
-                }))
-                .child(icon)
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(theme.radii.row))
+                .cursor_pointer()
+                .hover_style(|s| s.bg(theme.hover_overlay()))
+                .text_size(theme.ui_text(TypeScale::CAPTION))
+                .text_color(color)
+                .child(ui::checks_indicator(
+                    "gh-pull-strip-checks-ind",
+                    theme,
+                    outcome,
+                    scale.scale_f32(12.0),
+                ))
                 .child(
-                    div()
-                        .flex_1()
+                    ui::tabular_div()
                         .min_w_0()
                         .truncate()
-                        .text_size(theme.ui_text(TypeScale::BODY_SM))
-                        .child(row.name.clone()),
+                        .child(counts.summary()),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(theme.ui_text(TypeScale::CAPTION))
-                        .text_color(detail_color)
-                        .child(row.detail.clone()),
-                )
-                .children(failed_run.map(|run_id| {
-                    Button::new(
-                        SharedString::from(format!("gh-check-log-{position}")),
-                        "Open failed log",
-                    )
-                    .style(ButtonStyle::Subtle)
-                    .start_slot(ui::icon(
-                        "icons/terminal.svg",
-                        theme.colors.foreground.secondary,
-                        scale.scale_f32(13.0),
-                    ))
-                    .on_click(theme, cx, move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_action_run(run_id, job_id, cx);
-                    })
-                }))
-                .children(failed_run.filter(|_| can_write).map(|run_id| {
-                    Button::new(
-                        SharedString::from(format!("gh-check-rerun-{position}")),
-                        "Re-run failed",
-                    )
-                    .style(ButtonStyle::Subtle)
-                    .disabled(rerunning)
-                    .busy(rerunning)
-                    .on_click(theme, cx, move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.rerun_failed(run_id, cx);
-                    })
-                }))
-                .children(browser_url.map(|url| {
-                    Button::new(format!("gh-check-web-{position}"), "")
-                        .start_slot(ui::icon(
-                            "icons/link.svg",
-                            theme.colors.foreground.secondary,
-                            scale.scale_f32(13.0),
-                        ))
-                        .on_click(theme, cx, move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            crate::util::open_https_url(&this.context.window, &url, cx);
-                        })
-                        .gitcomet_tooltip(theme, "Open on GitHub".into())
-                }));
-            rows.push(line.into_any_element());
-        }
-        rows
-    }
-
-    fn checks_pane(
-        &self,
-        page: &PullPage,
-        theme: AppTheme,
-        scale: UiScale,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.checks.is_empty() {
-            return ui::empty(theme, "No checks ran on the latest commit.").into_any_element();
-        }
-        let counts = self.check_counts;
-        let filter = self.check_filter;
-        let label = |filter: CheckFilter| match filter {
-            CheckFilter::All => format!("All ({})", counts.total()),
-            CheckFilter::Failed => format!("Failed ({})", counts.failed),
-            CheckFilter::Running => format!("Running ({})", counts.pending),
-        };
-        let mut pills = SegmentedControl::new("gh-checks-filter");
-        for (index, option) in CHECK_FILTERS.into_iter().enumerate() {
-            pills = pills.segment(
-                Segment::new(
-                    SharedString::from(format!("gh-checks-filter-{index}")),
-                    label(option),
-                )
-                .selected(option == filter),
-            );
-        }
-        let pills = pills.render(theme, scale, cx, |this, index, _, cx| {
-            this.check_filter = CHECK_FILTERS[index];
-            this.filter_checks();
-            cx.notify();
+                .on_click(cx.listener(|this, _, _, cx| this.show_tab(Tab::Checks, cx)))
+                .gitcomet_tooltip(theme, "Jump to Checks (3)".into())
         });
-        let summary_color = counts
-            .outcome()
-            .map_or(theme.colors.foreground.secondary, |outcome| {
-                ui::check_look(theme, outcome).1
-            });
-        let bar = div()
-            .w_full()
-            .max_w(scale.px(CHECKS_MAX_WIDTH))
-            .mx_auto()
+        let merge_pill = div()
+            .id("gh-pull-strip-merge")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .when(can_open_merge, |el| el.cursor_pointer())
+            .child(ui::pill(theme, scale, merge_title, merge_color))
+            .when(can_open_merge, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| this.open_merge(cx)))
+            })
+            .gitcomet_tooltip(theme, merge_detail.into());
+
+        div()
             .flex()
             .items_center()
+            .justify_between()
             .gap_2()
+            .h(scale.px(34.0))
             .px_3()
-            .py_2()
+            .border_b_1()
+            .border_color(theme.colors.stroke.hairline)
+            .child(div().flex_none().child(strip))
             .child(
                 div()
-                    .flex_1()
                     .flex()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
-                    .gap_1p5()
-                    .text_size(theme.ui_text(TypeScale::BODY_SM))
-                    .text_color(summary_color)
-                    .children(
-                        counts
-                            .outcome()
-                            .map(|outcome| ui::checks_icon(theme, outcome, scale.scale_f32(14.0))),
-                    )
-                    .child(counts.summary()),
+                    .gap_2()
+                    .children(checks_pill)
+                    .child(merge_pill),
             )
-            .child(pills);
-        let can_write = page.can_write();
-        let body = if self.check_visible.is_empty() {
-            ui::empty(theme, "No checks match this filter.").into_any_element()
-        } else {
-            let list = restrict_scroll_to_vertical_axis(
-                uniform_list(
-                    "gh-pull-checks",
-                    self.check_visible.len(),
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        this.check_row_elements(range, theme, scale, can_write, cx)
-                    }),
-                )
-                .size_full()
-                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                .track_scroll(&self.checks_scroll),
-            );
-            div()
-                .relative()
-                .size_full()
-                .child(list)
-                .child(
-                    Scrollbar::new("gh-pull-checks-scrollbar", self.checks_scroll.clone())
-                        .render(theme),
-                )
-                .into_any_element()
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .border_b_1()
-                    .border_color(theme.colors.stroke.subtle)
-                    .child(bar),
-            )
-            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 }
@@ -2462,14 +1566,19 @@ impl Render for PullDetailView {
             .on_key_down(cx.listener(Self::key_down))
             .text_color(theme.colors.foreground.primary);
         if self.session != auth_session(self.github.read(cx)) {
-            return root.child(ui::empty(theme, "Loading pull request…"));
+            return root.child(Self::loading_skeleton(theme, scale, window, cx));
         }
         let page = match &self.page {
             Load::Idle | Load::Loading => {
-                return root.child(ui::empty(theme, "Loading pull request…"));
+                return root.child(Self::loading_skeleton(theme, scale, window, cx));
             }
             Load::Failed(error) => {
-                return root.child(div().p_3().child(ui::error_text(theme, error.clone())));
+                return root.child(ui::error_state(
+                    theme,
+                    scale,
+                    error.clone(),
+                    cx.listener(|this, _, _, cx| this.reload(false, cx)),
+                ));
             }
             Load::Ready(page) => page.clone(),
         };
@@ -2480,19 +1589,24 @@ impl Render for PullDetailView {
             Tab::Conversation => self.conversation(pull, theme, scale, cx),
             Tab::Files => match &self.files {
                 Some(files) => div().size_full().child(files.clone()).into_any_element(),
-                None => ui::empty(theme, "Loading…").into_any_element(),
+                None => Self::loading_skeleton(theme, scale, window, cx),
             },
             Tab::Checks => self.checks_pane(&page, theme, scale, cx),
         };
         root.child(self.header(&page, pull, theme, scale, cx))
-            .child(self.tabs(pull, theme, scale, cx))
+            .child(self.tabs(&page, pull, theme, scale, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::checks::{
+        CheckCounts, CheckFilter, check_rows, extract_job_id_from_url, sentence_case,
+    };
+    use super::rail::reviewer_states;
     use super::*;
+    use crate::api::CheckOutcome;
 
     fn pull(json: serde_json::Value) -> PullDetail {
         let mut base = serde_json::json!({

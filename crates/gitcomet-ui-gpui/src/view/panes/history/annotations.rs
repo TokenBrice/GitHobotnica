@@ -7,11 +7,12 @@ use std::{cell::RefCell, num::NonZeroUsize};
 
 /// A row's merged annotation, and for each edge's marks (leading,
 /// trailing) the annotator that drew them, when that annotator offers a
-/// menu.
+/// menu or left-click handler.
 #[derive(Clone, Default)]
 pub(in crate::view) struct RowAnnotation {
     pub(in crate::view) annotation: HistoryRowAnnotation,
     pub(in crate::view) mark_menus: [Option<usize>; 2],
+    pub(in crate::view) mark_clicks: [Option<usize>; 2],
 }
 
 type AnnotationKey = (RepoId, u64, CommitId, usize);
@@ -38,11 +39,23 @@ impl HistoryAnnotations {
 }
 
 impl HistoryView {
+    /// Clears any active annotation-mark tooltip so live annotation or
+    /// preference updates never leave stale tooltip text under a resting pointer.
+    pub(in crate::view) fn clear_annotation_mark_hover(&mut self, cx: &mut gpui::Context<Self>) {
+        if matches!(
+            self.row_hover,
+            Some((_, HistoryRowHoverArea::AnnotationMark(_)))
+        ) {
+            self.update_history_row_hover(None, None, cx);
+        }
+    }
+
     /// Drops every cached row annotation, so annotators are asked again in
     /// the window's current theme: their mark colours are picked for it.
     pub(in crate::view) fn invalidate_history_annotations(&mut self, cx: &mut gpui::Context<Self>) {
         if let Some(annotations) = &self.history_annotations {
             annotations.cache.borrow_mut().clear();
+            self.clear_annotation_mark_hover(cx);
             cx.notify();
         }
     }
@@ -100,6 +113,32 @@ impl HistoryView {
         menu(&context, commit, target, cx)
     }
 
+    /// Resolves the left-click handler and repository context for an annotator
+    /// mark so the caller can drop its read borrow of `HistoryView` before
+    /// running the callback with `&mut App`.
+    pub(in crate::view) fn history_mark_click_handler(
+        &self,
+        repo_id: RepoId,
+        owner: usize,
+        cx: &App,
+    ) -> Option<(
+        gitcomet_extension_api::HistoryMarkClick,
+        RepositoryViewContext,
+    )> {
+        let click = self
+            .history_annotations
+            .as_ref()
+            .and_then(|providers| providers.providers.get(owner))
+            .and_then(|provider| provider.mark_click.clone())?;
+        let context = self
+            .state
+            .repos
+            .iter()
+            .find(|repo| repo.id == repo_id)
+            .and_then(|repo| self.annotator_context(repo, cx))?;
+        Some((click, context))
+    }
+
     /// The row's annotation, merged from every annotator, with who drew each
     /// edge's marks: a later annotator's marks on an edge are drawn instead
     /// of an earlier one's.
@@ -134,6 +173,7 @@ impl HistoryView {
                 next
             };
             let menu = provider.mark_menu.is_some().then_some(ix);
+            let click = provider.mark_click.is_some().then_some(ix);
             let result = &mut row.annotation;
             result.opacity *= if next.opacity.is_finite() {
                 next.opacity.clamp(0.0, 1.0)
@@ -142,10 +182,12 @@ impl HistoryView {
             };
             if !next.leading.is_empty() {
                 row.mark_menus[0] = menu;
+                row.mark_clicks[0] = click;
                 result.leading = next.leading;
             }
             if !next.trailing.is_empty() {
                 row.mark_menus[1] = menu;
+                row.mark_clicks[1] = click;
                 result.trailing = next.trailing;
             }
             result.range = next.range.or(result.range);

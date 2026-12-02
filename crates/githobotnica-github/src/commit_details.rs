@@ -4,24 +4,24 @@
 use crate::api::{AssociatedPull, CheckOutcome, Client, Nodes, RepoRef, RollupState};
 use crate::git::is_oid;
 use crate::github::IoPool;
+use crate::preferences::{GitHubPreferences, PreferencesStore};
 use crate::remotes::github_remotes;
 use crate::router::{self, Open};
 use crate::{ui, util};
-use gitcomet_core::domain::{Commit, Remote};
+use gitcomet_core::domain::{Commit, CommitId, Remote};
 use gitcomet_extension_api::{
-    HistoryAnnotator, HistoryRowAnnotation, HostNotifier, HostedAction, HostedMenuItem,
+    HistoryAnnotator, HistoryRowAnnotation, HostNotifier, HostedAction, HostedMenuItem, MarkTarget,
     RepositoryViewContext, RowGlyph, RowMark, Slot, SlotSignal,
 };
 use gitcomet_ui_kit::clipboard::{self, CopySource};
 use gitcomet_ui_kit::gpui::{App, BackgroundExecutor, SharedString, WindowId, rgb_to_hsla};
-use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, readable_on};
+use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, composite_over, readable_on, with_alpha};
 use lru::LruCache;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,6 @@ const DETAIL_RETRY: Duration = Duration::from_secs(5 * 60);
 const MISSING_AVATAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long to wait before refreshing an open pull request or pending checks.
 const PULL_TTL: Duration = Duration::from_secs(10 * 60);
-/// The extension's History preferences, in its storage directory.
-const PREFERENCES_FILE: &str = "history.json";
 /// Trailers Git and its tools add to a message, which say nothing a History
 /// row needs; matched without regard to case.
 const TRAILERS: [&str; 8] = [
@@ -274,9 +272,7 @@ pub struct CommitDetails {
     state: Arc<Mutex<State>>,
     client: Arc<RwLock<Option<Client>>>,
     signal: SlotSignal,
-    avatars_on_every_row: Arc<AtomicBool>,
-    /// Where the History preferences are kept, when there is a data directory.
-    preferences: Option<PathBuf>,
+    preferences: PreferencesStore,
 }
 
 static DETAILS: OnceLock<CommitDetails> = OnceLock::new();
@@ -304,57 +300,40 @@ pub fn account_changed(client: Option<Client>) {
     }
 }
 
-/// Whether History draws an author's picture on every row, not only where a
-/// run of their commits starts.
-#[allow(dead_code, reason = "the toggle in Settings -> GitHub reads it")]
-pub fn always_show_avatars() -> bool {
-    CommitDetails::new().always_show_avatars()
-}
-
-/// Draws authors' pictures on every History row, or only where a run of
-/// their commits starts, and remembers the choice.
-#[allow(dead_code, reason = "the toggle in Settings -> GitHub sets it")]
-pub fn set_always_show_avatars(enabled: bool) {
-    CommitDetails::new().set_always_show_avatars(enabled);
-}
-
 impl CommitDetails {
     pub fn new() -> Self {
         DETAILS
-            .get_or_init(|| {
-                let preferences =
-                    gitcomet_extension_api::storage::storage_dir(&crate::extension_id())
-                        .map(|dir| dir.join(PREFERENCES_FILE));
-                Self::with_preferences(preferences)
-            })
+            .get_or_init(|| Self::with_store(crate::preferences::store()))
             .clone()
     }
 
-    fn with_preferences(preferences: Option<PathBuf>) -> Self {
-        let every_row = preferences.as_deref().is_some_and(read_always_show_avatars);
+    fn with_store(preferences: PreferencesStore) -> Self {
         Self {
             state: Arc::default(),
             client: Arc::default(),
             signal: SlotSignal::default(),
-            avatars_on_every_row: Arc::new(AtomicBool::new(every_row)),
             preferences,
         }
     }
 
-    fn always_show_avatars(&self) -> bool {
-        self.avatars_on_every_row.load(Ordering::Relaxed)
+    #[cfg(test)]
+    fn with_preferences(preferences: Option<PathBuf>) -> Self {
+        Self::with_store(PreferencesStore::load(preferences, None))
     }
 
+    #[cfg(test)]
+    fn always_show_avatars(&self) -> bool {
+        self.preferences.get().always_show_avatars
+    }
+
+    #[cfg(test)]
     fn set_always_show_avatars(&self, enabled: bool) {
-        if self.avatars_on_every_row.swap(enabled, Ordering::Relaxed) == enabled {
-            return;
+        let (_, history_changed) = self.preferences.update(|prefs| {
+            prefs.always_show_avatars = enabled;
+        });
+        if history_changed {
+            self.redraw();
         }
-        if let Some(path) = &self.preferences
-            && let Err(error) = write_always_show_avatars(path, enabled)
-        {
-            log::warn!("Could not save the History avatar preference: {error}");
-        }
-        self.redraw();
     }
 
     pub(crate) fn close_window(&self, window: WindowId) {
@@ -377,16 +356,64 @@ impl CommitDetails {
     pub fn annotator(&self) -> HistoryAnnotator {
         let details = self.clone();
         let menu = self.clone();
+        let click = self.clone();
         HistoryAnnotator::new(self.signal.clone(), move |context, commit, cx| {
             details.annotate(context, commit, cx)
         })
-        .with_mark_menu(move |context, commit, _, cx| menu.mark_menu(context, commit, cx))
+        .with_mark_menu(move |context, commit, target, cx| {
+            menu.mark_menu(context, commit, target, cx)
+        })
+        .with_mark_click(move |context, commit, target, cx| {
+            click.mark_click(context, commit, target, cx)
+        })
+    }
+
+    fn mark_click(
+        &self,
+        context: &RepositoryViewContext,
+        commit: &CommitId,
+        target: &MarkTarget,
+        cx: &mut App,
+    ) {
+        let key = (
+            context.repository.workdir().to_path_buf(),
+            commit.as_ref().to_ascii_lowercase(),
+        );
+        let pull = self
+            .lock()
+            .pulls
+            .peek(&key)
+            .and_then(|lookup| lookup.pull.clone());
+        let clicked_checks = target.keys.iter().any(|key| key.starts_with("checks-"));
+        if clicked_checks {
+            let remote = pull.as_ref().map(|pull| pull.remote.clone()).or_else(|| {
+                let state = context.window.state(cx).ok()?;
+                github_remotes(&state, context.repository.repo_id())
+                    .into_iter()
+                    .next()
+                    .map(|remote| remote.remote)
+            });
+            router::show_commit_actions(&context.window, &context.repository, remote, key.1, cx);
+            return;
+        }
+        if let Some(pull) = pull {
+            router::show_pull(
+                &context.window,
+                &context.repository,
+                Open {
+                    remote: Some(pull.remote),
+                    number: pull.number,
+                },
+                cx,
+            );
+        }
     }
 
     fn mark_menu(
         &self,
         context: &RepositoryViewContext,
         commit: &Commit,
+        target: &MarkTarget,
         cx: &App,
     ) -> Vec<HostedMenuItem> {
         let key = (
@@ -405,26 +432,37 @@ impl CommitDetails {
                 .next()
                 .map(|remote| remote.remote)
         });
-        let mut items = pull.map_or_else(Vec::new, |pull| pull_menu(context, &pull, &key.1));
-        if let Some(remote) = remote {
+        let pull_items = pull.map_or_else(Vec::new, |pull| pull_menu(context, &pull, &key.1));
+        let actions_item = remote.map(|remote| {
             let window = context.window.clone();
             let repository = context.repository.clone();
             let oid = key.1;
-            items.push(
-                HostedMenuItem::action(HostedAction::new(
-                    "View Actions runs for commit",
-                    move |cx| {
-                        router::show_commit_actions(
-                            &window,
-                            &repository,
-                            Some(remote.clone()),
-                            oid.clone(),
-                            cx,
-                        );
-                    },
-                ))
-                .with_icon(ui::ICON_ACTIONS),
-            );
+            HostedMenuItem::action(HostedAction::new(
+                "View Actions runs for commit",
+                move |cx| {
+                    router::show_commit_actions(
+                        &window,
+                        &repository,
+                        Some(remote.clone()),
+                        oid.clone(),
+                        cx,
+                    );
+                },
+            ))
+            .with_icon(ui::ICON_ACTIONS)
+        });
+        let clicked_checks = target.keys.iter().any(|key| key.starts_with("checks-"));
+        let mut items = Vec::with_capacity(pull_items.len() + usize::from(actions_item.is_some()));
+        if clicked_checks {
+            if let Some(actions) = actions_item {
+                items.push(actions);
+            }
+            items.extend(pull_items);
+        } else {
+            items.extend(pull_items);
+            if let Some(actions) = actions_item {
+                items.push(actions);
+            }
         }
         items
     }
@@ -497,13 +535,16 @@ impl CommitDetails {
                 );
             }
         }
+        let prefs = self.preferences.get();
         let mut row = HistoryRowAnnotation::default();
         match state.commits.get(&key).cloned() {
             Some(DetailState::Ready { email, body }) => {
                 if let Some(avatar) = state.avatar(&email, &key, now) {
                     row = row.with_avatar(avatar);
                 }
-                if let Some(body) = body {
+                if prefs.show_commit_previews
+                    && let Some(body) = body
+                {
                     row = row.with_detail(body);
                 }
             }
@@ -512,26 +553,30 @@ impl CommitDetails {
                 state.pending.put(key.clone(), ());
             }
         }
-        if self.always_show_avatars() {
+        if prefs.always_show_avatars {
             row = row.with_avatar_on_every_row(true);
         }
+        let want_pull_marks = prefs.show_pr_badges || prefs.show_ci_marks;
         let pull = state
             .pulls
             .get(&key)
             .map(|lookup| (lookup.pull.clone(), lookup.retry_due(now)));
         let ask = match pull {
             Some((pull, retry_due)) => {
-                if let Some(pull) = pull {
-                    for mark in pull_marks(&pull, context.window.theme(cx)) {
+                if want_pull_marks && let Some(pull) = pull {
+                    for mark in pull_marks(&pull, &key.1, prefs, context.window.theme(cx)) {
                         row = row.with_trailing(mark);
                     }
                 }
-                retry_due
+                want_pull_marks && retry_due
             }
-            None => state
-                .repos
-                .peek(&key.0)
-                .is_some_and(|repos| !repos.candidates.is_empty()),
+            None => {
+                want_pull_marks
+                    && state
+                        .repos
+                        .peek(&key.0)
+                        .is_some_and(|repos| !repos.candidates.is_empty())
+            }
         };
         if ask {
             state.pull_queue.put(key, ());
@@ -920,28 +965,56 @@ fn is_trailer(line: &str) -> bool {
 }
 
 /// A commit's pull request as History marks: its number in the colour of its
-/// state, and once its checks have passed or failed, their outcome.
-fn pull_marks(pull: &CommitPull, theme: AppTheme) -> Vec<RowMark> {
-    let readable = |color| {
-        rgb_to_hsla(readable_on(
-            color,
-            theme.colors.surface.canvas,
-            WCAG_AA_TEXT,
-        ))
-    };
-    let (icon, color, _) = ui::pull_state(theme, &pull.state, pull.draft);
-    let mut marks = vec![
-        RowMark::new(readable(color))
-            .with_glyph(RowGlyph::Icon(icon.into()))
-            .with_label(format!("#{}", pull.number))
-            .with_key(format!("pull-{}", pull.number)),
-    ];
-    if let Some(outcome @ (CheckOutcome::Passed | CheckOutcome::Failed)) = pull.checks {
-        let (icon, color, _) = ui::check_look(theme, outcome);
+/// state, and its checks outcome (passed, failed, or running) as a borderless
+/// icon beside it.
+fn lifted_mark_color(
+    theme: AppTheme,
+    color: gitcomet_ui_kit::gpui::Rgba,
+    tint_alpha: f32,
+) -> gitcomet_ui_kit::gpui::Rgba {
+    let canvas = theme.colors.surface.canvas;
+    let selected = composite_over(canvas, theme.colors.interaction.selected_background);
+    let mut lifted = color;
+    for _ in 0..8 {
+        let tint = with_alpha(lifted, tint_alpha);
+        let next = readable_on(lifted, composite_over(canvas, tint), WCAG_AA_TEXT);
+        let next = readable_on(next, composite_over(selected, tint), WCAG_AA_TEXT);
+        if next == lifted {
+            break;
+        }
+        lifted = next;
+    }
+    lifted
+}
+
+fn pull_marks(
+    pull: &CommitPull,
+    sha: &str,
+    prefs: GitHubPreferences,
+    theme: AppTheme,
+) -> Vec<RowMark> {
+    let mut marks = Vec::new();
+    if prefs.show_pr_badges {
+        let (icon, color, state_label) = ui::pull_state(theme, &pull.state, pull.draft);
         marks.push(
-            RowMark::new(readable(color))
+            RowMark::new(rgb_to_hsla(lifted_mark_color(theme, color, 0.14)))
                 .with_glyph(RowGlyph::Icon(icon.into()))
-                .with_key(format!("checks-{}", pull.number)),
+                .with_label(format!("#{}", pull.number))
+                .with_key(format!("pull-{}", pull.number))
+                .with_tooltip(format!("PR #{} · {state_label}", pull.number)),
+        );
+    }
+    if prefs.show_ci_marks
+        && let Some(outcome @ (CheckOutcome::Passed | CheckOutcome::Failed | CheckOutcome::Pending)) =
+            pull.checks
+    {
+        let (icon, color, check_label) = ui::check_look(theme, outcome);
+        marks.push(
+            RowMark::new(rgb_to_hsla(lifted_mark_color(theme, color, 0.0)))
+                .with_glyph(RowGlyph::Icon(icon.into()))
+                .with_key(format!("checks-{sha}"))
+                .with_tooltip(check_label)
+                .borderless(),
         );
     }
     marks
@@ -973,22 +1046,6 @@ fn pull_menu(context: &RepositoryViewContext, pull: &CommitPull, oid: &str) -> V
         HostedMenuItem::action(copy_permalink)
             .with_tooltip("Copies a link to this commit on GitHub"),
     ]
-}
-
-fn read_always_show_avatars(path: &Path) -> bool {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|preferences| preferences.get("always_show_avatars")?.as_bool())
-        .unwrap_or(false)
-}
-
-fn write_always_show_avatars(path: &Path, enabled: bool) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let preferences = serde_json::to_vec(&json!({ "always_show_avatars": enabled }))?;
-    std::fs::write(path, preferences)
 }
 
 /// The avatar of a GitHub noreply address, which names its account.
@@ -1311,39 +1368,130 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_reads_as_its_number_and_the_checks_that_finished() {
+    fn a_pull_request_reads_as_its_number_and_its_checks_with_tooltips_and_preferences() {
         let theme = AppTheme::gitcomet_dark();
-        let marks = pull_marks(&pull("MERGED", false, Some(CheckOutcome::Failed)), theme);
+        let prefs = GitHubPreferences::default();
+        let sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let marks = pull_marks(
+            &pull("MERGED", false, Some(CheckOutcome::Failed)),
+            sha,
+            prefs,
+            theme,
+        );
         assert_eq!(marks.len(), 2);
         assert_eq!(marks[0].label.as_deref(), Some("#123"));
         assert_eq!(marks[0].glyph, Some(RowGlyph::Icon(ui::ICON_MERGED.into())));
         assert_eq!(marks[0].key.as_deref(), Some("pull-123"));
+        assert_eq!(marks[0].tooltip.as_deref(), Some("PR #123 · Merged"));
+        assert!(!marks[0].borderless);
         assert_eq!(marks[1].label, None);
-        assert_eq!(marks[1].key.as_deref(), Some("checks-123"));
-        let readable = |color| {
-            rgb_to_hsla(readable_on(
-                color,
-                theme.colors.surface.canvas,
-                WCAG_AA_TEXT,
-            ))
+        assert_eq!(
+            marks[1].key.as_deref(),
+            Some("checks-abcdef1234567890abcdef1234567890abcdef12")
+        );
+        assert_eq!(marks[1].tooltip.as_deref(), Some("Checks failed"));
+        assert!(marks[1].borderless);
+        let assert_readable = |theme: AppTheme,
+                               mark: &RowMark,
+                               base: gitcomet_ui_kit::gpui::Rgba,
+                               tint_alpha: f32| {
+            let fg = lifted_mark_color(theme, base, tint_alpha);
+            assert_eq!(mark.color, rgb_to_hsla(fg));
+            let canvas = theme.colors.surface.canvas;
+            let selected = composite_over(canvas, theme.colors.interaction.selected_background);
+            let tint = with_alpha(fg, tint_alpha);
+            for bg in [composite_over(canvas, tint), composite_over(selected, tint)] {
+                let ratio = gitcomet_ui_kit::theme::contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= WCAG_AA_TEXT - 0.01,
+                    "expected WCAG AA contrast >= {WCAG_AA_TEXT}, got {ratio} for {fg:?} on {bg:?}"
+                );
+            }
         };
-        assert_eq!(
-            marks[0].color,
-            readable(ui::pull_state(theme, "MERGED", false).1)
+        assert_readable(
+            theme,
+            &marks[0],
+            ui::pull_state(theme, "MERGED", false).1,
+            0.14,
         );
-        assert_eq!(
-            marks[1].color,
-            readable(ui::check_look(theme, CheckOutcome::Failed).1)
+        assert_readable(
+            theme,
+            &marks[1],
+            ui::check_look(theme, CheckOutcome::Failed).1,
+            0.0,
         );
-        let open = pull_marks(&pull("OPEN", false, Some(CheckOutcome::Pending)), theme);
-        assert_eq!(open.len(), 1, "running checks add no mark");
+        for check_theme in [AppTheme::gitcomet_dark(), AppTheme::gitcomet_light()] {
+            for (state, draft) in [
+                ("OPEN", false),
+                ("OPEN", true),
+                ("MERGED", false),
+                ("CLOSED", false),
+            ] {
+                let themed = pull_marks(
+                    &pull(state, draft, Some(CheckOutcome::Failed)),
+                    sha,
+                    prefs,
+                    check_theme,
+                );
+                assert_readable(
+                    check_theme,
+                    &themed[0],
+                    ui::pull_state(check_theme, state, draft).1,
+                    0.14,
+                );
+                assert_readable(
+                    check_theme,
+                    &themed[1],
+                    ui::check_look(check_theme, CheckOutcome::Failed).1,
+                    0.0,
+                );
+            }
+        }
+        let open = pull_marks(
+            &pull("OPEN", false, Some(CheckOutcome::Pending)),
+            sha,
+            prefs,
+            theme,
+        );
+        assert_eq!(open.len(), 2, "running checks render as a borderless mark");
+        assert!(open[1].borderless);
+        assert_eq!(open[1].tooltip.as_deref(), Some("Checks running"));
         assert_ne!(open[0].color, marks[0].color, "open and merged differ");
-        let draft = pull_marks(&pull("OPEN", true, Some(CheckOutcome::Passed)), theme);
+        let draft = pull_marks(
+            &pull("OPEN", true, Some(CheckOutcome::Passed)),
+            sha,
+            prefs,
+            theme,
+        );
         assert_eq!(
             draft[0].glyph,
             Some(RowGlyph::Icon(ui::ICON_PULL_DRAFT.into()))
         );
+        assert_eq!(draft[0].tooltip.as_deref(), Some("PR #123 · Draft"));
         assert_eq!(draft.len(), 2);
+        // Preferences gate PR badges and CI marks independently.
+        let pr_only = pull_marks(
+            &pull("MERGED", false, Some(CheckOutcome::Passed)),
+            sha,
+            GitHubPreferences {
+                show_ci_marks: false,
+                ..prefs
+            },
+            theme,
+        );
+        assert_eq!(pr_only.len(), 1);
+        assert_eq!(pr_only[0].key.as_deref(), Some("pull-123"));
+        let ci_only = pull_marks(
+            &pull("MERGED", false, Some(CheckOutcome::Passed)),
+            sha,
+            GitHubPreferences {
+                show_pr_badges: false,
+                ..prefs
+            },
+            theme,
+        );
+        assert_eq!(ci_only.len(), 1);
+        assert!(ci_only[0].borderless);
     }
 
     #[test]
@@ -1406,22 +1554,20 @@ mod tests {
     #[test]
     fn the_avatar_preference_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extension").join(PREFERENCES_FILE);
-        assert!(!read_always_show_avatars(&path), "off until chosen");
+        let path = dir.path().join("extension").join("preferences.json");
         let details = CommitDetails::with_preferences(Some(path.clone()));
         assert!(!details.always_show_avatars());
         let revision = details.signal.revision();
         details.set_always_show_avatars(true);
         assert!(details.always_show_avatars());
         assert_ne!(details.signal.revision(), revision, "History redraws");
-        assert!(read_always_show_avatars(&path));
         assert!(CommitDetails::with_preferences(Some(path.clone())).always_show_avatars());
         let revision = details.signal.revision();
         details.set_always_show_avatars(true);
         assert_eq!(details.signal.revision(), revision, "no change, no redraw");
         details.set_always_show_avatars(false);
-        assert!(!read_always_show_avatars(&path));
+        assert!(!CommitDetails::with_preferences(Some(path.clone())).always_show_avatars());
         std::fs::write(&path, b"not json").unwrap();
-        assert!(!read_always_show_avatars(&path));
+        assert!(!CommitDetails::with_preferences(Some(path)).always_show_avatars());
     }
 }

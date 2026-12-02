@@ -614,6 +614,7 @@ pub(in super::super) struct HistoryView {
 pub(in crate::view) enum HistoryRowHoverArea {
     Signature,
     ComparisonMark,
+    AnnotationMark(u64),
     Date,
     Author,
 }
@@ -888,7 +889,13 @@ impl HistoryView {
         let hovered_badge_changed = match self.row_hover {
             Some((_, HistoryRowHoverArea::Signature)) => signatures_changed,
             Some((_, HistoryRowHoverArea::ComparisonMark)) => comparison_mark_changed,
-            Some((_, HistoryRowHoverArea::Date | HistoryRowHoverArea::Author)) | None => false,
+            Some((
+                _,
+                HistoryRowHoverArea::AnnotationMark(_)
+                | HistoryRowHoverArea::Date
+                | HistoryRowHoverArea::Author,
+            ))
+            | None => false,
         };
         if hovered_badge_changed {
             // A badge can be removed or replaced under a resting pointer.

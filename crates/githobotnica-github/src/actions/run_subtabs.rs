@@ -688,13 +688,14 @@ impl RunDetailView {
             )
             .child(mono_chip(
                 theme,
+                scale,
                 ICON_COMMIT,
                 short_sha(&run.head_sha).to_owned(),
             ))
             .children(source.map(|(label, color, tip)| {
                 div()
                     .id("gh-run-workflow-source")
-                    .child(ui::pill(theme, label, color))
+                    .child(ui::pill(theme, scale, label, color))
                     .gitcomet_tooltip(theme, tip.into())
             }))
             .children(
@@ -929,7 +930,7 @@ impl RunDetailView {
                                 .gap_2()
                                 .child(name)
                                 .when(artifact.expired, |row| {
-                                    row.child(ui::pill(theme, "Expired", secondary))
+                                    row.child(ui::pill(theme, scale, "Expired", secondary))
                                 }),
                         )
                         .child(ui::muted(theme, detail)),

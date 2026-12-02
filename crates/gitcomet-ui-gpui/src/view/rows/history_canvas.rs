@@ -958,6 +958,8 @@ struct LaidMark {
     icon_width: Pixels,
     text: Option<gpui::ShapedLine>,
     color: gpui::Rgba,
+    borderless: bool,
+    tooltip: Option<SharedString>,
 }
 
 impl LaidMark {
@@ -982,8 +984,16 @@ struct MarkChipStyle {
 }
 
 impl MarkChipStyle {
+    fn pad_for(&self, mark: &LaidMark) -> Pixels {
+        if mark.borderless {
+            self.icon_gap * 0.5
+        } else {
+            self.pad
+        }
+    }
+
     fn width(&self, mark: &LaidMark) -> Pixels {
-        mark.content() + self.pad * 2.0
+        mark.content() + self.pad_for(mark) * 2.0
     }
 
     /// The chip for `mark` starting at `x`, centred in `row`.
@@ -998,8 +1008,8 @@ impl MarkChipStyle {
     fn paint_closed_outline(&self, chip: Bounds<Pixels>, color: gpui::Rgba, window: &mut Window) {
         self.paint_outline(
             chip,
-            gpui::rgba(0x00000000),
-            with_alpha(color, 0.45),
+            with_alpha(color, 0.14),
+            with_alpha(color, 0.35),
             window,
         );
     }
@@ -1031,7 +1041,7 @@ impl MarkChipStyle {
         cx: &mut App,
     ) {
         let center_y = |height: Pixels| super::canvas_text::center_text_y(row, height);
-        let content_x = x + self.pad;
+        let content_x = x + self.pad_for(mark);
         if let Some(path) = &mark.icon {
             super::diff_canvas::paint_centered_svg_icon(
                 path.clone(),
@@ -1086,6 +1096,8 @@ fn paint_comparison_mark_chip(
         icon_width: style.icon_size + style.icon_gap,
         text: Some(text),
         color,
+        borderless: false,
+        tooltip: None,
     };
     let budget = cell_width * COMPARISON_MARK_CHIP_MAX_CELL_FRACTION;
     let fits = |mark: &LaidMark| style.width(mark) + style.gap <= budget;
@@ -1720,6 +1732,7 @@ struct HistoryHoverRow {
     bounds: Bounds<Pixels>,
     hitbox: gpui::HitboxId,
     comparison: Option<(Bounds<Pixels>, SharedString)>,
+    mark_tooltips: SmallVec<[(u64, Bounds<Pixels>, SharedString); 4]>,
     signature: Option<(Bounds<Pixels>, gitcomet_core::domain::CommitSignature)>,
     date: Option<Bounds<Pixels>>,
     author: Option<Bounds<Pixels>>,
@@ -1740,6 +1753,12 @@ impl HistoryHoverRow {
             .is_some_and(|(bounds, _)| bounds.contains(pointer))
         {
             Some(HistoryRowHoverArea::ComparisonMark)
+        } else if let Some((chip_id, _, _)) = self
+            .mark_tooltips
+            .iter()
+            .find(|(_, bounds, _)| bounds.contains(pointer))
+        {
+            Some(HistoryRowHoverArea::AnnotationMark(*chip_id))
         } else if self
             .signature
             .as_ref()
@@ -1765,6 +1784,11 @@ impl HistoryHoverRow {
                 .comparison
                 .as_ref()
                 .map(|(_, label)| comparison_mark_tooltip(label)),
+            HistoryRowHoverArea::AnnotationMark(chip_id) => self
+                .mark_tooltips
+                .iter()
+                .find(|(id, _, _)| *id == chip_id)
+                .map(|(_, _, tip)| tip.clone()),
             HistoryRowHoverArea::Date => Some(history.full_commit_time_text(self.commit_time)),
             HistoryRowHoverArea::Author => Some(if self.author_text.trim().is_empty() {
                 "Unknown author".into()
@@ -1776,6 +1800,24 @@ impl HistoryHoverRow {
 }
 
 type HoverRows = Rc<RefCell<Vec<HistoryHoverRow>>>;
+
+struct PressedHistoryMarkState {
+    window_id: gpui::WindowId,
+    repo_id: RepoId,
+    commit_id: CommitId,
+    chip_id: u64,
+    down_position: gpui::Point<Pixels>,
+}
+
+#[derive(Default)]
+struct PressedHistoryMark(Option<PressedHistoryMarkState>);
+impl gpui::Global for PressedHistoryMark {}
+
+fn clear_pressed_history_mark(cx: &mut App) {
+    if cx.has_global::<PressedHistoryMark>() {
+        cx.global_mut::<PressedHistoryMark>().0 = None;
+    }
+}
 
 #[derive(Default)]
 struct PaintingHistoryRows(
@@ -1815,8 +1857,17 @@ fn register_history_hover_row(
     window.on_mouse_event({
         let view = view.clone();
         move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture {
+                if event.pressed_button.is_none() {
+                    clear_pressed_history_mark(cx);
+                }
+                return;
+            }
             if phase != DispatchPhase::Bubble {
                 return;
+            }
+            if event.pressed_button.is_none() {
+                clear_pressed_history_mark(cx);
             }
             let rows = rows.borrow();
             let pointer = event.position;
@@ -1869,9 +1920,16 @@ fn register_history_hover_row(
     window.on_mouse_event({
         let view = view.clone();
         move |_: &gpui::MouseDownEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble {
+            if phase == DispatchPhase::Capture {
+                clear_pressed_history_mark(cx);
+            } else if phase == DispatchPhase::Bubble {
                 view.update(cx, |history, _| history.reset_history_row_hover());
             }
+        }
+    });
+    window.on_mouse_event(|_: &gpui::MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            cx.defer(clear_pressed_history_mark);
         }
     });
 }
@@ -1926,6 +1984,8 @@ pub(super) fn history_commit_row_canvas(
     worktree_chips_left: Option<std::rc::Rc<std::cell::Cell<Option<Pixels>>>>,
     // For each mark (leading, trailing), the annotator whose menu it opens.
     mark_menus: [Option<usize>; 2],
+    // For each mark (leading, trailing), the annotator handling left-clicks.
+    mark_clicks: [Option<usize>; 2],
     // The commit, on a row with a mark that opens a menu.
     mark_commit: Option<gitcomet_core::domain::Commit>,
 ) -> AnyElement {
@@ -2117,7 +2177,9 @@ pub(super) fn history_commit_row_canvas(
             let open_chip = active_context_menu_invoker
                 .as_deref()
                 .and_then(|invoker| history_mark_menu_chip(invoker, repo_id, commit_id.as_ref()));
-            let mut mark_chips: SmallVec<[(MarkTarget, usize, Bounds<Pixels>); 4]> =
+            type MarkChipHit = (MarkTarget, Option<usize>, Option<usize>, Bounds<Pixels>);
+            let mut mark_chips: SmallVec<[MarkChipHit; 4]> = SmallVec::new();
+            let mut mark_tooltips: SmallVec<[(u64, Bounds<Pixels>, SharedString); 4]> =
                 SmallVec::new();
             // The hosted file list's glyph size, so a review's state icon
             // reads the same on History as in its changed files.
@@ -2161,9 +2223,19 @@ pub(super) fn history_commit_row_canvas(
                 summary_bounds.size.width -= chip.size.width + chip_style.gap;
                 leading_marks_right = chip.right();
             }
-            for (edge, marks, owner) in [
-                (MarkEdge::Leading, &annotation.leading, mark_menus[0]),
-                (MarkEdge::Trailing, &annotation.trailing, mark_menus[1]),
+            for (edge, marks, menu_owner, click_owner) in [
+                (
+                    MarkEdge::Leading,
+                    &annotation.leading,
+                    mark_menus[0],
+                    mark_clicks[0],
+                ),
+                (
+                    MarkEdge::Trailing,
+                    &annotation.trailing,
+                    mark_menus[1],
+                    mark_clicks[1],
+                ),
             ] {
                 if marks.is_empty() {
                     continue;
@@ -2197,19 +2269,21 @@ pub(super) fn history_commit_row_canvas(
                         (Some(_), None) => icon_size,
                         (None, _) => px(0.0),
                     };
+                    let pad_x = if mark.borderless {
+                        chip_style.icon_gap * 0.5
+                    } else {
+                        chip_style.pad
+                    };
                     let text = text.map(|text| {
-                        shape(
-                            window,
-                            &text,
-                            available - icon_width - chip_style.pad * 2.0,
-                            color,
-                        )
+                        shape(window, &text, available - icon_width - pad_x * 2.0, color)
                     });
                     laid.push(LaidMark {
                         icon,
                         icon_width,
                         text,
                         color,
+                        borderless: mark.borderless,
+                        tooltip: mark.tooltip.clone(),
                     });
                 }
                 let secondary = theme.colors.foreground.secondary;
@@ -2253,10 +2327,9 @@ pub(super) fn history_commit_row_canvas(
                     && let Some(text) = mark_content(&marks[0]).1
                 {
                     let first = &laid[0];
-                    let room = available
-                        - more_width(laid.len() - 1)
-                        - first.icon_width
-                        - chip_style.pad * 2.0;
+                    let pad_x = chip_style.pad_for(first);
+                    let room =
+                        available - more_width(laid.len() - 1) - first.icon_width - pad_x * 2.0;
                     let color = first.color;
                     laid[0].text = Some(shape(window, &text, room, color));
                 }
@@ -2268,7 +2341,7 @@ pub(super) fn history_commit_row_canvas(
                     MarkEdge::Leading => border_lead + inset,
                     MarkEdge::Trailing => inset,
                 };
-                if total <= chip_style.pad * 2.0 || total + lead > summary_bounds.size.width {
+                if total <= chip_style.icon_gap || total + lead > summary_bounds.size.width {
                     continue;
                 }
                 let start = match edge {
@@ -2282,21 +2355,25 @@ pub(super) fn history_commit_row_canvas(
                     icon_width: px(0.0),
                     text: Some(text),
                     color: secondary,
+                    borderless: false,
+                    tooltip: None,
                 });
                 let pieces = laid
                     .drain(..shown)
                     .enumerate()
                     .map(|(ix, mark)| (ix..ix + 1, mark))
                     .chain(more_mark.map(|mark| (shown..marks.len(), mark)));
+                let interactive = menu_owner.is_some() || click_owner.is_some();
                 for (marks_here, mark) in pieces {
                     let chip_width = chip_style.width(&mark);
                     let keys = marks[marks_here.clone()]
                         .iter()
                         .filter_map(|mark| mark.key.clone());
                     let target = MarkTarget::new(edge, marks_here).with_keys(keys);
-                    if let Some(owner) = owner {
-                        let open = open_chip == Some(history_mark_chip(&target));
-                        let chip = chip_style.bounds(&mark, x, bounds);
+                    let chip_id = history_mark_chip(&target);
+                    let chip = chip_style.bounds(&mark, x, bounds);
+                    if interactive {
+                        let open = menu_owner.is_some() && open_chip == Some(chip_id);
                         if open {
                             chip_style.paint_outline(
                                 chip,
@@ -2304,17 +2381,21 @@ pub(super) fn history_commit_row_canvas(
                                 mark.color,
                                 window,
                             );
-                        } else {
+                        } else if !mark.borderless {
                             chip_style.paint_closed_outline(chip, mark.color, window);
                         }
                         mark_chips.push((
                             target,
-                            owner,
+                            menu_owner,
+                            click_owner,
                             Bounds::new(
                                 point(x, bounds.top()),
                                 size(chip_width, bounds.size.height),
                             ),
                         ));
+                    }
+                    if let Some(tooltip) = &mark.tooltip {
+                        mark_tooltips.push((chip_id, chip, tooltip.clone()));
                     }
                     chip_style.paint_content(&mark, x, bounds, window, cx);
                     x += chip_width + mark_gap;
@@ -2828,6 +2909,7 @@ pub(super) fn history_commit_row_canvas(
                     bounds: hitbox.bounds,
                     hitbox: hitbox.id,
                     comparison: comparison_mark_hover,
+                    mark_tooltips,
                     signature: signature_hover,
                     date: date_hover_bounds,
                     author: author_hover_bounds,
@@ -2843,6 +2925,90 @@ pub(super) fn history_commit_row_canvas(
                 window,
                 cx,
             );
+            type ClickableMarkChip = (MarkTarget, usize, u64, Bounds<Pixels>);
+            let clickable_chips: SmallVec<[ClickableMarkChip; 4]> = mark_chips
+                .iter()
+                .filter_map(|(target, _, click_owner, bounds)| {
+                    click_owner
+                        .map(|owner| (target.clone(), owner, history_mark_chip(target), *bounds))
+                })
+                .collect();
+            if !clickable_chips.is_empty() {
+                let down_hitbox = hitbox.clone();
+                let down_chips: SmallVec<[(u64, Bounds<Pixels>); 4]> = clickable_chips
+                    .iter()
+                    .map(|(_, _, chip_id, bounds)| (*chip_id, *bounds))
+                    .collect();
+                let down_commit_id = commit_id.clone();
+                window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || event.button != MouseButton::Left
+                        || event.modifiers.modified()
+                        || event.click_count != 1
+                        || crate::press_gesture::is_press_claimed(cx)
+                        || !down_hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    if let Some((chip_id, _)) = down_chips
+                        .iter()
+                        .find(|(_, bounds)| bounds.contains(&event.position))
+                    {
+                        cx.set_global(PressedHistoryMark(Some(PressedHistoryMarkState {
+                            window_id: window.window_handle().window_id(),
+                            repo_id,
+                            commit_id: down_commit_id.clone(),
+                            chip_id: *chip_id,
+                            down_position: event.position,
+                        })));
+                        cx.stop_propagation();
+                    }
+                });
+                let up_hitbox = hitbox.clone();
+                let up_view = view.clone();
+                let up_commit_id = commit_id.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let window_id = window.window_handle().window_id();
+                    let pressed = if cx.has_global::<PressedHistoryMark>() {
+                        let state = cx.global_mut::<PressedHistoryMark>();
+                        let matches = state.0.as_ref().is_some_and(|p| {
+                            p.window_id == window_id
+                                && p.repo_id == repo_id
+                                && p.commit_id == up_commit_id
+                        });
+                        if matches { state.0.take() } else { None }
+                    } else {
+                        None
+                    };
+                    let Some(pressed) = pressed else {
+                        return;
+                    };
+                    if cx.has_active_drag()
+                        || (event.position - pressed.down_position).magnitude() > 4.0
+                        || !up_hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let Some((target, owner, _, _)) =
+                        clickable_chips.iter().find(|(_, _, chip_id, bounds)| {
+                            *chip_id == pressed.chip_id && bounds.contains(&event.position)
+                        })
+                    else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    let resolved = up_view
+                        .read(cx)
+                        .history_mark_click_handler(repo_id, *owner, cx);
+                    if let Some((click, context)) = resolved {
+                        crate::view::perf::extension_dispatch();
+                        click(&context, &up_commit_id, target, cx);
+                    }
+                });
+            }
             let target = crate::kit::click::canvas_target(
                 "history-menu",
                 (view.entity_id(), repo_id.0, commit_id.as_ref()),
@@ -2865,14 +3031,17 @@ pub(super) fn history_commit_row_canvas(
                     };
                     let chip = mark_chips
                         .iter()
-                        .find(|(_, _, bounds)| bounds.contains(&pressed))
+                        .find(|(_, menu_owner, _, bounds)| {
+                            menu_owner.is_some() && bounds.contains(&pressed)
+                        })
                         .zip(mark_commit.as_ref());
                     let mark_menu = chip
-                        .map(|((target, owner, _), commit)| {
+                        .and_then(|((target, menu_owner, _, _), commit)| {
+                            let owner = (*menu_owner)?;
                             let items = view
                                 .read(cx)
-                                .history_mark_menu(repo_id, commit, target, *owner, cx);
-                            (target.clone(), items)
+                                .history_mark_menu(repo_id, commit, target, owner, cx);
+                            Some((target.clone(), items))
                         })
                         // Only a menu with something to choose replaces the
                         // commit's.

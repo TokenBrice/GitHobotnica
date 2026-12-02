@@ -18,8 +18,8 @@ use gitcomet_extension_api::{
 };
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, Scrollbar, ScrollbarAxis, TextInput, settings_disabled_toggle_row,
-    settings_toggle_row,
+    Banner, BannerTone, Button, ButtonStyle, Scrollbar, ScrollbarAxis, TextInput,
+    settings_disabled_toggle_row, settings_toggle_row,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
@@ -124,12 +124,6 @@ fn subscribe_submit(input: &Entity<TextInput>, cx: &mut Context<DispatchDialog>)
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Picker {
-    Workflow,
-    Choice(usize),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum WorkflowSource {
     GitHub,
@@ -158,7 +152,6 @@ struct DispatchDialog {
     form: Load<Option<Vec<DispatchField>>>,
     source: Option<WorkflowSource>,
     load_task: Option<Task<()>>,
-    picker: Option<Picker>,
     scroll: ScrollHandle,
     busy: bool,
     error: Option<SharedString>,
@@ -202,7 +195,6 @@ impl DispatchDialog {
             form: Load::Idle,
             source: None,
             load_task: None,
-            picker: None,
             scroll: ScrollHandle::new(),
             busy: false,
             error: None,
@@ -230,7 +222,6 @@ impl DispatchDialog {
         }
         self.load_task = None;
         self.error = None;
-        self.picker = None;
         self.form = Load::Idle;
         self.source = None;
         self.requested_ref = ui::input_text(&self.git_ref, cx);
@@ -332,7 +323,6 @@ impl DispatchDialog {
         };
         self.busy = true;
         self.error = None;
-        self.picker = None;
         self.set_read_only(true, cx);
         cx.notify();
 
@@ -390,37 +380,78 @@ impl DispatchDialog {
         }
     }
 
-    fn picker_button(
-        &self,
-        id: &str,
-        label: impl Into<SharedString>,
-        picker: Picker,
-        theme: AppTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let scale = UiScale::current(cx);
-        let mut button = Button::new(id.to_owned(), label)
-            .truncate_label()
-            .disabled(self.busy || (picker == Picker::Workflow && self.workflows.is_empty()))
-            .open(self.picker == Some(picker))
-            .end_slot(ui::icon(
-                "icons/chevron_down.svg",
-                theme.colors.foreground.secondary,
-                scale.scale_f32(12.0),
-            ));
-        if picker == Picker::Workflow {
-            button = button.start_slot(ui::icon(
-                ui::ICON_ACTIONS,
-                theme.colors.foreground.primary,
-                scale.scale_f32(14.0),
-            ));
-        }
-        button
-            .on_click(theme, cx, move |this, _, _, cx| {
-                this.picker = (this.picker != Some(picker)).then_some(picker);
-                cx.notify();
+    fn open_workflow_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let dialog = cx.weak_entity();
+        let items: Vec<HostedMenuItem> = self
+            .workflows
+            .iter()
+            .enumerate()
+            .map(|(index, workflow)| {
+                let dialog = dialog.clone();
+                let label = format!("{}  ·  {}", workflow.name, workflow.path);
+                let item = HostedMenuItem::action(HostedAction::new(label, move |cx| {
+                    let _ = dialog.update(cx, |this, cx| {
+                        if this.selected != Some(index) {
+                            this.selected = Some(index);
+                            this.load_workflow(false, cx);
+                        }
+                        cx.notify();
+                    });
+                }));
+                if self.selected == Some(index) {
+                    item.with_icon("icons/check.svg")
+                } else {
+                    item
+                }
             })
-            .max_w_full()
+            .collect();
+        if let Err(error) = self.context.window.open_menu(anchor, items, cx) {
+            let _ = self
+                .context
+                .window
+                .report_error(error.to_string(), Vec::new(), cx);
+        }
+    }
+
+    fn open_choice_menu(
+        &mut self,
+        field_index: usize,
+        options: Vec<String>,
+        current: String,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.weak_entity();
+        let items: Vec<HostedMenuItem> = options
+            .into_iter()
+            .map(|option| {
+                let dialog = dialog.clone();
+                let selected = option == current;
+                let value = option.clone();
+                let item = HostedMenuItem::action(HostedAction::new(option, move |cx| {
+                    let _ = dialog.update(cx, |this, cx| {
+                        if let Load::Ready(Some(fields)) = &mut this.form
+                            && let Some(field) = fields.get_mut(field_index)
+                            && let InputControl::Choice(slot) = &mut field.control
+                        {
+                            slot.clone_from(&value);
+                        }
+                        cx.notify();
+                    });
+                }));
+                if selected {
+                    item.with_icon("icons/check.svg")
+                } else {
+                    item
+                }
+            })
+            .collect();
+        if let Err(error) = self.context.window.open_menu(anchor, items, cx) {
+            let _ = self
+                .context
+                .window
+                .report_error(error.to_string(), Vec::new(), cx);
+        }
     }
 
     fn branches(&self, cx: &App) -> Vec<(String, String)> {
@@ -461,7 +492,6 @@ impl DispatchDialog {
     }
 
     fn branch_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
-        self.picker = None;
         let mut items: Vec<_> = self
             .branches(cx)
             .into_iter()
@@ -485,23 +515,8 @@ impl DispatchDialog {
                 "No branches are available in this clone.".into(),
             ));
         }
-        // The menu replaces the hosted dialog. Keep the form alive and remount it on close.
-        let dialog = cx.entity();
-        let host = self.context.window.clone();
-        let close = self.close.clone();
-        if let Err(error) = host.clone().open_menu_with_on_closed(
-            anchor,
-            items,
-            move |cx| {
-                present_dialog(
-                    &host,
-                    &close,
-                    move |window, cx| mount_dialog(dialog, window, cx),
-                    cx,
-                );
-            },
-            cx,
-        ) {
+        // Layered host overlays render menus directly above the active dialog.
+        if let Err(error) = self.context.window.open_menu(anchor, items, cx) {
             let _ = self
                 .context
                 .window
@@ -707,44 +722,44 @@ impl Render for DispatchDialog {
         let scale = UiScale::current(cx);
         let workflow = self.selected.map(|index| &self.workflows[index]);
         let workflow_label = workflow.map_or("Select workflow", |workflow| workflow.name.as_str());
-        let mut body = div().flex().flex_col().gap_3().py_2().child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_1()
-                .child(ui::muted(theme, "Workflow"))
-                .child(self.picker_button(
-                    "gh-dispatch-workflow",
-                    workflow_label,
-                    Picker::Workflow,
-                    theme,
-                    cx,
-                ))
-                .when_some(workflow, |parent, workflow| {
-                    parent.child(ui::muted(theme, workflow.path.clone()).w_full().truncate())
-                }),
-        );
-        // Hosted menus and dialogs share one slot, so the choices stay inside the form.
-        if self.picker == Some(Picker::Workflow) {
-            let options = self.workflows.iter().enumerate().map(|(index, workflow)| {
-                let label = format!("{}  ·  {}", workflow.name, workflow.path);
-                Button::new(format!("gh-dispatch-workflow-{index}"), label)
-                    .selected(self.selected == Some(index))
-                    .truncate_label()
-                    .on_click(theme, cx, move |this, _, _, cx| {
-                        this.picker = None;
-                        if this.selected != Some(index) {
-                            this.selected = Some(index);
-                            this.load_workflow(false, cx);
-                        }
-                        cx.notify();
-                    })
-            });
-            body = body.child(picker_choices(theme).children(options));
-        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p(scale.px(3.0))
+            .py_2()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .child(ui::muted(theme, "Workflow"))
+                    .child(
+                        Button::new("gh-dispatch-workflow", workflow_label)
+                            .truncate_label()
+                            .disabled(self.busy || self.workflows.is_empty())
+                            .start_slot(ui::icon(
+                                ui::ICON_ACTIONS,
+                                theme.colors.foreground.primary,
+                                scale.scale_f32(14.0),
+                            ))
+                            .end_slot(ui::icon(
+                                "icons/chevron_down.svg",
+                                theme.colors.foreground.secondary,
+                                scale.scale_f32(12.0),
+                            ))
+                            .on_click_with_bounds(theme, cx, |this, _, bounds, _, cx| {
+                                this.open_workflow_menu(point(bounds.left(), bounds.bottom()), cx);
+                            })
+                            .max_w_full(),
+                    )
+                    .when_some(workflow, |parent, workflow| {
+                        parent.child(ui::muted(theme, workflow.path.clone()).w_full().truncate())
+                    }),
+            );
         body = body.child(
             div()
                 .flex()
@@ -778,7 +793,7 @@ impl Render for DispatchDialog {
                         .px_2()
                         .rounded(px(theme.radii.row))
                         .border_1()
-                        .border_color(theme.colors.stroke.subtle),
+                        .border_color(theme.colors.stroke.hairline),
                 ),
             );
         }
@@ -795,7 +810,10 @@ impl Render for DispatchDialog {
                 body = body.child(ui::muted(theme, notice));
             }
             Load::Loading => body = body.child(ui::muted(theme, "Loading workflow inputs…")),
-            Load::Failed(error) => body = body.child(error_banner(theme, error.clone())),
+            Load::Failed(error) => {
+                body =
+                    body.child(Banner::new(BannerTone::Danger, error.clone()).render(theme, scale))
+            }
             Load::Ready(None) => {
                 body = body.child(ui::muted(
                     theme,
@@ -818,13 +836,16 @@ impl Render for DispatchDialog {
             body = body.child(ui::muted(theme, "This workflow is disabled on GitHub."));
         }
         if self.session != auth_session(self.github.read(cx)) {
-            body = body.child(error_banner(
-                theme,
-                "The GitHub account changed. Reopen this dialog to continue.",
-            ));
+            body = body.child(
+                Banner::new(
+                    BannerTone::Danger,
+                    "The GitHub account changed. Reopen this dialog to continue.",
+                )
+                .render(theme, scale),
+            );
         }
         if let Some(error) = &self.error {
-            body = body.child(error_banner(theme, error.clone()));
+            body = body.child(Banner::new(BannerTone::Danger, error.clone()).render(theme, scale));
         }
 
         div()
@@ -850,7 +871,9 @@ impl Render for DispatchDialog {
                             .child(body),
                     ))
                     .child(
-                        Scrollbar::new("gh-dispatch-scrollbar", self.scroll.clone()).render(theme),
+                        Scrollbar::new("gh-dispatch-scrollbar", self.scroll.clone())
+                            .auto_hide()
+                            .render(theme),
                     ),
             )
             .child(
@@ -862,7 +885,7 @@ impl Render for DispatchDialog {
                     .pt_2()
                     .pb_1()
                     .border_t_1()
-                    .border_color(theme.colors.stroke.default)
+                    .border_color(theme.colors.stroke.hairline)
                     .child(Button::new("gh-dispatch-cancel", "Cancel").on_click(
                         theme,
                         cx,
@@ -870,7 +893,7 @@ impl Render for DispatchDialog {
                     ))
                     .child(
                         Button::new("gh-dispatch-run", "Run workflow")
-                            .style(ButtonStyle::Filled)
+                            .style(ButtonStyle::Accent)
                             .busy(self.busy)
                             .disabled(!can_submit)
                             .on_click(theme, cx, |this, _, _, cx| this.submit(cx)),
@@ -918,40 +941,35 @@ impl DispatchDialog {
                 row = row.child(toggle);
             }
             (InputControl::Choice(value), DispatchInputKind::Choice(options)) => {
-                let picker = Picker::Choice(index);
                 let choice = if value.is_empty() {
                     "Choose an option"
                 } else {
                     value
                 };
+                let options = options.clone();
+                let current = value.clone();
                 row = row.child(ui::muted(theme, label)).child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .child(self.picker_button(&id, choice, picker, theme, cx)),
+                    div().w_full().min_w_0().flex().items_start().child(
+                        Button::new(id, choice)
+                            .truncate_label()
+                            .disabled(self.busy)
+                            .end_slot(ui::icon(
+                                "icons/chevron_down.svg",
+                                theme.colors.foreground.secondary,
+                                scale.scale_f32(12.0),
+                            ))
+                            .on_click_with_bounds(theme, cx, move |this, _, bounds, _, cx| {
+                                this.open_choice_menu(
+                                    index,
+                                    options.clone(),
+                                    current.clone(),
+                                    point(bounds.left(), bounds.bottom()),
+                                    cx,
+                                );
+                            })
+                            .max_w_full(),
+                    ),
                 );
-                if self.picker == Some(picker) {
-                    row = row.child(picker_choices(theme).children(
-                        options.iter().enumerate().map(|(option_index, option)| {
-                            let option = option.clone();
-                            Button::new(format!("{id}-{option_index}"), option.clone())
-                                .selected(value == &option)
-                                .truncate_label()
-                                .on_click(theme, cx, move |this, _, _, cx| {
-                                    if let Load::Ready(Some(fields)) = &mut this.form
-                                        && let Some(field) = fields.get_mut(index)
-                                        && let InputControl::Choice(value) = &mut field.control
-                                    {
-                                        value.clone_from(&option);
-                                    }
-                                    this.picker = None;
-                                    cx.notify();
-                                })
-                        }),
-                    ));
-                }
             }
             (InputControl::Choice(_), _) => unreachable!("choice controls have choice options"),
         }
@@ -959,29 +977,6 @@ impl DispatchDialog {
             row.child(ui::muted(theme, description.clone()))
         })
     }
-}
-
-fn picker_choices(theme: AppTheme) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_1()
-        .rounded(px(theme.radii.row))
-        .border_1()
-        .border_color(theme.colors.stroke.default)
-}
-
-fn error_banner(theme: AppTheme, error: impl Into<SharedString>) -> Div {
-    let tone = theme.colors.status.danger;
-    ui::error_text(theme, error)
-        .p_2()
-        .rounded(px(theme.radii.row))
-        .border_1()
-        .border_color(tone.border)
-        .bg(tone.background)
 }
 
 #[cfg(test)]
@@ -1175,6 +1170,7 @@ mod tests {
                 Account::SignedIn {
                     client,
                     login: "octo".into(),
+                    avatar_url: None,
                     source: TokenSource::GitHubCli,
                 },
                 cx,
@@ -1215,10 +1211,13 @@ mod tests {
                 Some(HostRequest::Menu { items: 1 })
             ));
             fake.close_menus(cx);
-            assert!(matches!(
-                fake.requests().last(),
-                Some(HostRequest::CustomFooterDialog { .. })
-            ));
+            // Layered menus sit above the dialog without closing or remounting it.
+            assert!(
+                !fake
+                    .requests()
+                    .iter()
+                    .any(|request| matches!(request, HostRequest::CustomFooterDialog { .. }))
+            );
             dialog.update(cx, |dialog, cx| dialog.submit(cx));
         });
         cx.condition(&signal, |_, _| dispatched.get().is_some())

@@ -650,8 +650,8 @@ impl Client {
         self.graphql(repo, document, variables)
     }
 
-    /// The signed-in user.
-    pub fn viewer(&self) -> Result<String> {
+    /// The signed-in user (login and optional avatar URL).
+    pub fn viewer_actor(&self) -> Result<Actor> {
         if let Some(error) = self.token.discovery_error() {
             return Err(fail(error));
         }
@@ -664,7 +664,13 @@ impl Client {
             ..RepoRef::new("", "")
         };
         let data: Data = self.graphql(&repo, "query { viewer { login avatarUrl } }", json!({}))?;
-        Ok(data.viewer.login)
+        Ok(data.viewer)
+    }
+
+    /// The signed-in user's login.
+    #[allow(dead_code)]
+    pub fn viewer(&self) -> Result<String> {
+        self.viewer_actor().map(|viewer| viewer.login)
     }
 
     pub fn list_pulls(
@@ -1649,6 +1655,16 @@ pub struct Page<T> {
 }
 
 impl<T> Page<T> {
+    #[cfg(test)]
+    pub(crate) fn for_test(items: Vec<T>, total: u64, next: Option<String>) -> Self {
+        Self {
+            items,
+            total,
+            next,
+            pages: 1,
+        }
+    }
+
     pub fn append(&mut self, more: Self) {
         self.items.extend(more.items);
         self.pages += 1;
@@ -2343,7 +2359,8 @@ pub struct NewPull {
     pub draft: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MergeMethod {
     Merge,
     Squash,

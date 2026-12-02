@@ -57,19 +57,21 @@ refined sidebar section typography and count pills, an upgraded commit composer
 with subject-length counter, accessible checkboxes, accent Commit SplitButton,
 and staging ergonomics, inline diff hunk action pills, priority diff toolbar
 overflow, sticky multi-file diff headers, de-gridded History headers and crisp
-tonal ref capsules, a cohesive auto-collapsing Home launcher, theme-driven
-splash backdrop, and a two-line repo picker with anchored sort popover:
+tonal ref capsules, interactive History row marks with lazy tooltips, borderless
+icon marks, and left-click callbacks, a cohesive auto-collapsing Home launcher,
+theme-driven splash backdrop, and a two-line repo picker with anchored sort
+popover:
 
 - crates/gitcomet-base/src/identity.rs
-- crates/gitcomet-extension-api/src/{fake_host.rs,host.rs}
+- crates/gitcomet-extension-api/src/{annotations.rs,fake_host.rs,host.rs}
 - crates/gitcomet-fonts/assets/ibm_plex_sans/{IBMPlexSans-Medium.ttf,IBMPlexSans-MediumItalic.ttf}
 - crates/gitcomet-fonts/src/lib.rs
 - crates/gitcomet-state/src/session/{mod.rs,settings.rs,tests.rs}
 - crates/gitcomet-ui-gpui/src/{avatar_cache.rs,lib.rs,render_guards.rs,session_ui.rs,smoke_tests/{repository_tabs.rs,scrollbars.rs}}
 - crates/gitcomet-ui-gpui/src/view/{chrome.rs,command_palette.rs,diff_text_selection.rs,extension_host.rs,gitcomet_view.rs,gitcomet_view_render.rs,home.rs,mod.rs,mod_helpers/mod.rs,mod_helpers/mode_impls.rs,preference_sync.rs,reflog_panel.rs,scenario_driver.rs,splash.rs,test_support.rs,tests/{extension_views.rs,routing_palette.rs,window_lifecycle.rs},toast_host.rs,ui_persistence.rs}
 - crates/gitcomet-ui-gpui/src/view/panels/{action_bar.rs,bar_items.rs,bottom_status_bar.rs,layout/{commit_form.rs,status_sections.rs,status_view.rs,tests.rs},main/{diff_bar.rs,diff_view.rs},mod.rs,popover/{action_bar_overflow.rs,app_menu.rs,commit_submit_menu.rs,context_menu.rs,context_menu/activate.rs,diff_toolbar_overflow.rs,extension_dialog.rs,fingerprint.rs,host/mod.rs,host_render.rs,mod.rs,prompt_actions.rs,repo_picker.rs,repository_requirements.rs,tests/{picker.rs,worktree_badge.rs}},repo_tabs_bar.rs,tests/{diff_sticky_header.rs,file_preview.rs,file_status/{commit_form.rs,section_layout.rs},mod.rs,shortcuts/{file_navigation.rs,focus_contexts.rs,window_and_file_actions.rs}}}
-- crates/gitcomet-ui-gpui/src/view/panes/{diff/{core_impl/init.rs,diff_cache/mod.rs,diff_stage.rs,helpers/state.rs},history/{find.rs,history_panel.rs},main/interactive_rebase.rs,sidebar/{contributions.rs,sticky.rs}}
-- crates/gitcomet-ui-gpui/src/view/rows/{diff/{file_rows.rs,patch_rows.rs},history_canvas.rs,sidebar/{branch_rows.rs,branch_rows/{annex.rs,headers.rs}},status.rs}
+- crates/gitcomet-ui-gpui/src/view/panes/{diff/{core_impl/init.rs,diff_cache/mod.rs,diff_stage.rs,helpers/state.rs},history.rs,history/{annotations.rs,find.rs,history_panel.rs,tests/mark_menu.rs},main/interactive_rebase.rs,sidebar/{contributions.rs,sticky.rs}}
+- crates/gitcomet-ui-gpui/src/view/rows/{diff/{file_rows.rs,patch_rows.rs},history/mod.rs,history_canvas.rs,sidebar/{branch_rows.rs,branch_rows/{annex.rs,headers.rs}},status.rs}
 - crates/gitcomet-ui-gpui/src/view/settings_window/{appearance.rs,cards.rs,extension_host.rs,mod.rs,prefs.rs,render.rs,rows.rs,search.rs,tests/{appearance.rs,chrome_and_layout.rs},theme_grid.rs}
 - crates/gitcomet-ui-kit/assets/themes/{amber_dark.json,catppuccin.json,eldritch.json,ember.json,gitcomet.json,github.json,grove.json,gruvbox.json,hobotnica.json,iris.json,monokai.json,night_owl.json,nord.json,ocean.json,one_dark_pro.json,rose.json,solarized.json,sunset_veil.json,tokyo_night.json}
 - crates/gitcomet-ui-kit/src/{appearance.rs,bundled_fonts.rs,elevation.rs,font_preferences.rs,icons.rs,interaction.rs,interaction_tests.rs,lib.rs,linux_gui_env.rs,motion.rs,scrollbar.rs,text_input/render.rs,theme.rs,theme/tests.rs,theme/window.rs,tooltip.rs,tooltip_host.rs,window_chrome/mod.rs,window_chrome/tests.rs}

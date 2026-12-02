@@ -137,6 +137,34 @@ impl ReviewKey {
         Ok(())
     }
 
+    pub fn update(
+        &self,
+        window: &WindowHost,
+        commits: &PullCommits,
+        id: u64,
+        body: String,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let mut updated = false;
+        update_workspace_state(window, cx, |state| {
+            let mut reviews = owned_reviews(state, &self.owned);
+            if let Some(review) = reviews.iter_mut().find(|review| review.matches(commits))
+                && let Some(saved) = review.comments.iter_mut().find(|saved| saved.id == id)
+            {
+                saved.comment.body = body;
+                updated = true;
+            }
+            if updated {
+                store_reviews(state, &self.owned, &reviews);
+            }
+        })?;
+        if !updated {
+            return Err("Pending review comment no longer exists.".into());
+        }
+        changes(cx).update(cx, |_, cx| cx.notify());
+        Ok(())
+    }
+
     pub fn remove(
         &self,
         window: &WindowHost,
@@ -274,5 +302,90 @@ fn store_reviews(state: &mut Map<String, Value>, key: &str, reviews: &[SavedRevi
         entries.remove(key);
     } else {
         entries.insert(key.into(), serde_json::json!(reviews));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Client;
+    use gitcomet_extension_api::fake_host::FakeWindowHost;
+    use gitcomet_ui_kit::gpui::WindowId;
+
+    fn sample_commits() -> PullCommits {
+        PullCommits {
+            merge_base: "aaaa1111".into(),
+            head: "bbbb2222".into(),
+        }
+    }
+
+    fn sample_comment(body: &str) -> DraftComment {
+        DraftComment {
+            path: "src/lib.rs".into(),
+            left: false,
+            line: 42,
+            start_line: None,
+            body: body.into(),
+        }
+    }
+
+    #[gpui::test]
+    fn review_key_add_update_and_remove_persist_pending_comments(cx: &mut gpui::TestAppContext) {
+        let fake = FakeWindowHost::new(WindowId::from(91));
+        let host = fake.host();
+        let repo = RepoRef::new("octo", "demo");
+        let commits = sample_commits();
+
+        cx.update(|cx| {
+            let client = Client::new(crate::auth::SecretToken::new("test-token".into()));
+            let account = GitHub::seed_account(
+                Account::SignedIn {
+                    login: "octocat".into(),
+                    avatar_url: None,
+                    source: crate::auth::TokenSource::Environment("GH_TOKEN"),
+                    client,
+                },
+                cx,
+            );
+            let key = ReviewKey::new(account.read(cx), &repo, 17).expect("review key");
+
+            key.add(&host, &commits, sample_comment("Initial draft"), cx)
+                .expect("add first comment");
+            key.add(&host, &commits, sample_comment("Second draft"), cx)
+                .expect("add second comment");
+
+            let saved = key.current(&host, &commits, cx);
+            assert_eq!(saved.len(), 2);
+            let first_id = saved[0].id;
+            assert_eq!(saved[0].comment.body, "Initial draft");
+
+            key.update(&host, &commits, first_id, "Edited draft".into(), cx)
+                .expect("update first comment");
+
+            let after_update = key.current(&host, &commits, cx);
+            assert_eq!(after_update.len(), 2);
+            assert_eq!(after_update[0].id, first_id);
+            assert_eq!(after_update[0].comment.body, "Edited draft");
+            assert_eq!(after_update[0].comment.line, 42);
+            assert_eq!(after_update[1].comment.body, "Second draft");
+
+            // Updating a missing ID fails cleanly without mutating existing comments.
+            assert!(
+                key.update(
+                    &host,
+                    &commits,
+                    first_id.wrapping_add(999),
+                    "Nope".into(),
+                    cx
+                )
+                .is_err()
+            );
+
+            key.remove(&host, &commits, &[first_id], cx)
+                .expect("remove first comment");
+            let remaining = key.current(&host, &commits, cx);
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].comment.body, "Second draft");
+        });
     }
 }

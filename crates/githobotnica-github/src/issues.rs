@@ -11,30 +11,39 @@ use crate::search_list::{
 use crate::ui::{self, Load};
 use crate::util::{ago, auth_session};
 use gitcomet_extension_api::{
-    MarkdownView, RepositoryHandle, RepositoryViewContext, StateSubscription,
+    HostedAction, HostedMenuItem, MarkdownView, RepositoryHandle, RepositoryViewContext,
+    StateSubscription, WindowHost,
 };
+use gitcomet_ui_kit::TextInputChanged;
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle,
-    ROW_HIGHLIGHT_INSET_PX, Segment, SegmentedControl, TextInput, TextInputSecondarySubmit,
+    Button, ButtonStyle, EmptyState, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle,
+    ROW_HIGHLIGHT_INSET_PX, TextInput, TextInputSecondarySubmit, skeleton_shimmer,
 };
+use gitcomet_ui_kit::font_preferences::ui_tabular_font_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, ScrollHandle, SharedString, Subscription, WeakEntity,
+    Window, div, px, relative,
 };
-use gitcomet_ui_kit::interaction::focus_outline;
 use gitcomet_ui_kit::search_keys::{SearchKey, on_search_keys};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
 use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
+use lru::LruCache;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
+/// Issues shown recently, kept with their scroll position and loaded state.
+const RECENT: NonZeroUsize = NonZeroUsize::new(6).expect("six is not zero");
 /// The view's key in the workspace's saved state.
 const SAVED: &str = "issues";
 /// Labels shown on a row before the rest fold into a count.
-const ROW_LABELS: usize = 3;
+const ROW_LABELS: usize = 2;
+/// Width of the detail right metadata rail.
+const RAIL_WIDTH: f32 = 240.0;
 
 pub struct IssuesView {
     context: RepositoryViewContext,
@@ -45,6 +54,8 @@ pub struct IssuesView {
     filter: IssueFilter,
     rows: SearchList<IssueSummary>,
     detail: Option<Entity<IssueDetailView>>,
+    /// Issues shown recently, keyed by remote and number.
+    recent: LruCache<(String, u64), Entity<IssueDetailView>>,
     _github: Subscription,
     _remotes: Option<StateSubscription>,
     _search: Subscription,
@@ -106,6 +117,7 @@ impl IssuesView {
             filter: IssueFilter::Open,
             rows,
             detail: None,
+            recent: LruCache::new(RECENT),
             _github: observe,
             _remotes: watch,
             _search: search,
@@ -163,6 +175,7 @@ impl IssuesView {
     fn account_changed(&mut self, cx: &mut Context<Self>) {
         if self.rows.session != auth_session(self.github.read(cx)) {
             self.rows.hidden = false;
+            self.recent.clear();
             self.reload(false, cx);
         }
         cx.notify();
@@ -191,6 +204,7 @@ impl IssuesView {
 
     fn forget_detail(&mut self) {
         self.detail = None;
+        self.recent.clear();
         self.rows.deselect();
         self.rows.hidden = false;
     }
@@ -227,7 +241,13 @@ impl IssuesView {
 
     pub(crate) fn suspend_reads(&mut self, cx: &mut Context<Self>) {
         self.rows.suspend();
-        if let Some(detail) = &self.detail {
+        let details: Vec<_> = self
+            .detail
+            .iter()
+            .chain(self.recent.iter().map(|(_, detail)| detail))
+            .cloned()
+            .collect();
+        for detail in details {
             detail.update(cx, |detail, _| detail.suspend_read());
         }
     }
@@ -268,26 +288,84 @@ impl IssuesView {
         self.show(open.number, true, cx);
     }
 
-    /// Shows issue `number`. With `record`, Back returns to the one it
-    /// replaces.
+    /// Shows issue `number`, restoring it as it was left when it was shown
+    /// recently. With `record`, Back returns to the one it replaces.
     fn show(&mut self, number: u64, record: bool, cx: &mut Context<Self>) {
         let Some(remote) = self.remote().cloned() else {
             return;
         };
         // One just created is newer than the list.
         let newer = self.rows.is_newer(number);
+        let previous = self.rows.selected;
         if !self.rows.select(number, record) && self.detail.is_some() {
             cx.notify();
             return;
         }
-        let context = self.context.clone();
-        let owner = cx.weak_entity();
-        self.detail = Some(cx.new(|cx| IssueDetailView::new(context, remote, number, owner, cx)));
+        if let (Some(previous), Some(detail)) = (previous, self.detail.take()) {
+            detail.update(cx, |detail, _| detail.suspend_read());
+            self.recent.put((remote.remote.clone(), previous), detail);
+        }
+        let detail = match self.recent.pop(&(remote.remote.clone(), number)) {
+            Some(detail) => {
+                detail.update(cx, |detail, cx| detail.restore(cx));
+                detail
+            }
+            None => {
+                let context = self.context.clone();
+                let owner = cx.weak_entity();
+                cx.new(|cx| IssueDetailView::new(context, remote, number, owner, cx))
+            }
+        };
+        self.detail = Some(detail);
         if newer {
             self.reload(true, cx);
         }
         self.persist(cx);
         cx.notify();
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if self.rows.clear_search(cx) {
+            self.reload(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_remote_menu(&mut self, event: &ClickEvent, cx: &mut Context<Self>) {
+        if self.remotes.len() <= 1 {
+            return;
+        }
+        let view = cx.weak_entity();
+        let items: Vec<HostedMenuItem> = self
+            .remotes
+            .iter()
+            .enumerate()
+            .map(|(index, remote)| {
+                let view = view.clone();
+                let label = format!("{} ({})", remote.remote, remote.repo.slug());
+                let action = HostedAction::new(label, move |cx| {
+                    let _ = view.update(cx, |this, cx| this.set_remote(index, cx));
+                });
+                let item = HostedMenuItem::action(action);
+                if index == self.remote {
+                    item.with_icon("icons/check.svg")
+                } else {
+                    item
+                }
+            })
+            .collect();
+        let _ = self.context.window.open_menu(event.position(), items, cx);
+    }
+
+    fn active_filter_summary(&self) -> Option<SharedString> {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.filter != IssueFilter::Open {
+            parts.push(self.filter.label());
+        }
+        if self.rows.has_text() {
+            parts.push("Search");
+        }
+        (!parts.is_empty()).then(|| SharedString::from(parts.join(" · ")))
     }
 
     pub fn can_back(&self) -> bool {
@@ -373,7 +451,7 @@ impl IssuesView {
                 }
             }
             ListKey::Search => self.request_search_focus(cx),
-            ListKey::Refresh => self.reload(true, cx),
+            ListKey::Refresh => self.refresh(cx),
             ListKey::TogglePane => self.toggle_pane(cx),
         }
         cx.stop_propagation();
@@ -381,69 +459,154 @@ impl IssuesView {
     }
 
     fn header(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
-        let remotes = (self.remotes.len() > 1).then(|| {
-            let control = self.remotes.iter().enumerate().fold(
-                SegmentedControl::new("gh-issues-remotes").adaptive(),
-                |control, (index, remote)| {
-                    control.segment(
-                        Segment::new(format!("gh-issues-remote-{index}"), remote.remote.clone())
-                            .selected(index == self.remote)
-                            .tooltip(remote.repo.slug(), Vec::new()),
-                    )
-                },
-            );
+        let count = self.rows.total_count();
+        let status_pills = [(IssueFilter::Open, "Open"), (IssueFilter::Closed, "Closed")]
+            .into_iter()
+            .map(|(filter, label)| {
+                let active = match filter {
+                    IssueFilter::Open => matches!(
+                        self.filter,
+                        IssueFilter::Open | IssueFilter::Assigned | IssueFilter::Mine
+                    ),
+                    other => self.filter == other,
+                };
+                let text: SharedString = if self.filter == filter {
+                    match count {
+                        Some(total) => format!("{label} {total}").into(),
+                        None => label.into(),
+                    }
+                } else {
+                    label.into()
+                };
+                Button::new(format!("gh-issues-status-{filter:?}"), text)
+                    .style(if active {
+                        ButtonStyle::Filled
+                    } else {
+                        ButtonStyle::Subtle
+                    })
+                    .on_click(theme, cx, move |this, _, _, cx| this.set_filter(filter, cx))
+                    .font_features(ui_tabular_font_features())
+            })
+            .collect::<Vec<_>>();
+
+        let repo_control: AnyElement = if self.remotes.len() > 1 {
+            let remote_label = self
+                .remote()
+                .map(|r| r.remote.clone())
+                .unwrap_or_else(|| "Remote".to_string());
+            let slug = self
+                .remote()
+                .map(|r| r.repo.slug())
+                .unwrap_or_else(|| "Select remote".to_string());
+            Button::new("gh-issues-remote-menu", remote_label)
+                .style(ButtonStyle::Subtle)
+                .end_slot(ui::icon(
+                    "icons/chevron_down.svg",
+                    theme.colors.foreground.secondary,
+                    scale.scale_f32(12.0),
+                ))
+                .on_click(theme, cx, |this, event, _, cx| {
+                    this.open_remote_menu(event, cx)
+                })
+                .gitcomet_tooltip(theme, slug.into())
+                .into_any_element()
+        } else {
             div()
-                .flex()
-                .w_full()
-                .child(control.render(theme, scale, cx, |this, index, _, cx| {
-                    this.set_remote(index, cx)
-                }))
-        });
-        let filters = IssueFilter::ALL.into_iter().fold(
-            SegmentedControl::new("gh-issues-filters").adaptive(),
-            |control, filter| {
-                control.segment(
-                    Segment::new(format!("gh-issues-filter-{filter:?}"), filter.label())
-                        .selected(filter == self.filter),
-                )
-            },
-        );
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme.ui_text(TypeScale::BODY_SM))
+                .child(match self.remote() {
+                    Some(remote) => remote.repo.slug(),
+                    None => "Issues".to_string(),
+                })
+                .into_any_element()
+        };
+
+        let band1 = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .min_w(px(0.0))
+            .child(repo_control)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(status_pills)
+                    .children(self.rows.busy_indicator("gh-issues-busy", theme, scale)),
+            );
+
+        let quick_chip = |id: &'static str,
+                          label: &'static str,
+                          active: bool,
+                          target: IssueFilter,
+                          cx: &mut Context<Self>| {
+            Button::new(id, label)
+                .style(if active {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(theme, cx, move |this, _, _, cx| {
+                    let next = if this.filter == target {
+                        IssueFilter::Open
+                    } else {
+                        target
+                    };
+                    this.set_filter(next, cx);
+                })
+        };
+
+        let quick_filters = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px(scale.px(3.0))
+            .child(quick_chip(
+                "gh-issues-chip-assigned",
+                "Assigned",
+                self.filter == IssueFilter::Assigned,
+                IssueFilter::Assigned,
+                cx,
+            ))
+            .child(quick_chip(
+                "gh-issues-chip-mine",
+                "Mine",
+                self.filter == IssueFilter::Mine,
+                IssueFilter::Mine,
+                cx,
+            ));
+
+        let band2 = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.rows.search_bar(
+                "gh-issues-clear-search",
+                theme,
+                scale,
+                Self::clear_search,
+                cx,
+            ))
+            .child(quick_filters);
+
         div()
             .flex()
             .flex_none()
             .flex_col()
-            .gap_2()
-            .p_2()
+            .gap_1p5()
+            .px_2()
+            .py_2()
             .border_b_1()
-            .border_color(theme.colors.stroke.default)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(theme.ui_text(TypeScale::BODY))
-                            .child(match self.remote() {
-                                Some(remote) => remote.repo.slug(),
-                                None => "Issues".to_string(),
-                            }),
-                    )
-                    .children(self.rows.busy_indicator("gh-issues-busy", theme, scale)),
-            )
-            .children(remotes)
-            .child(div().flex().w_full().child(filters.render(
-                theme,
-                scale,
-                cx,
-                |this, index, _, cx| this.set_filter(IssueFilter::ALL[index], cx),
-            )))
-            .child(self.rows.search.clone())
+            .border_color(theme.colors.stroke.hairline)
+            .child(band1)
+            .child(band2)
             .into_any_element()
     }
 
@@ -461,18 +624,25 @@ impl IssuesView {
             // The keyboard's row is ringed only while the keyboard drives.
             focused: self.focus.is_focused(window) && keyboard_focus_shown(),
         };
+        let host = self.context.window.clone();
         range
             .filter_map(|index| {
                 let issue = self.rows.row(index)?;
-                Some(issue_row(&self.rows, issue, look, cx))
+                Some(issue_row(&host, &self.rows, issue, look, cx))
             })
             .collect()
     }
 
-    fn list(&mut self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
+    fn list(
+        &mut self,
+        theme: AppTheme,
+        scale: UiScale,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match self.github.read(cx).account.clone() {
             Account::Checking => {
-                return ui::empty(theme, "Connecting to GitHub…").into_any_element();
+                return search_list::placeholder_rows(theme, scale, row_height(scale), window, cx);
             }
             Account::SignedOut(reason) => {
                 return search_list::signed_out(&self.context, reason, theme, scale, cx);
@@ -480,11 +650,15 @@ impl IssuesView {
             Account::SignedIn { .. } => {}
         }
         if self.remotes.is_empty() {
-            return ui::empty(theme, "This repository has no remote on github.com.")
+            return EmptyState::new(theme, "No GitHub remote")
+                .icon(ui::ICON_ISSUE)
+                .subtitle("Add a github.com remote to this repository to browse issues.")
+                .render(scale)
+                .size_full()
                 .into_any_element();
         }
         if self.rows.session != auth_session(self.github.read(cx)) {
-            return ui::empty(theme, "Loading…").into_any_element();
+            return search_list::placeholder_rows(theme, scale, row_height(scale), window, cx);
         }
         self.rows.content(
             "gh-issues-list",
@@ -492,7 +666,9 @@ impl IssuesView {
             row_height(scale),
             theme,
             scale,
+            window,
             cx,
+            Self::rows_of,
             Self::render_rows,
             Self::load_more,
             Self::retry,
@@ -501,12 +677,14 @@ impl IssuesView {
 }
 
 fn row_height(scale: UiScale) -> Pixels {
-    scale.row_height(50.0, 58.0)
+    scale.row_height(56.0, 64.0)
 }
 
-/// Two lines: state and title; then number, author and age, with up to
-/// three labels (the rest folded into a count) and the comment count.
+/// Two lines: 18px author avatar, `#num`, title and state glyph on line 1;
+/// author, up to 2 crisp `Badge` labels (never crushing meta), comments and
+/// relative time on line 2.
 fn issue_row(
+    window: &WindowHost,
     rows: &SearchList<IssueSummary>,
     issue: &IssueSummary,
     look: RowLook,
@@ -526,11 +704,9 @@ fn issue_row(
     let comments = issue.comments.total_count;
     let labels: Vec<_> = issue.labels.iter().collect();
     let folded = labels.len().saturating_sub(ROW_LABELS);
-    let meta = format!(
-        "#{number} · {} · {}",
-        login(&issue.author),
-        ago(&issue.updated_at)
-    );
+    let author_name = login(&issue.author);
+    let updated = ago(&issue.updated_at);
+    let avatar = ui::actor_avatar(window, theme, scale.px(18.0), &issue.author, cx);
     let row = div()
         .id(("gh-issue", number))
         .relative()
@@ -538,78 +714,107 @@ fn issue_row(
         .flex()
         .flex_col()
         .justify_center()
-        .gap(scale.px(2.0))
-        .px_2()
+        .gap(scale.px(4.0))
+        .pl(scale.px(10.0))
+        .pr_2()
         .interactive_row(
             InteractiveRowStyle::new(theme, theme.colors.surface.canvas),
             InteractiveRowState::default()
                 .selected(selected, theme.colors.interaction.selected_background),
-        )
-        .when(focused && rows.cursor == Some(number), |row| {
-            row.shadow(vec![focus_outline(theme.colors.interaction.focus_ring)])
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.show(number, true, cx)))
-        .when(selected, |row| {
-            row.child(search_list::selection_bar(theme, scale))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.0))
-                .child(
-                    div()
-                        .id(("gh-issue-state", number))
-                        .flex_none()
-                        .child(ui::icon(icon, color, scale.scale_f32(14.0)))
-                        .gitcomet_tooltip(theme, state_label.into()),
-                )
-                .child(
-                    div()
-                        .id(("gh-issue-title", number))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(theme.ui_text(TypeScale::BODY_SM))
-                        .text_color(theme.colors.foreground.primary)
-                        .when(selected, |title| title.font_weight(FontWeight::MEDIUM))
-                        .child(title.clone())
-                        .gitcomet_tooltip(theme, title),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .min_w(px(0.0))
-                .text_size(theme.ui_text(TypeScale::CAPTION))
-                .text_color(secondary)
-                .child(div().flex_1().min_w(px(0.0)).truncate().child(meta))
-                .children(labels.iter().take(ROW_LABELS).map(|label| {
-                    ui::label_pill(theme, &label.name, &label.color)
-                        .max_w(scale.px(110.0))
-                        .truncate()
-                }))
-                .when(folded > 0, |line| {
-                    let names = labels
-                        .iter()
-                        .map(|label| label.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    line.child(
-                        div()
-                            .id(("gh-issue-labels", number))
-                            .flex_none()
-                            .child(ui::pill(theme, format!("+{folded}"), secondary))
-                            .gitcomet_tooltip(theme, names.into()),
-                    )
-                })
-                .when(comments > 0, |line| {
-                    line.child(search_list::comment_chip(theme, scale, comments))
-                }),
         );
+    let row = search_list::apply_row_focus_and_selection(
+        row,
+        selected,
+        focused && rows.cursor == Some(number),
+        theme,
+        scale,
+    )
+    .on_click(cx.listener(move |this, _, _, cx| this.show(number, true, cx)))
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .min_w(px(0.0))
+            .child(avatar)
+            .child(
+                ui::tabular_div()
+                    .flex_none()
+                    .text_size(theme.ui_text(TypeScale::CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(secondary)
+                    .child(format!("#{number}")),
+            )
+            .child(
+                div()
+                    .id(("gh-issue-title", number))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(theme.ui_text(TypeScale::BODY_SM))
+                    .text_color(theme.colors.foreground.primary)
+                    .when(selected, |title| title.font_weight(FontWeight::MEDIUM))
+                    .child(title.clone())
+                    .gitcomet_tooltip(theme, title),
+            )
+            .child(
+                div()
+                    .id(("gh-issue-state", number))
+                    .flex_none()
+                    .child(ui::icon(icon, color, scale.scale_f32(14.0)))
+                    .gitcomet_tooltip(theme, state_label.into()),
+            ),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .pl(scale.px(24.0))
+            .min_w(px(0.0))
+            .text_size(theme.ui_text(TypeScale::CAPTION))
+            .text_color(secondary)
+            .child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w(scale.px(44.0))
+                    .truncate()
+                    .child(author_name.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .children(labels.iter().take(ROW_LABELS).map(|label| {
+                        ui::label_pill(theme, scale, &label.name, &label.color)
+                            .max_w(scale.px(96.0))
+                            .overflow_hidden()
+                            .truncate()
+                    }))
+                    .when(folded > 0, |line| {
+                        let names = labels
+                            .iter()
+                            .map(|label| label.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        line.child(
+                            div()
+                                .id(("gh-issue-labels", number))
+                                .flex_none()
+                                .child(ui::pill(theme, scale, format!("+{folded}"), secondary))
+                                .gitcomet_tooltip(theme, names.into()),
+                        )
+                    }),
+            )
+            .when(comments > 0, |line| {
+                line.child(search_list::comment_chip(theme, scale, comments))
+            })
+            .child(ui::tabular_div().flex_none().child(updated)),
+    );
     div()
         .h(height)
         .flex_none()
@@ -652,6 +857,10 @@ impl ListHost for IssuesView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.recent.clear();
+        if let Some(detail) = &self.detail {
+            detail.update(cx, |detail, cx| detail.refresh(cx));
+        }
         self.reload(true, cx);
     }
 
@@ -676,7 +885,24 @@ impl Render for IssuesView {
         let scale = UiScale::current(cx);
         let detail = match &self.detail {
             Some(detail) => div().size_full().child(detail.clone()).into_any_element(),
-            None => ui::empty(theme, "Pick an issue").into_any_element(),
+            None => {
+                let mut empty = EmptyState::new(theme, "Pick an issue")
+                    .icon(ui::ICON_ISSUE)
+                    .subtitle("Select an issue from the list to read its discussion and reply.")
+                    .shortcuts(vec![
+                        ("↑ ↓".into(), "Navigate".into()),
+                        ("/".into(), "Search".into()),
+                        ("R".into(), "Refresh".into()),
+                    ]);
+                if self.remote().is_some() {
+                    empty = empty.action(
+                        Button::new("gh-issues-empty-new", "New issue")
+                            .style(ButtonStyle::Accent)
+                            .on_click(theme, cx, |this, _, _, cx| this.create(cx)),
+                    );
+                }
+                empty.render(scale).size_full().into_any_element()
+            }
         };
         let shown = !(self.rows.hidden && self.detail.is_some());
         let list_pane = if shown {
@@ -691,13 +917,19 @@ impl Render for IssuesView {
                     div()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(self.list(theme, scale, cx)),
+                        .child(self.list(theme, scale, window, cx)),
                 )
                 .into_any_element()
         } else {
-            search_list::collapsed_pane("gh-issues-show", theme, cx, |this: &mut Self, cx| {
-                this.toggle_pane(cx)
-            })
+            search_list::collapsed_pane(
+                "gh-issues-show",
+                theme,
+                scale,
+                self.active_filter_summary(),
+                cx,
+                |this: &mut Self, cx| this.toggle_pane(cx),
+                |this: &mut Self, cx| this.request_search_focus(cx),
+            )
         };
         let divider = shown.then(|| {
             self.rows.divider(
@@ -731,6 +963,24 @@ impl Render for IssuesView {
     }
 }
 
+struct IssueCommentEntry {
+    who: String,
+    avatar_url: Option<String>,
+    when: String,
+    source: String,
+    body: Option<MarkdownView>,
+}
+
+struct IssueCommentCard<'a> {
+    id: SharedString,
+    who: String,
+    avatar_url: Option<String>,
+    when: String,
+    is_author: bool,
+    source: String,
+    body: Option<&'a MarkdownView>,
+}
+
 pub struct IssueDetailView {
     context: RepositoryViewContext,
     github: Entity<GitHub>,
@@ -743,13 +993,15 @@ pub struct IssueDetailView {
     session: Option<u64>,
     _github: Subscription,
     body: Option<MarkdownView>,
-    comments: Vec<(String, String, Option<MarkdownView>)>,
+    comments: Vec<IssueCommentEntry>,
     composer: Entity<TextInput>,
+    previewing: bool,
+    preview: Option<MarkdownView>,
     busy: Option<SharedString>,
     error: Option<SharedString>,
     owner: WeakEntity<IssuesView>,
     scroll: ScrollHandle,
-    _submit: Subscription,
+    _composer: [Subscription; 2],
 }
 
 impl IssueDetailView {
@@ -764,9 +1016,12 @@ impl IssueDetailView {
         let session = auth_session(github.read(cx));
         let observe = cx.observe(&github, |this, _, cx| this.account_changed(cx));
         let composer = ui::text_input("Leave a comment", true, cx);
-        let submit = cx.subscribe(&composer, |this, _, _: &TextInputSecondarySubmit, cx| {
-            this.comment(cx)
-        });
+        let composer_events = [
+            cx.subscribe(&composer, |this, _, _: &TextInputSecondarySubmit, cx| {
+                this.comment(cx)
+            }),
+            cx.subscribe(&composer, |_, _, _: &TextInputChanged, cx| cx.notify()),
+        ];
         let mut this = Self {
             context,
             github,
@@ -781,14 +1036,43 @@ impl IssueDetailView {
             body: None,
             comments: Vec::new(),
             composer,
+            previewing: false,
+            preview: None,
             busy: None,
             error: None,
             owner,
             scroll: ScrollHandle::new(),
-            _submit: submit,
+            _composer: composer_events,
         };
         this.load(cx);
         this
+    }
+
+    fn restore(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(client) = self.client(cx) {
+            client.invalidate_issue(&self.remote.repo, self.number);
+        }
+        self.load(cx);
+    }
+
+    fn set_previewing(&mut self, previewing: bool, cx: &mut Context<Self>) {
+        self.previewing = previewing;
+        if previewing {
+            let source = ui::input_text(&self.composer, cx);
+            let text = if source.is_empty() {
+                "*Nothing to preview.*".to_string()
+            } else {
+                source
+            };
+            self.preview = ui::markdown(&self.context.window, &text, cx);
+        } else {
+            self.preview = None;
+        }
+        cx.notify();
     }
 
     fn client(&self, cx: &App) -> Option<Client> {
@@ -808,6 +1092,8 @@ impl IssueDetailView {
             self.comments.clear();
             self.busy = None;
             self.error = None;
+            self.previewing = false;
+            self.preview = None;
             ui::set_input(&self.composer, "", cx);
             self.load(cx);
         }
@@ -858,12 +1144,15 @@ impl IssueDetailView {
         self.comments = issue
             .comments
             .iter()
-            .map(|comment| {
-                (
-                    login(&comment.author).to_string(),
-                    ago(&comment.created_at),
-                    ui::markdown(&window, &comment.body, cx),
-                )
+            .map(|comment| IssueCommentEntry {
+                who: login(&comment.author).to_string(),
+                avatar_url: comment
+                    .author
+                    .as_ref()
+                    .and_then(|actor| actor.avatar_url.clone()),
+                when: ago(&comment.created_at),
+                source: comment.body.clone(),
+                body: ui::markdown(&window, &comment.body, cx),
             })
             .collect();
         self.issue = Load::Ready(issue);
@@ -879,6 +1168,8 @@ impl IssueDetailView {
             Ok(()) => {
                 if clear {
                     ui::set_input(&self.composer, "", cx);
+                    self.previewing = false;
+                    self.preview = None;
                 }
                 self.load(cx);
                 let _ = self.owner.update(cx, |list, cx| list.load(cx));
@@ -941,6 +1232,243 @@ impl IssueDetailView {
     }
 }
 
+impl IssueDetailView {
+    fn loading_skeleton(theme: AppTheme, scale: UiScale, window: &Window, cx: &App) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .h(scale.px(22.0))
+                    .w(relative(0.55))
+                    .child(skeleton_shimmer("gh-issue-skel-title", theme, window, cx)),
+            )
+            .child(
+                div()
+                    .h(scale.px(14.0))
+                    .w(relative(0.32))
+                    .child(skeleton_shimmer("gh-issue-skel-sub", theme, window, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .gap_4()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().h(scale.px(140.0)).w_full().child(skeleton_shimmer(
+                                "gh-issue-skel-body",
+                                theme,
+                                window,
+                                cx,
+                            )))
+                            .child(div().h(scale.px(96.0)).w_full().child(skeleton_shimmer(
+                                "gh-issue-skel-c1",
+                                theme,
+                                window,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .w(scale.px(RAIL_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().h(scale.px(64.0)).w_full().child(skeleton_shimmer(
+                                "gh-issue-skel-r1",
+                                theme,
+                                window,
+                                cx,
+                            )))
+                            .child(div().h(scale.px(64.0)).w_full().child(skeleton_shimmer(
+                                "gh-issue-skel-r2",
+                                theme,
+                                window,
+                                cx,
+                            ))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn comment_card(
+        &self,
+        card: IssueCommentCard<'_>,
+        theme: AppTheme,
+        scale: UiScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let IssueCommentCard {
+            id,
+            who,
+            avatar_url,
+            when,
+            is_author,
+            source,
+            body,
+        } = card;
+        let secondary = theme.colors.foreground.secondary;
+        let avatar = ui::avatar_for_login(
+            &self.context.window,
+            theme,
+            scale.px(18.0),
+            &who,
+            avatar_url.as_deref(),
+            cx,
+        );
+        let menu_who = who.clone();
+        div()
+            .id(id)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    crate::hobotnica::comment_menu(
+                        &this.context,
+                        event.position,
+                        "Issue",
+                        this.number,
+                        None,
+                        (&menu_who, &source),
+                        None,
+                        cx,
+                    );
+                }),
+            )
+            .flex()
+            .flex_col()
+            .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
+            .border_1()
+            .border_color(theme.colors.stroke.hairline)
+            .bg(theme.colors.surface.raised)
+            .overflow_hidden()
+            .child(
+                ui::card_header_band(theme)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .text_size(theme.ui_text(TypeScale::CAPTION))
+                    .text_color(secondary)
+                    .child(avatar)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.colors.foreground.primary)
+                            .child(who),
+                    )
+                    .when(is_author, |row| {
+                        row.child(ui::pill(theme, scale, "Author", secondary))
+                    })
+                    .child(div().flex_1())
+                    .child(ui::tabular_div().child(when)),
+            )
+            .child(div().p_3().children(body.map(MarkdownView::view)))
+            .into_any_element()
+    }
+
+    fn metadata_rail(
+        &self,
+        issue: &IssueDetail,
+        theme: AppTheme,
+        scale: UiScale,
+        cx: &App,
+    ) -> AnyElement {
+        let secondary = theme.colors.foreground.secondary;
+        let (_, state_color, state_label) = ui::issue_state(theme, &issue.state);
+        let section = |title: &'static str, content: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .pb_3()
+                .border_b_1()
+                .border_color(theme.colors.stroke.hairline)
+                .child(
+                    div()
+                        .text_size(theme.ui_text(TypeScale::CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(secondary)
+                        .child(title),
+                )
+                .child(content)
+        };
+        let assignees_content: AnyElement = if issue.assignees.nodes.is_empty() {
+            ui::muted(theme, "Unassigned").into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(issue.assignees.iter().map(|actor| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(ui::avatar_for_login(
+                            &self.context.window,
+                            theme,
+                            scale.px(16.0),
+                            &actor.login,
+                            actor.avatar_url.as_deref(),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(theme.ui_text(TypeScale::CAPTION))
+                                .text_color(theme.colors.foreground.primary)
+                                .child(actor.login.clone()),
+                        )
+                }))
+                .into_any_element()
+        };
+        let labels_content: AnyElement = if issue.labels.nodes.is_empty() {
+            ui::muted(theme, "None").into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(
+                    issue
+                        .labels
+                        .iter()
+                        .map(|label| ui::label_pill(theme, scale, &label.name, &label.color)),
+                )
+                .into_any_element()
+        };
+        let state_content = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(ui::pill(theme, scale, state_label, state_color))
+            .into_any_element();
+
+        div()
+            .w(scale.px(RAIL_WIDTH))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section("State", state_content))
+            .child(section("Assignees", assignees_content))
+            .child(section("Labels", labels_content))
+            .into_any_element()
+    }
+}
+
 impl Render for IssueDetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.resume_read {
@@ -951,10 +1479,12 @@ impl Render for IssueDetailView {
         let scale = UiScale::current(cx);
         let root = div().size_full().flex().flex_col();
         if self.session != auth_session(self.github.read(cx)) {
-            return root.child(ui::empty(theme, "Loading issue…"));
+            return root.child(Self::loading_skeleton(theme, scale, window, cx));
         }
         let issue = match &self.issue {
-            Load::Idle | Load::Loading => return root.child(ui::empty(theme, "Loading issue…")),
+            Load::Idle | Load::Loading => {
+                return root.child(Self::loading_skeleton(theme, scale, window, cx));
+            }
             Load::Failed(error) => {
                 return root.child(ui::error_state(
                     theme,
@@ -968,127 +1498,264 @@ impl Render for IssueDetailView {
         let (_, color, label) = ui::issue_state(theme, &issue.state);
         let is_open = issue.state == "OPEN";
         let url = issue.url.clone();
-        let assignees: Vec<String> = issue
-            .assignees
-            .iter()
-            .map(|actor| actor.login.clone())
-            .collect();
+        let author_login = login(&issue.author).to_string();
+        let author_avatar_url = issue
+            .author
+            .as_ref()
+            .and_then(|actor| actor.avatar_url.clone());
         let header = div()
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
             .border_b_1()
-            .border_color(theme.colors.stroke.default)
+            .border_color(theme.colors.stroke.hairline)
             .child(
                 div()
-                    .text_size(theme.ui_text(TypeScale::TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} #{}", issue.title, issue.number)),
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(theme.ui_text(TypeScale::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(issue.title.clone()),
+                    )
+                    .child(
+                        ui::tabular_div()
+                            .flex_none()
+                            .text_size(theme.ui_text(TypeScale::TITLE))
+                            .text_color(theme.colors.foreground.secondary)
+                            .child(format!("#{}", issue.number)),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .text_size(theme.ui_text(TypeScale::CAPTION))
-                    .text_color(theme.colors.foreground.secondary)
-                    .child(ui::pill(theme, label, color))
-                    .child(format!(
-                        "{} opened this {}",
-                        login(&issue.author),
-                        ago(&issue.created_at)
-                    ))
-                    .when(!assignees.is_empty(), |row| {
-                        row.child(format!("Assigned to {}", assignees.join(", ")))
-                    })
-                    .children(
-                        issue
-                            .labels
-                            .iter()
-                            .map(|label| ui::label_pill(theme, &label.name, &label.color)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .text_size(theme.ui_text(TypeScale::CAPTION))
+                            .text_color(theme.colors.foreground.secondary)
+                            .child(ui::pill(theme, scale, label, color))
+                            .child(ui::actor_avatar(
+                                &self.context.window,
+                                theme,
+                                scale.px(18.0),
+                                &issue.author,
+                                cx,
+                            ))
+                            .child(format!(
+                                "{} opened this {}",
+                                author_login,
+                                ago(&issue.created_at)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(Button::new("gh-issue-open-web", "Open on GitHub").on_click(
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    crate::util::open_https_url(&this.context.window, &url, cx);
+                                },
+                            ))
+                            .when(issue.viewer_can_update, |row| {
+                                row.child(
+                                    Button::new(
+                                        "gh-issue-state",
+                                        if is_open {
+                                            "Close issue"
+                                        } else {
+                                            "Reopen issue"
+                                        },
+                                    )
+                                    .disabled(self.busy.is_some())
+                                    .on_click(
+                                        theme,
+                                        cx,
+                                        move |this, _, _, cx| this.set_open(!is_open, cx),
+                                    ),
+                                )
+                            })
+                            .child(Button::new("gh-issue-refresh", "Refresh").on_click(
+                                theme,
+                                cx,
+                                |this, _, _, cx| this.refresh(cx),
+                            )),
+                    ),
+            )
+            .children(self.busy.clone().map(|busy| ui::muted(theme, busy)))
+            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
+
+        let description_card = self.comment_card(
+            IssueCommentCard {
+                id: "gh-issue-body".into(),
+                who: author_login.clone(),
+                avatar_url: author_avatar_url,
+                when: ago(&issue.created_at),
+                is_author: true,
+                source: issue.body.clone(),
+                body: self.body.as_ref(),
+            },
+            theme,
+            scale,
+            cx,
+        );
+        let comment_cards: Vec<AnyElement> = self
+            .comments
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| {
+                self.comment_card(
+                    IssueCommentCard {
+                        id: format!("gh-issue-comment-{ix}").into(),
+                        who: entry.who.clone(),
+                        avatar_url: entry.avatar_url.clone(),
+                        when: entry.when.clone(),
+                        is_author: entry.who == author_login,
+                        source: entry.source.clone(),
+                        body: entry.body.as_ref(),
+                    },
+                    theme,
+                    scale,
+                    cx,
+                )
+            })
+            .collect();
+
+        let timeline = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .absolute()
+                    .left(scale.px(21.0))
+                    .top(scale.px(24.0))
+                    .bottom(scale.px(24.0))
+                    .w(px(1.0))
+                    .bg(theme.colors.stroke.hairline),
+            )
+            .child(description_card)
+            .children(comment_cards);
+
+        let composer_empty = self.composer.read(cx).text().trim().is_empty();
+        let composer = div()
+            .flex()
+            .flex_col()
+            .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
+            .border_1()
+            .border_color(theme.colors.stroke.hairline)
+            .bg(theme.colors.surface.raised)
+            .overflow_hidden()
+            .child(
+                ui::card_header_band(theme)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1p5()
+                    .child(
+                        Button::new("gh-issue-composer-write", "Write")
+                            .style(if !self.previewing {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(theme, cx, |this, _, _, cx| this.set_previewing(false, cx)),
+                    )
+                    .child(
+                        Button::new("gh-issue-composer-preview", "Preview")
+                            .style(if self.previewing {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(theme, cx, |this, _, _, cx| this.set_previewing(true, cx)),
                     ),
             )
             .child(
                 div()
+                    .p_3()
                     .flex()
-                    .gap_1()
-                    .child(Button::new("gh-issue-open-web", "Open on GitHub").on_click(
-                        theme,
-                        cx,
-                        move |this, _, _, cx| {
-                            crate::util::open_https_url(&this.context.window, &url, cx);
-                        },
-                    ))
-                    .when(issue.viewer_can_update, |row| {
-                        row.child(
-                            Button::new(
-                                "gh-issue-state",
-                                if is_open {
-                                    "Close issue"
-                                } else {
-                                    "Reopen issue"
-                                },
-                            )
-                            .disabled(self.busy.is_some())
-                            .on_click(
-                                theme,
-                                cx,
-                                move |this, _, _, cx| this.set_open(!is_open, cx),
-                            ),
-                        )
+                    .flex_col()
+                    .gap_2()
+                    .child(if self.previewing {
+                        div()
+                            .min_h(scale.px(84.0))
+                            .p_2()
+                            .rounded(px(theme.radii.control))
+                            .border_1()
+                            .border_color(theme.colors.stroke.hairline)
+                            .bg(theme.colors.surface.canvas)
+                            .children(self.preview.as_ref().map(MarkdownView::view))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .p(scale.px(3.0))
+                            .child(self.composer.clone())
+                            .into_any_element()
                     })
-                    .child(Button::new("gh-issue-refresh", "Refresh").on_click(
-                        theme,
-                        cx,
-                        |this, _, _, cx| {
-                            if let Some(client) = this.client(cx) {
-                                client.invalidate_issue(&this.remote.repo, this.number);
-                            }
-                            this.load(cx);
-                        },
-                    )),
-            )
-            .children(self.busy.clone().map(|busy| ui::muted(theme, busy)))
-            .children(self.error.clone().map(|error| ui::error_text(theme, error)));
-        let comments = self.comments.iter().map(|(who, when, body)| {
-            ui::card(theme)
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .text_size(theme.ui_text(TypeScale::CAPTION))
-                        .text_color(theme.colors.foreground.secondary)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.colors.foreground.primary)
-                                .child(who.clone()),
-                        )
-                        .child(format!("· {when}")),
-                )
-                .children(body.as_ref().map(MarkdownView::view))
-        });
-        let composer = ui::card(theme).child(self.composer.clone()).child(
-            div().flex().justify_end().child(
-                Button::new("gh-issue-comment", "Comment")
-                    .style(ButtonStyle::Filled)
-                    .disabled(self.busy.is_some())
-                    .on_click(theme, cx, |this, _, _, cx| this.comment(cx)),
-            ),
-        );
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(ui::secondary_enter_hint(theme, scale))
+                                    .child(ui::muted(theme, "to comment")),
+                            )
+                            .child(
+                                Button::new("gh-issue-comment", "Comment")
+                                    .style(ButtonStyle::Accent)
+                                    .disabled(composer_empty || self.busy.is_some())
+                                    .on_click(theme, cx, |this, _, _, cx| this.comment(cx)),
+                            ),
+                    ),
+            );
+
+        let rail = self.metadata_rail(&issue, theme, scale, cx);
         let conversation = div()
             .w_full()
             .mx_auto()
-            .flex()
-            .flex_col()
-            .gap_3()
+            .max_w(scale.px(1160.0))
             .p_3()
-            .max_w(scale.px(960.0))
-            .child(ui::card(theme).children(self.body.as_ref().map(MarkdownView::view)))
-            .children(comments)
-            .child(composer);
+            .flex()
+            .items_start()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(timeline)
+                    .child(composer),
+            )
+            .child(rail);
+
         root.child(header)
             .child(div().flex_1().min_h_0().child(ui::scrollable(
                 "gh-issue-conversation",

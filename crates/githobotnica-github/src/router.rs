@@ -5,16 +5,26 @@
 use crate::actions::{OpenActions, view::ActionsView};
 use crate::api::{PullSummary, RepoRef};
 use crate::issues::IssuesView;
-use crate::pulls::PullsView;
+use crate::pulls::{PullPickerItem, PullsView};
 use crate::remotes::github_remotes;
 use crate::ui;
 use gitcomet_extension_api::{
-    ContributionId, HostedAction, HostedMenuItem, RepositoryHandle, ViewNavigation, ViewTarget,
+    ContributionId, DialogHandle, DialogOptions, RepositoryHandle, ViewNavigation, ViewTarget,
     WindowHost,
 };
-use gitcomet_ui_kit::gpui::{App, Entity, Global, WeakEntity, Window, WindowId, point};
+use gitcomet_ui_kit::components::{
+    Button, ButtonStyle, PickerPrompt, PickerPromptGeometry, PickerPromptItem,
+    PickerPromptItemPart, TextInput, TextInputOptions, picker_prompt_layout,
+};
+use gitcomet_ui_kit::gpui::prelude::*;
+use gitcomet_ui_kit::gpui::{
+    App, Context, Entity, Global, ScrollHandle, Subscription, WeakEntity, Window, WindowId, div,
+    point, px,
+};
 use gitcomet_ui_kit::ui_scale::UiScale;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub fn pulls_id() -> ContributionId {
     crate::extension_id()
@@ -278,61 +288,243 @@ fn pushed_branch(
     })
 }
 
-/// A quick switcher over the first open pull requests the list holds, or
-/// the list's search when it holds none.
+struct PullPickerModal {
+    host: WindowHost,
+    repository: RepositoryHandle,
+    pulls: Vec<PullPickerItem>,
+    items: Rc<[PickerPromptItem]>,
+    query_input: Entity<TextInput>,
+    last_query: String,
+    scroll_handle: ScrollHandle,
+    selected_index: usize,
+    close: Rc<RefCell<Option<DialogHandle>>>,
+    _query: Subscription,
+}
+
+impl PullPickerModal {
+    fn new(
+        host: WindowHost,
+        repository: RepositoryHandle,
+        pulls: Vec<PullPickerItem>,
+        close: Rc<RefCell<Option<DialogHandle>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = host.theme(cx);
+        let items: Rc<[PickerPromptItem]> = pulls
+            .iter()
+            .map(|pull| {
+                let (icon, _, _) = ui::pull_state(theme, &pull.state, pull.is_draft);
+                PickerPromptItem::from_parts([
+                    PickerPromptItemPart::new(format!("#{}", pull.number))
+                        .mono()
+                        .dim()
+                        .flexible(false)
+                        .tooltip(false),
+                    PickerPromptItemPart::separator(" "),
+                    PickerPromptItemPart::new(pull.title.clone()).flexible(true),
+                ])
+                .secondary_parts([
+                    PickerPromptItemPart::new(pull.head_ref_name.clone()).mono(),
+                    PickerPromptItemPart::separator(" · "),
+                    PickerPromptItemPart::new(format!("@{}", pull.author)).dim(),
+                ])
+                .icon(icon)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let query_input = cx.new(|cx| {
+            TextInput::new_inert(
+                TextInputOptions {
+                    placeholder: "Search by #number, title, branch, or author…".into(),
+                    leading_icon: Some(ui::ICON_SEARCH),
+                    ..TextInputOptions::default()
+                },
+                cx,
+            )
+        });
+        let query = cx.observe_in(&query_input, window, |this, _, _, cx| {
+            this.handle_query_event(cx);
+        });
+        let focus = query_input.read(cx).focus_handle();
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        Self {
+            host,
+            repository,
+            pulls,
+            items,
+            query_input,
+            last_query: String::new(),
+            scroll_handle: ScrollHandle::new(),
+            selected_index: 0,
+            close,
+            _query: query,
+        }
+    }
+
+    fn dismiss(&mut self, cx: &mut App) {
+        if let Some(handle) = self.close.borrow_mut().take() {
+            handle.close(cx);
+        }
+    }
+
+    fn open_index(&mut self, original_index: usize, cx: &mut Context<Self>) {
+        if let Some(pull) = self.pulls.get(original_index) {
+            let number = pull.number;
+            let host = self.host.clone();
+            let repository = self.repository.clone();
+            self.dismiss(cx);
+            show_pull(
+                &host,
+                &repository,
+                Open {
+                    remote: None,
+                    number,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn handle_query_event(&mut self, cx: &mut Context<Self>) {
+        let (enter, escape, up, down) = self.query_input.update(cx, |input, _| {
+            let keys = (
+                input.take_enter_pressed(),
+                input.take_escape_pressed(),
+                input.take_arrow_up_pressed(),
+                input.take_arrow_down_pressed(),
+            );
+            input.clear_transient_key_presses();
+            keys
+        });
+        if escape {
+            self.dismiss(cx);
+            return;
+        }
+        let query = self.query_input.read(cx).text().trim().to_string();
+        if query != self.last_query {
+            self.last_query = query.clone();
+            self.selected_index = 0;
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        }
+        let layout = picker_prompt_layout(&self.items, &query);
+        let len = layout.item_indices.len();
+        if len == 0 {
+            self.selected_index = 0;
+        } else {
+            if self.selected_index >= len {
+                self.selected_index = 0;
+            }
+            let scale = UiScale::current(cx);
+            let reveal = |selected_index: usize| {
+                let geometry = PickerPromptGeometry::new(&self.items, &layout, scale);
+                let offset = geometry.reveal_offset(
+                    selected_index,
+                    scale.px(360.0),
+                    -self.scroll_handle.offset().y,
+                );
+                self.scroll_handle.set_offset(point(px(0.0), -offset));
+            };
+            if up {
+                self.selected_index = self.selected_index.saturating_sub(1);
+                reveal(self.selected_index);
+            } else if down {
+                self.selected_index = (self.selected_index + 1).min(len - 1);
+                reveal(self.selected_index);
+            } else if enter && let Some(&orig) = layout.item_indices.get(self.selected_index) {
+                self.open_index(orig, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for PullPickerModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.host.theme(cx);
+        let scale = UiScale::current(cx);
+        let query = self.query_input.read(cx).text().trim().to_string();
+        let layout = Rc::new(picker_prompt_layout(&self.items, &query));
+        let geometry = Rc::new(PickerPromptGeometry::new(&self.items, &layout, scale));
+        let selected = (!layout.item_indices.is_empty())
+            .then(|| self.selected_index.min(layout.item_indices.len() - 1));
+        let prompt = PickerPrompt::new(self.query_input.clone(), self.scroll_handle.clone())
+            .prebuilt_items(Rc::clone(&self.items), layout)
+            .prebuilt_geometry(geometry)
+            .empty_text("No loaded pull requests match")
+            .max_height(scale.px(360.0))
+            .selected_index(selected)
+            .selected_hint("Open")
+            .attached_list_surface()
+            .render(theme, scale, cx, |this, index, _, _, cx| {
+                this.open_index(index, cx);
+            });
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().p(scale.px(3.0)).child(prompt))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(theme.colors.stroke.hairline)
+                    .child(
+                        Button::new("gh-go-to-pull-search", "Search all on GitHub…")
+                            .style(ButtonStyle::Subtle)
+                            .on_click(theme, cx, |this, _, _, cx| {
+                                let host = this.host.clone();
+                                let repository = this.repository.clone();
+                                this.dismiss(cx);
+                                show_pulls_search(&host, &repository, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("gh-go-to-pull-cancel", "Cancel")
+                            .style(ButtonStyle::Subtle)
+                            .on_click(theme, cx, |this, _, _, cx| {
+                                this.dismiss(cx);
+                            }),
+                    ),
+            )
+    }
+}
+
+/// A searchable modal quick switcher over loaded pull requests, falling back
+/// to the list's search when none are loaded yet.
 pub fn go_to_pull(
     host: &WindowHost,
-    window: &mut Window,
+    _window: &mut Window,
     repository: &RepositoryHandle,
     cx: &mut App,
 ) {
     let pulls = pulls_view(repository, cx)
-        .map(|view| view.read(cx).open_pulls(9))
+        .map(|view| view.read(cx).loaded_pulls())
         .unwrap_or_default();
     if pulls.is_empty() {
         show_pulls_search(host, repository, cx);
         return;
     }
-    let mut items: Vec<HostedMenuItem> = pulls
-        .into_iter()
-        .map(|(number, title)| {
-            let host = host.clone();
-            let repository = repository.clone();
-            let title = match title.char_indices().nth(64) {
-                Some((cut, _)) => format!("{}…", &title[..cut]),
-                None => title,
-            };
-            HostedMenuItem::action(HostedAction::new(
-                format!("#{number}  {title}"),
-                move |cx| {
-                    show_pull(
-                        &host,
-                        &repository,
-                        Open {
-                            remote: None,
-                            number,
-                        },
-                        cx,
-                    )
-                },
-            ))
-            .with_icon(ui::ICON_PULL)
-        })
-        .collect();
-    let search_host = host.clone();
-    let search_repository = repository.clone();
-    items.push(HostedMenuItem::Separator);
-    items.push(
-        HostedMenuItem::action(HostedAction::new("Search pull requests…", move |cx| {
-            show_pulls_search(&search_host, &search_repository, cx)
-        }))
-        .with_icon(ui::ICON_SEARCH),
-    );
-    let viewport = window.viewport_size();
-    let scale = UiScale::current(cx);
-    let left = viewport.width / 2.0 - scale.px(180.0);
-    let anchor = point(left.max(scale.px(8.0)), scale.px(72.0));
-    let _ = host.open_menu(anchor, items, cx);
+    let close: Rc<RefCell<Option<DialogHandle>>> = Rc::default();
+    let inner = close.clone();
+    let modal_host = host.clone();
+    let modal_repo = repository.clone();
+    if let Ok(handle) = host.open_dialog_with_options(
+        DialogOptions::new("Go to pull request").with_custom_footer(true),
+        move |window, cx| {
+            cx.new(|cx| PullPickerModal::new(modal_host, modal_repo, pulls, inner, window, cx))
+                .into()
+        },
+        cx,
+    ) {
+        *close.borrow_mut() = Some(handle);
+    }
 }
 
 /// Back and Forward (and the mouse's side buttons) step through the pull

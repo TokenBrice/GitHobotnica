@@ -1150,7 +1150,7 @@ impl FlowCanvas {
         // on a narrow pane it shrinks instead of running under the toolbar.
         let note = (!self.dag.yaml_loaded).then(|| {
             const NOTE: &str = "Showing job list (workflow YAML unavailable)";
-            pill(theme, NOTE, colors.foreground.secondary)
+            pill(theme, scale, NOTE, colors.foreground.secondary)
                 .block()
                 .flex_shrink(1.0)
                 .min_w_0()

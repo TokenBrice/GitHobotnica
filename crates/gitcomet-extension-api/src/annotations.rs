@@ -1,6 +1,6 @@
 //! Descriptor annotations are painted inside existing rows, without child views.
 use crate::{HostedMenuItem, RepositoryViewContext, SlotSignal, ViewBuilder};
-use gitcomet_core::domain::Commit;
+use gitcomet_core::domain::{Commit, CommitId};
 use gitcomet_ui_kit::gpui::{AnyView, App, Hsla, SharedString, Window};
 use std::ops::Range;
 use std::rc::Rc;
@@ -18,6 +18,11 @@ pub struct RowMark {
     /// told the keys of the marks it covers, and a chip shows its menu open
     /// by them while the marks move.
     pub key: Option<SharedString>,
+    /// Optional hover tooltip text shown when the pointer rests on this mark.
+    pub tooltip: Option<SharedString>,
+    /// When true, renders the mark's glyph/label directly without a surrounding
+    /// chip border or background tint (unless its context menu is open).
+    pub borderless: bool,
 }
 
 impl RowMark {
@@ -27,6 +32,8 @@ impl RowMark {
             color,
             glyph: None,
             key: None,
+            tooltip: None,
+            borderless: false,
         }
     }
 
@@ -42,6 +49,16 @@ impl RowMark {
 
     pub fn with_glyph(mut self, glyph: RowGlyph) -> Self {
         self.glyph = Some(glyph);
+        self
+    }
+
+    pub fn with_tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    pub fn borderless(mut self) -> Self {
+        self.borderless = true;
         self
     }
 }
@@ -194,6 +211,9 @@ impl MarkTarget {
 pub type HistoryMarkMenu =
     Rc<dyn Fn(&RepositoryViewContext, &Commit, &MarkTarget, &App) -> Vec<HostedMenuItem>>;
 
+/// Handler invoked on a plain left-click on one of an annotator's History marks.
+pub type HistoryMarkClick = Rc<dyn Fn(&RepositoryViewContext, &CommitId, &MarkTarget, &mut App)>;
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct HistoryAnnotator {
@@ -201,6 +221,7 @@ pub struct HistoryAnnotator {
     pub annotate: AnnotateHistory,
     pub scope_header: Option<ViewBuilder<RepositoryViewContext>>,
     pub mark_menu: Option<HistoryMarkMenu>,
+    pub mark_click: Option<HistoryMarkClick>,
 }
 
 impl HistoryAnnotator {
@@ -213,6 +234,7 @@ impl HistoryAnnotator {
             annotate: Rc::new(annotate),
             scope_header: None,
             mark_menu: None,
+            mark_click: None,
         }
     }
 
@@ -238,6 +260,15 @@ impl HistoryAnnotator {
         + 'static,
     ) -> Self {
         self.mark_menu = Some(Rc::new(menu));
+        self
+    }
+
+    /// A handler for a plain left-click on a mark this annotator drew.
+    pub fn with_mark_click(
+        mut self,
+        on_click: impl Fn(&RepositoryViewContext, &CommitId, &MarkTarget, &mut App) + 'static,
+    ) -> Self {
+        self.mark_click = Some(Rc::new(on_click));
         self
     }
 }
