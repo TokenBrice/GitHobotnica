@@ -866,6 +866,10 @@ impl GitCometView {
                         px(0.0)
                     };
 
+                    let left_outer_inset = (scaled_px(CONTENT_CARD_OUTER_INSET_PX)
+                        - self.sidebar_render_width)
+                        .max(px(0.0));
+
                     div()
                         // `relative` so the collapsed popover (a later, normal-flow
                         // child below) anchors to the row: it paints above the main
@@ -875,6 +879,7 @@ impl GitCometView {
                         .flex_row()
                         .flex_1()
                         .min_h(px(0.0))
+                        .pl(left_outer_inset)
                         .pr(scaled_px(CONTENT_CARD_OUTER_INSET_PX))
                         .bg(theme.colors.surface.chrome)
                         .child(
@@ -903,9 +908,10 @@ impl GitCometView {
                                     };
                                     d.child(content)
                                 })
-                                .when(self.sidebar_collapsed, |d| {
-                                    d.child(self.collapsed_sidebar_rail(theme, cx))
-                                }),
+                                .when(
+                                    self.sidebar_collapsed && self.sidebar_render_width > px(0.0),
+                                    |d| d.child(self.collapsed_sidebar_rail(theme, cx)),
+                                ),
                         )
                         .child(
                             // Main and details render as symmetrically inset,

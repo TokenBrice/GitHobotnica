@@ -124,11 +124,32 @@ impl GitCometView {
         self.scaled_px(PANE_COLLAPSED_PX)
     }
 
-    /// The room a side pane takes: its collapsed strip, or `width` and its
-    /// resize handle.
-    pub(super) fn pane_footprint(&self, collapsed: bool, width: Pixels) -> Pixels {
-        if collapsed {
+    pub(super) fn sidebar_collapsed_target_width(&self) -> Pixels {
+        if self.active_panel_collapsed_by_default(gitcomet_extension_api::PanelArea::Sidebar) {
+            px(0.0)
+        } else {
             self.pane_collapsed_width()
+        }
+    }
+
+    pub(super) fn other_pane_collapsed_width(&self, handle: SidePane) -> Pixels {
+        match handle {
+            SidePane::Sidebar => px(0.0),
+            SidePane::Details => self.sidebar_collapsed_target_width(),
+        }
+    }
+
+    pub(super) fn sidebar_footprint(&self, width: Pixels) -> Pixels {
+        if self.sidebar_collapsed {
+            self.sidebar_collapsed_target_width()
+        } else {
+            width + self.pane_resize_handle_width()
+        }
+    }
+
+    pub(super) fn details_footprint(&self, width: Pixels) -> Pixels {
+        if self.details_collapsed {
+            px(0.0)
         } else {
             width + self.pane_resize_handle_width()
         }
@@ -171,9 +192,9 @@ impl GitCometView {
         let current = window.viewport_size();
         let required = gpui::size(
             base_minimum.width.max(
-                self.pane_footprint(self.sidebar_collapsed, self.sidebar_min_width())
+                self.sidebar_footprint(self.sidebar_min_width())
                     + self.main_min_width()
-                    + self.pane_footprint(self.details_collapsed, self.details_min_width()),
+                    + self.details_footprint(self.details_min_width()),
             ),
             current.height,
         );

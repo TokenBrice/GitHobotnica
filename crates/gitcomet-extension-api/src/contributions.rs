@@ -299,6 +299,11 @@ pub enum PanelContentPolicy {
     /// selected if none requests `opens_with_view`. Empty panels retain the
     /// host's content so a view cannot leave an unusable blank panel.
     ExtensionsOnly,
+    /// Hide this surrounding panel (`0px`) whenever the view is active,
+    /// restoring the user's prior open/collapsed state when leaving for a view
+    /// that uses it. The user can still reopen the panel manually while on
+    /// the view.
+    CollapsedByDefault,
 }
 
 /// A tab in a repository panel. Built when first selected in

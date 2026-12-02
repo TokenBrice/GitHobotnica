@@ -174,6 +174,7 @@ impl PreparedWindowBootstrap {
                 ui_session.sidebar_width = None;
                 ui_session.details_width = None;
                 ui_session.sidebar_collapsed = Some(false);
+                ui_session.details_collapsed = Some(false);
                 ui_session.change_tracking_height = None;
                 ui_session.untracked_height = None;
                 (None, Vec::new(), None, None, None)
@@ -187,6 +188,7 @@ impl PreparedWindowBootstrap {
                 ui_session.sidebar_width = workspace.layout.sidebar_width;
                 ui_session.details_width = workspace.layout.details_width;
                 ui_session.sidebar_collapsed = Some(workspace.layout.sidebar_collapsed);
+                ui_session.details_collapsed = Some(workspace.layout.details_collapsed);
                 ui_session.change_tracking_height = workspace.layout.change_tracking_height;
                 ui_session.untracked_height = workspace.layout.untracked_height;
                 (

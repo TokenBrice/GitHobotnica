@@ -37,6 +37,7 @@ pub struct UiSession {
     pub sidebar_width: Option<u32>,
     pub details_width: Option<u32>,
     pub sidebar_collapsed: Option<bool>,
+    pub details_collapsed: Option<bool>,
     pub theme_mode: Option<String>,
     pub ui_scale_percent: Option<u32>,
     pub image_sampling_mode: Option<String>,
@@ -188,6 +189,8 @@ pub(crate) struct UiSessionFile {
     details_width: Option<u32>,
     #[serde(default, deserialize_with = "lenient")]
     sidebar_collapsed: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    details_collapsed: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     theme_mode: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -518,6 +521,10 @@ pub fn load_from_path(path: &Path) -> UiSession {
             .as_ref()
             .map(|layout| layout.sidebar_collapsed)
             .or(file.sidebar_collapsed),
+        details_collapsed: restored_layout
+            .as_ref()
+            .map(|layout| layout.details_collapsed)
+            .or(file.details_collapsed),
         theme_mode: file.theme_mode,
         ui_scale_percent: file.ui_scale_percent,
         image_sampling_mode: file.image_sampling_mode,

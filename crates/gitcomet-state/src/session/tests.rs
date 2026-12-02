@@ -358,6 +358,46 @@ fn persist_ui_settings_round_trips_sidebar_collapsed() {
 }
 
 #[test]
+fn persist_ui_settings_round_trips_details_collapsed() {
+    let dir_guard = tempfile::tempdir().expect("create tempdir");
+    let dir = dir_guard.path().to_path_buf();
+    let session_file = dir.join("session.json");
+
+    assert_eq!(load_from_path(&session_file).details_collapsed, None);
+
+    persist_ui_settings_to_path(
+        UiSettings {
+            details_collapsed: Some(true),
+            ..UiSettings::default()
+        },
+        &session_file,
+    )
+    .expect("persist details collapsed");
+    assert_eq!(load_from_path(&session_file).details_collapsed, Some(true));
+
+    // Unrelated writes preserve details_collapsed.
+    persist_ui_settings_to_path(
+        UiSettings {
+            theme_mode: Some("dark".to_string()),
+            ..UiSettings::default()
+        },
+        &session_file,
+    )
+    .expect("persist theme");
+    assert_eq!(load_from_path(&session_file).details_collapsed, Some(true));
+
+    persist_ui_settings_to_path(
+        UiSettings {
+            details_collapsed: Some(false),
+            ..UiSettings::default()
+        },
+        &session_file,
+    )
+    .expect("persist details expanded");
+    assert_eq!(load_from_path(&session_file).details_collapsed, Some(false));
+}
+
+#[test]
 fn persist_repo_history_modes_batch_skips_empty_and_unchanged_updates() {
     let dir_guard = tempfile::tempdir().expect("create tempdir");
     let dir = dir_guard.path().to_path_buf();

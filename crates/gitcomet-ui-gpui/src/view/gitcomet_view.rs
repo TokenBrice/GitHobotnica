@@ -642,6 +642,7 @@ impl GitCometView {
         let restored_sidebar_width = ui_preferences.window.sidebar_width;
         let restored_details_width = ui_preferences.window.details_width;
         let restored_sidebar_collapsed = ui_preferences.window.sidebar_collapsed;
+        let restored_details_collapsed = ui_preferences.window.details_collapsed;
         let _ = crate::theme::ensure_user_themes_dir_exists();
         let theme_mode = ui_preferences.appearance.theme_mode.clone();
         let workspace_theme_mode = workspace_theme_key.as_deref().and_then(ThemeMode::from_key);
@@ -1154,12 +1155,17 @@ impl GitCometView {
                 .max(DETAILS_MIN_PX);
         let initial_sidebar_width = scale.px(initial_sidebar_width_design);
         let initial_details_width = scale.px(initial_details_width_design);
-        // Reopen collapsed if the user quit while collapsed: the render width must
-        // also start at the collapsed strip so it doesn't flash open on launch.
+        // Reopen collapsed if the user quit while collapsed: the render widths must
+        // also start at their collapsed widths so neither pane flashes open on launch.
         let initial_sidebar_render_width = if restored_sidebar_collapsed {
             scale.px(PANE_COLLAPSED_PX)
         } else {
             initial_sidebar_width
+        };
+        let initial_details_render_width = if restored_details_collapsed {
+            px(0.0)
+        } else {
+            initial_details_width
         };
 
         let terminal_keystroke_interceptor = Self::install_terminal_keystroke_interceptor(cx);
@@ -1330,7 +1336,9 @@ impl GitCometView {
             sidebar_collapsed_popover_closing: None,
             sidebar_collapsed_popover_anim_seq: 0,
             sidebar_collapsed_before_merge_view: None,
-            details_collapsed: false,
+            sidebar_collapsed_before_view_policy: None,
+            details_collapsed: restored_details_collapsed,
+            details_collapsed_before_view_policy: None,
             sidebar_width_design: initial_sidebar_width_design,
             details_width_design: initial_details_width_design,
             sidebar_width: initial_sidebar_width,
@@ -1340,7 +1348,7 @@ impl GitCometView {
             _sidebar_header_subscription: sidebar_header_subscription,
             details_width: initial_details_width,
             sidebar_render_width: initial_sidebar_render_width,
-            details_render_width: initial_details_width,
+            details_render_width: initial_details_render_width,
             sidebar_width_animating: false,
             details_width_animating: false,
             sidebar_width_anim: None,
@@ -1690,8 +1698,89 @@ impl GitCometView {
         });
     }
 
+    pub(super) fn persisted_sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed_before_merge_view
+            .or(self.sidebar_collapsed_before_view_policy)
+            .unwrap_or(self.sidebar_collapsed)
+    }
+
+    pub(super) fn persisted_details_collapsed(&self) -> bool {
+        self.details_collapsed_before_view_policy
+            .unwrap_or(self.details_collapsed)
+    }
+
+    pub(super) fn sync_view_panel_policies(&mut self, cx: &mut gpui::Context<Self>) {
+        let hide_sidebar =
+            self.active_panel_collapsed_by_default(gitcomet_extension_api::PanelArea::Sidebar);
+        match (self.sidebar_collapsed_before_view_policy, hide_sidebar) {
+            (None, true) => {
+                self.sidebar_collapsed_before_view_policy = Some(self.sidebar_collapsed);
+                self.set_sidebar_collapsed_ephemeral(true, cx);
+            }
+            (Some(collapsed_before), false) => {
+                self.sidebar_collapsed_before_view_policy = None;
+                self.set_sidebar_collapsed_ephemeral(collapsed_before, cx);
+            }
+            (Some(_), true) if self.sidebar_collapsed => {
+                self.set_sidebar_collapsed_ephemeral(true, cx);
+            }
+            _ => {}
+        }
+
+        let hide_details =
+            self.active_panel_collapsed_by_default(gitcomet_extension_api::PanelArea::Details);
+        match (self.details_collapsed_before_view_policy, hide_details) {
+            (None, true) => {
+                self.details_collapsed_before_view_policy = Some(self.details_collapsed);
+                self.set_details_collapsed_ephemeral(true, cx);
+            }
+            (Some(collapsed_before), false) => {
+                self.details_collapsed_before_view_policy = None;
+                self.set_details_collapsed_ephemeral(collapsed_before, cx);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut gpui::Context<Self>) {
+        let persist = self.sidebar_collapsed_before_view_policy.is_none()
+            && self.sidebar_collapsed_before_merge_view.is_none();
+        self.set_sidebar_collapsed_inner(collapsed, persist, cx);
+    }
+
+    pub(super) fn set_sidebar_collapsed_ephemeral(
+        &mut self,
+        collapsed: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.set_sidebar_collapsed_inner(collapsed, false, cx);
+    }
+
+    fn set_sidebar_collapsed_inner(
+        &mut self,
+        collapsed: bool,
+        persist: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let collapsed_target = self.sidebar_collapsed_target_width();
         if self.sidebar_collapsed == collapsed {
+            if collapsed {
+                if collapsed_target == px(0.0) {
+                    self.sidebar_collapsed_popover = None;
+                    self.sidebar_collapsed_popover_closing = None;
+                    self.sidebar_collapsed_popover_anim_seq =
+                        self.sidebar_collapsed_popover_anim_seq.wrapping_add(1);
+                }
+                if self.sidebar_render_width != collapsed_target
+                    || self
+                        .sidebar_width_anim
+                        .as_ref()
+                        .is_some_and(|anim| px(anim.target) != collapsed_target)
+                {
+                    self.animate_side_pane_render_width_to(SidePane::Sidebar, collapsed_target, cx);
+                    cx.notify();
+                }
+            }
             return;
         }
 
@@ -1702,10 +1791,9 @@ impl GitCometView {
         // The cached bottom bar draws this toggle's icon. Notified by id: its own
         // toggle calls this from inside the bar's update.
         gpui::AppContext::notify(cx, self.bottom_status_bar.entity_id());
-        // The collapsed-rail popover only exists while collapsed; drop it (and any
-        // in-flight fade) instantly when the full sidebar comes back so it can't
-        // linger over the expanded pane.
-        if !collapsed {
+        // The collapsed-rail popover only exists while collapsed with a visible rail;
+        // drop it (and any in-flight fade) instantly when expanding or hiding to 0px.
+        if !collapsed || collapsed_target == px(0.0) {
             self.sidebar_collapsed_popover = None;
             self.sidebar_collapsed_popover_closing = None;
             self.sidebar_collapsed_popover_anim_seq =
@@ -1732,13 +1820,16 @@ impl GitCometView {
         }
 
         let target = if collapsed {
-            self.pane_collapsed_width()
+            collapsed_target
         } else {
             self.sidebar_width
         };
         self.animate_side_pane_render_width_to(SidePane::Sidebar, target, cx);
-        // Persist so the sidebar reopens in the same state next launch.
-        self.schedule_ui_settings_persist(cx);
+        // Persist user-initiated History changes so the sidebar reopens in the
+        // same state next launch without letting temporary view policies overwrite it.
+        if persist {
+            self.schedule_ui_settings_persist(cx);
+        }
         cx.notify();
     }
 
@@ -1830,6 +1921,24 @@ impl GitCometView {
     }
 
     pub(super) fn set_details_collapsed(&mut self, collapsed: bool, cx: &mut gpui::Context<Self>) {
+        let persist = self.details_collapsed_before_view_policy.is_none();
+        self.set_details_collapsed_inner(collapsed, persist, cx);
+    }
+
+    pub(super) fn set_details_collapsed_ephemeral(
+        &mut self,
+        collapsed: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.set_details_collapsed_inner(collapsed, false, cx);
+    }
+
+    fn set_details_collapsed_inner(
+        &mut self,
+        collapsed: bool,
+        persist: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
         if self.details_collapsed == collapsed {
             return;
         }
@@ -1861,6 +1970,9 @@ impl GitCometView {
             self.details_width
         };
         self.animate_side_pane_render_width_to(SidePane::Details, target, cx);
+        if persist {
+            self.schedule_ui_settings_persist(cx);
+        }
         cx.notify();
     }
 

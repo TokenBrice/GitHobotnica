@@ -1006,7 +1006,7 @@ impl GitCometView {
                         .with_minimums(
                             minimum,
                             this.main_min_width(),
-                            this.pane_collapsed_width(),
+                            this.other_pane_collapsed_width(handle),
                         ),
                     );
                     cx.notify();

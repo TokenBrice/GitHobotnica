@@ -27,6 +27,7 @@ pub(super) struct WindowPreferences {
     pub(super) sidebar_width: Option<u32>,
     pub(super) details_width: Option<u32>,
     pub(super) sidebar_collapsed: bool,
+    pub(super) details_collapsed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -338,6 +339,7 @@ impl UiPreferences {
                 sidebar_width: session.sidebar_width,
                 details_width: session.details_width,
                 sidebar_collapsed: session.sidebar_collapsed.unwrap_or(false),
+                details_collapsed: session.details_collapsed.unwrap_or(false),
             },
             appearance: AppearancePreferences {
                 metrics: crate::session_ui::appearance(session),

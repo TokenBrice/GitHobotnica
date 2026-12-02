@@ -24,9 +24,10 @@ mod ui;
 mod util;
 
 use gitcomet_extension_api::{
-    CommandContext, CommandDescriptor, Extension, ExtensionId, NotificationKind, RefMenuContext,
-    RefMenuItemDescriptor, RefMenuTarget, Registrar, RepositoryViewDescriptor,
-    SettingsPageDescriptor, ShellEvent, StatusItemDescriptor, WindowExtension, WindowHost,
+    CommandContext, CommandDescriptor, Extension, ExtensionId, NotificationKind, PanelArea,
+    PanelContentPolicy, RefMenuContext, RefMenuItemDescriptor, RefMenuTarget, Registrar,
+    RepositoryViewDescriptor, SettingsPageDescriptor, ShellEvent, StatusItemDescriptor,
+    WindowExtension, WindowHost,
 };
 use gitcomet_ui_kit::clipboard::{CopySource, write_text};
 use gitcomet_ui_kit::gpui::prelude::*;
@@ -80,7 +81,9 @@ impl Extension for GitHubExtension {
                 .with_action_bar(|context, _, cx| {
                     cx.new(|cx| ListActions::<pulls::PullsView>::new(context, cx))
                         .into()
-                }),
+                })
+                .with_panel_content(PanelArea::Sidebar, PanelContentPolicy::CollapsedByDefault)
+                .with_panel_content(PanelArea::Details, PanelContentPolicy::CollapsedByDefault),
             )
             .repository_view(
                 "issues",
@@ -93,7 +96,9 @@ impl Extension for GitHubExtension {
                 .with_action_bar(|context, _, cx| {
                     cx.new(|cx| ListActions::<issues::IssuesView>::new(context, cx))
                         .into()
-                }),
+                })
+                .with_panel_content(PanelArea::Sidebar, PanelContentPolicy::CollapsedByDefault)
+                .with_panel_content(PanelArea::Details, PanelContentPolicy::CollapsedByDefault),
             )
             .repository_view(
                 "actions",
@@ -110,7 +115,9 @@ impl Extension for GitHubExtension {
                 .with_action_bar(|context, _, cx| {
                     cx.new(|cx| ListActions::<actions::view::ActionsView>::new(context, cx))
                         .into()
-                }),
+                })
+                .with_panel_content(PanelArea::Sidebar, PanelContentPolicy::CollapsedByDefault)
+                .with_panel_content(PanelArea::Details, PanelContentPolicy::CollapsedByDefault),
             )
             .status_item(
                 "branch-pull",
@@ -427,6 +434,36 @@ fn ref_url(context: &RefMenuContext, permalink: bool, cx: &App) -> Result<String
         }
     }
     Ok(url.into())
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use gitcomet_extension_api::{PanelArea, PanelContentPolicy, Registry};
+
+    #[test]
+    fn github_views_collapse_surrounding_panels_by_default() {
+        let registered =
+            Registry::build(vec![Box::new(GitHubExtension)]).expect("GitHubExtension registers");
+        for local_id in ["pulls", "issues", "actions"] {
+            let expected_id = extension_id().contribution(local_id).unwrap();
+            let (_, view) = registered
+                .repository_views()
+                .iter()
+                .find(|(id, _)| *id == expected_id)
+                .unwrap_or_else(|| panic!("missing repository view {local_id}"));
+            assert_eq!(
+                view.panel_content(PanelArea::Sidebar),
+                PanelContentPolicy::CollapsedByDefault,
+                "{local_id} should hide sidebar by default"
+            );
+            assert_eq!(
+                view.panel_content(PanelArea::Details),
+                PanelContentPolicy::CollapsedByDefault,
+                "{local_id} should hide details panel by default"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -562,7 +562,11 @@ impl GitCometView {
                 pane.set_untracked_height_from_pixels(Some(scale.px(height as f32)));
             }
         });
+        self.sidebar_collapsed_before_view_policy = None;
+        self.details_collapsed_before_view_policy = None;
         self.set_sidebar_collapsed(layout.sidebar_collapsed, cx);
+        self.set_details_collapsed(layout.details_collapsed, cx);
+        self.sync_view_panel_policies(cx);
         self.clamp_pane_widths_to_window();
 
         self.set_workspace_id(Some(workspace.id), cx);

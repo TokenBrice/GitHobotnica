@@ -7,6 +7,7 @@ pub struct UiSettings {
     pub sidebar_width: Option<u32>,
     pub details_width: Option<u32>,
     pub sidebar_collapsed: Option<bool>,
+    pub details_collapsed: Option<bool>,
     pub repo_sidebar_collapsed_items: Option<BTreeMap<PathBuf, BTreeSet<String>>>,
     pub repo_sidebar_pinned_branches: Option<BTreeMap<PathBuf, BTreeSet<String>>>,
     pub theme_mode: Option<String>,
@@ -145,6 +146,7 @@ pub fn persist_ui_settings_to_path(settings: UiSettings, path: &Path) -> io::Res
         apply_setting!(settings, file, sidebar_width);
         apply_setting!(settings, file, details_width);
         apply_setting!(settings, file, sidebar_collapsed);
+        apply_setting!(settings, file, details_collapsed);
         if let Some(items) = settings.repo_sidebar_collapsed_items {
             let items = path_keyed_string_sets_to_storage(items);
             file.repo_sidebar_collapsed_items = (!items.is_empty()).then_some(items);

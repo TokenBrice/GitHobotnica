@@ -101,6 +101,7 @@ pub struct WorkspaceLayout {
     pub sidebar_width: Option<u32>,
     pub details_width: Option<u32>,
     pub sidebar_collapsed: bool,
+    pub details_collapsed: bool,
     pub change_tracking_height: Option<u32>,
     pub untracked_height: Option<u32>,
 }
@@ -292,6 +293,7 @@ pub fn persist_workspaces_to_path(workspaces: &[Workspace], path: &Path) -> io::
             file.sidebar_width = workspace.layout.sidebar_width;
             file.details_width = workspace.layout.details_width;
             file.sidebar_collapsed = Some(workspace.layout.sidebar_collapsed);
+            file.details_collapsed = Some(workspace.layout.details_collapsed);
             file.change_tracking_height = workspace.layout.change_tracking_height;
             file.untracked_height = workspace.layout.untracked_height;
             if let Some(frame) = workspace.placement.normal_frame {
@@ -409,6 +411,7 @@ pub(super) fn legacy_workspace_from_projection(file: &UiSessionFile) -> Option<W
             sidebar_width: file.sidebar_width,
             details_width: file.details_width,
             sidebar_collapsed: file.sidebar_collapsed.unwrap_or(false),
+            details_collapsed: file.details_collapsed.unwrap_or(false),
             change_tracking_height: file.change_tracking_height,
             untracked_height: file.untracked_height,
         },

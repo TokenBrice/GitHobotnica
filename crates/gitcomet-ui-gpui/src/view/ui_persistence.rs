@@ -16,7 +16,8 @@ impl GitCometView {
         session::WorkspaceLayout {
             sidebar_width,
             details_width,
-            sidebar_collapsed: self.sidebar_collapsed,
+            sidebar_collapsed: self.persisted_sidebar_collapsed(),
+            details_collapsed: self.persisted_details_collapsed(),
             change_tracking_height,
             untracked_height,
         }
@@ -183,7 +184,8 @@ impl GitCometView {
                             window_height,
                             sidebar_width,
                             details_width,
-                            sidebar_collapsed: Some(this.sidebar_collapsed),
+                            sidebar_collapsed: Some(this.persisted_sidebar_collapsed()),
+                            details_collapsed: Some(this.persisted_details_collapsed()),
                             repo_sidebar_collapsed_items: None,
                             repo_sidebar_pinned_branches: None,
                             theme_mode: Some(this.theme_mode.key().to_string()),
@@ -321,11 +323,10 @@ impl GitCometView {
         let main_min = self.main_min_width();
         let sidebar_min = self.sidebar_min_width();
         let details_min = self.details_min_width();
-        let collapsed_w = self.pane_collapsed_width();
+        let sidebar_collapsed_w = self.sidebar_collapsed_target_width();
 
         if !self.sidebar_collapsed {
-            let details_w =
-                self.pane_footprint(self.details_collapsed, self.details_width.max(details_min));
+            let details_w = self.details_footprint(self.details_width.max(details_min));
             let max_sidebar = (total_w - details_w - main_min - handle_w).max(sidebar_min);
             self.set_sidebar_width_from_pixels(
                 self.sidebar_width.max(sidebar_min).min(max_sidebar),
@@ -335,8 +336,7 @@ impl GitCometView {
         }
 
         if !self.details_collapsed {
-            let sidebar_w =
-                self.pane_footprint(self.sidebar_collapsed, self.sidebar_width.max(sidebar_min));
+            let sidebar_w = self.sidebar_footprint(self.sidebar_width.max(sidebar_min));
             let max_details = (total_w - sidebar_w - main_min - handle_w).max(details_min);
             self.set_details_width_from_pixels(
                 self.details_width.max(details_min).min(max_details),
@@ -346,7 +346,7 @@ impl GitCometView {
         }
 
         let sidebar_target = if self.sidebar_collapsed {
-            collapsed_w
+            sidebar_collapsed_w
         } else {
             self.sidebar_width
         };

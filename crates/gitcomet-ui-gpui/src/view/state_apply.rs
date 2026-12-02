@@ -740,15 +740,27 @@ impl GitCometView {
         });
         match (self.sidebar_collapsed_before_merge_view, merge_view_active) {
             (None, true) => {
-                self.sidebar_collapsed_before_merge_view = Some(self.sidebar_collapsed);
-                self.set_sidebar_collapsed(true, cx);
+                let base_collapsed = self
+                    .sidebar_collapsed_before_view_policy
+                    .unwrap_or(self.sidebar_collapsed);
+                self.sidebar_collapsed_before_merge_view = Some(base_collapsed);
+                if let Some(saved) = self.sidebar_collapsed_before_view_policy.as_mut() {
+                    *saved = true;
+                } else {
+                    self.set_sidebar_collapsed_ephemeral(true, cx);
+                }
             }
             (Some(collapsed_before_merge_view), false) => {
                 self.sidebar_collapsed_before_merge_view = None;
-                self.set_sidebar_collapsed(collapsed_before_merge_view, cx);
+                if let Some(saved) = self.sidebar_collapsed_before_view_policy.as_mut() {
+                    *saved = collapsed_before_merge_view;
+                } else {
+                    self.set_sidebar_collapsed_ephemeral(collapsed_before_merge_view, cx);
+                }
             }
             _ => {}
         }
+        self.sync_view_panel_policies(cx);
         self.apply_pending_handoff(cx);
         self.sync_terminal_sessions_with_state(cx);
         self.sync_reflog_panels_with_state();

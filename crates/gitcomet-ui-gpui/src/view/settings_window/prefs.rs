@@ -19,6 +19,7 @@ impl SettingsWindowView {
             sidebar_width: None,
             details_width: None,
             sidebar_collapsed: None,
+            details_collapsed: None,
             repo_sidebar_collapsed_items: None,
             repo_sidebar_pinned_branches: None,
             theme_mode: Some(self.theme_mode.key().to_string()),

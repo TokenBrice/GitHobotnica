@@ -91,6 +91,18 @@ impl Extension for Panels {
                 PanelTabDescriptor::new("Files", view("panels_inspect_files"))
                     .with_icon("icons/file.svg")
                     .with_view(ViewTarget::Extension(id("inspect"))),
+            )
+            // A wide workspace view that hides both surrounding panels to 0px
+            // by default while letting the user manually reopen either one.
+            .repository_view(
+                "cockpit",
+                RepositoryViewDescriptor::new(
+                    "Cockpit",
+                    "icons/history.svg",
+                    view("panels_cockpit"),
+                )
+                .with_panel_content(PanelArea::Sidebar, PanelContentPolicy::CollapsedByDefault)
+                .with_panel_content(PanelArea::Details, PanelContentPolicy::CollapsedByDefault),
             );
     }
 }
@@ -402,4 +414,114 @@ fn panel_policy_applies_to_both_areas_and_restores_host_tabs(cx: &mut gpui::Test
     assert!(shows(cx, "details_tab_details"));
     assert!(shows(cx, "sidebar_tab_branches"));
     assert!(shows(cx, "sidebar_tab_files"));
+}
+
+/// A view with `PanelContentPolicy::CollapsedByDefault` hides both surrounding
+/// panels completely (0px) when active, preserves manual toggles on the view,
+/// and restores History's open or rail-collapsed states when leaving.
+#[gpui::test]
+fn collapsed_by_default_view_hides_panels_to_zero_and_restores_on_history(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = open_view(cx);
+    assert!(cx.update(|_window, app| {
+        let view = view.read(app);
+        !view.sidebar_collapsed
+            && !view.details_collapsed
+            && view.sidebar_render_width > px(0.0)
+            && view.details_render_width > px(0.0)
+    }));
+
+    // Enter Cockpit (repository_view_2): both panes auto-hide to 0px without
+    // clobbering persisted History layout preferences.
+    click(cx, "repository_view_2");
+    assert!(shows(cx, "panels_cockpit"));
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(view.sidebar_collapsed, "sidebar should auto-collapse");
+        assert!(view.details_collapsed, "details should auto-collapse");
+        assert_eq!(
+            view.sidebar_render_width,
+            px(0.0),
+            "sidebar should hide completely to 0px on CollapsedByDefault views"
+        );
+        assert_eq!(view.details_render_width, px(0.0));
+        assert!(
+            !view.persisted_sidebar_collapsed() && !view.persisted_details_collapsed(),
+            "temporary view policy must not overwrite History persisted state"
+        );
+    });
+
+    // Manual toggle still works while on Cockpit, and hiding again returns to 0px.
+    cx.update(|_window, app| {
+        view.update(app, |this, cx| {
+            this.set_sidebar_collapsed(false, cx);
+            this.set_details_collapsed(false, cx);
+        });
+    });
+    test_support::redraw(cx);
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(!view.sidebar_collapsed && view.sidebar_render_width > px(0.0));
+        assert!(!view.details_collapsed && view.details_render_width > px(0.0));
+    });
+    cx.update(|_window, app| {
+        view.update(app, |this, cx| {
+            this.set_sidebar_collapsed(true, cx);
+            this.set_details_collapsed(true, cx);
+        });
+    });
+    test_support::redraw(cx);
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert_eq!(view.sidebar_render_width, px(0.0));
+        assert_eq!(view.details_render_width, px(0.0));
+    });
+
+    // Returning to History restores both panels open.
+    click(cx, "repository_view_history");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(!view.sidebar_collapsed && view.sidebar_render_width > px(0.0));
+        assert!(!view.details_collapsed && view.details_render_width > px(0.0));
+    });
+
+    // When History itself had Sidebar collapsed to its icon rail and Details collapsed,
+    // entering Cockpit hides the rail to 0px, and returning to History restores the rail.
+    cx.update(|_window, app| {
+        view.update(app, |this, cx| {
+            this.set_sidebar_collapsed(true, cx);
+            this.set_details_collapsed(true, cx);
+        });
+    });
+    test_support::redraw(cx);
+    let history_rail_width = cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(view.sidebar_render_width > px(0.0));
+        assert_eq!(view.details_render_width, px(0.0));
+        assert!(view.persisted_sidebar_collapsed() && view.persisted_details_collapsed());
+        view.sidebar_render_width
+    });
+
+    click(cx, "repository_view_2");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(view.sidebar_collapsed);
+        assert_eq!(
+            view.sidebar_render_width,
+            px(0.0),
+            "entering Cockpit must shrink History's collapsed icon rail to 0px"
+        );
+    });
+
+    click(cx, "repository_view_history");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(view.sidebar_collapsed && view.details_collapsed);
+        assert_eq!(
+            view.sidebar_render_width, history_rail_width,
+            "returning to History must restore the collapsed icon rail width"
+        );
+        assert_eq!(view.details_render_width, px(0.0));
+    });
 }

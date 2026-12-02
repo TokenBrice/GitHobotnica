@@ -504,6 +504,12 @@ impl GitCometView {
         Some(build(context, window, cx))
     }
 
+    pub(super) fn active_panel_collapsed_by_default(&self, area: PanelArea) -> bool {
+        self.active_repo().is_some_and(|repo| {
+            self.panel_content_policy(repo, area) == PanelContentPolicy::CollapsedByDefault
+        })
+    }
+
     fn panel_content_policy(&self, repo: &RepoState, area: PanelArea) -> PanelContentPolicy {
         self.repository_views
             .as_ref()
@@ -812,6 +818,7 @@ impl GitCometView {
         }
         if matches!(area, RoutedArea::Main) {
             self.follow_view(&repo, window, cx);
+            self.sync_view_panel_policies(cx);
             // The old view may have hidden the field that held focus. Give
             // it to the newly selected view even before its first frame.
             self.focus_main_view(&repo, window, cx);
