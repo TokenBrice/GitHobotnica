@@ -16,6 +16,7 @@ impl Render for SettingsWindowView {
             }
         }
         self.motion_mode = crate::motion::motion_mode(cx);
+        self.smooth_wheel_scrolling = crate::smooth_scroll::smooth_wheel_scrolling_enabled(cx);
         self.theme = self.theme.with_appearance(metrics);
         let theme = self.theme;
         crate::theme::set_window_theme(cx, window.window_handle().window_id(), theme);
@@ -568,6 +569,20 @@ impl SettingsWindowView {
             }
         });
 
+        let scroll_content = crate::smooth_scroll::SmoothScrollElement::new(
+            "settings_window_smooth_scroll",
+            crate::smooth_scroll::SmoothScrollAxis::Vertical,
+            self.settings_window_scroll.clone(),
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(search_results_panel)
+                .children(active_card),
+        );
+
         let scroll_surface = restrict_scroll_to_vertical_axis(
             div()
                 .id("settings_window_scroll")
@@ -579,12 +594,8 @@ impl SettingsWindowView {
                 .overflow_y_scroll()
                 .track_scroll(&self.settings_window_scroll),
         )
-        .flex()
-        .flex_col()
-        .gap_3()
         .p_3()
-        .children(search_results_panel)
-        .children(active_card);
+        .child(scroll_content);
 
         let content_pane = div()
             .id("settings_window_content_pane")

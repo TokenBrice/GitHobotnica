@@ -1,3 +1,4 @@
+use crate::smooth_scroll::{SmoothScrollController, SmoothScrollElement};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
@@ -14,6 +15,7 @@ const SCROLL_EPSILON: Pixels = px(0.5);
 #[derive(Clone, Debug)]
 pub struct TabBarScroll {
     handle: ScrollHandle,
+    smooth: SmoothScrollController,
 }
 
 impl Default for TabBarScroll {
@@ -108,12 +110,14 @@ impl TabBarScroll {
     pub fn new() -> Self {
         Self {
             handle: ScrollHandle::new(),
+            smooth: SmoothScrollController::horizontal(),
         }
     }
 
     /// Scroll the strip so the tab at `ix` is fully visible. Applied during the
     /// next prepaint, when the tab bounds for this frame are known.
     pub fn scroll_to_tab(&self, ix: usize) {
+        self.smooth.cancel();
         self.handle.scroll_to_item(ix);
     }
 
@@ -182,6 +186,7 @@ impl TabBarScroll {
     /// Scrolls by `delta` (positive moves the tabs left, revealing later ones).
     /// Returns whether the offset actually moved.
     pub fn scroll_by(&self, delta: Pixels) -> bool {
+        self.smooth.cancel();
         let offset = self.offset();
         let x = (offset.x - delta).clamp(-self.max_scroll(), px(0.0));
         if x == offset.x {
@@ -257,6 +262,17 @@ impl TabBar {
                 this.track_scroll(&scroll.handle)
             })
             .children(tabs);
+
+        let tabs: AnyElement = match scroll.as_ref() {
+            Some(scroll) => SmoothScrollElement::wrap_with_controller(
+                (id.clone(), "smooth_scroll"),
+                scroll.handle.clone(),
+                scroll.smooth.clone(),
+                tabs,
+            )
+            .into_any_element(),
+            None => tabs.into_any_element(),
+        };
 
         let viewport = div()
             .relative()

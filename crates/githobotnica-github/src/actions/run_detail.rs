@@ -1420,6 +1420,86 @@ impl RunDetailView {
                         .window
                         .toast(NotificationKind::Success, notice, Vec::new(), cx);
             }
+            JobLogEvent::LineContextMenu {
+                anchor,
+                job_name,
+                line_number,
+                line_text,
+                step_name,
+                step_range,
+            } => {
+                let window = self.context.window.clone();
+                let copy_line_text = line_text.clone();
+                let mut items = vec![HostedMenuItem::action(HostedAction::new(
+                    "Copy line",
+                    move |cx| {
+                        gitcomet_ui_kit::clipboard::write_text(
+                            cx,
+                            copy_line_text.clone(),
+                            gitcomet_ui_kit::clipboard::CopySource::Extension,
+                        );
+                        let _ = window.toast(
+                            NotificationKind::Success,
+                            format!("Copied line {line_number}"),
+                            Vec::new(),
+                            cx,
+                        );
+                    },
+                ))];
+                if let (Some(step_name), Some(step_range)) = (step_name.clone(), step_range) {
+                    let log_view = self.log_view.downgrade();
+                    let window = self.context.window.clone();
+                    items.push(HostedMenuItem::action(HostedAction::new(
+                        "Copy step log",
+                        move |cx| {
+                            let Some(step_text) = log_view
+                                .read_with(cx, |view, _| view.line_range_text(step_range.clone()))
+                                .ok()
+                                .flatten()
+                            else {
+                                return;
+                            };
+                            gitcomet_ui_kit::clipboard::write_text(
+                                cx,
+                                step_text,
+                                gitcomet_ui_kit::clipboard::CopySource::Extension,
+                            );
+                            let _ = window.toast(
+                                NotificationKind::Success,
+                                format!("Copied log of “{step_name}”"),
+                                Vec::new(),
+                                cx,
+                            );
+                        },
+                    )));
+                }
+                let context = self.context.clone();
+                let branch = self.run.ready().and_then(|run| run.head_branch.clone());
+                let commit_sha = self
+                    .run
+                    .ready()
+                    .map(|run| run.head_sha.clone())
+                    .unwrap_or_default();
+                let title = match &step_name {
+                    Some(step) => format!("CI log: {job_name} · {step} (L{line_number})"),
+                    None => format!("CI log: {job_name} (L{line_number})"),
+                };
+                items.push(HostedMenuItem::Separator);
+                items.push(HostedMenuItem::action(HostedAction::new(
+                    crate::hobotnica::SEND_LABEL,
+                    move |cx| {
+                        crate::hobotnica::send_log_snippet(
+                            &context,
+                            title.clone(),
+                            line_text.clone(),
+                            branch.as_deref(),
+                            &commit_sha,
+                            cx,
+                        );
+                    },
+                )));
+                let _ = self.context.window.open_menu(anchor, items, cx);
+            }
         }
     }
 }
@@ -1463,14 +1543,25 @@ fn layout_config() -> LayoutConfig {
 /// The jobs as the DAG builder matches them to the workflow file.
 fn runtime_jobs(jobs: &[WorkflowJob]) -> Vec<RuntimeJobInput> {
     jobs.iter()
-        .map(|job| RuntimeJobInput {
-            id: job.id,
-            name: job.name.clone(),
-            status: job.status.clone(),
-            conclusion: job.conclusion.clone(),
-            started_at: job.started_at.clone(),
-            completed_at: job.completed_at.clone(),
-            html_url: job.html_url.clone(),
+        .map(|job| {
+            let steps_total = job.steps.len().min(usize::from(u16::MAX)) as u16;
+            let steps_done = job
+                .steps
+                .iter()
+                .filter(|step| step.status.eq_ignore_ascii_case("completed"))
+                .count()
+                .min(usize::from(u16::MAX)) as u16;
+            RuntimeJobInput {
+                id: job.id,
+                name: job.name.clone(),
+                status: job.status.clone(),
+                conclusion: job.conclusion.clone(),
+                started_at: job.started_at.clone(),
+                completed_at: job.completed_at.clone(),
+                html_url: job.html_url.clone(),
+                steps_done,
+                steps_total,
+            }
         })
         .collect()
 }
@@ -2062,7 +2153,7 @@ impl RunDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme = AppTheme::current(cx);
+        let theme = self.context.window.theme(cx);
         let scale = UiScale::current(cx);
         let Some(jobs) = self.jobs.ready() else {
             return Vec::new();
@@ -2370,7 +2461,7 @@ impl Render for RunDetailView {
                 }
             });
         }
-        let theme = AppTheme::current(cx);
+        let theme = self.context.window.theme(cx);
         let scale = UiScale::current(cx);
         let root = div()
             .id("gh-run-detail")
@@ -2560,6 +2651,8 @@ mod tests {
             started_at: Some("2026-11-28T09:02:00Z".into()),
             completed_at: Some("2026-11-28T09:04:00Z".into()),
             html_url: source.html_url.clone(),
+            steps_done: 0,
+            steps_total: 0,
         };
         assert_eq!(input, expected);
     }

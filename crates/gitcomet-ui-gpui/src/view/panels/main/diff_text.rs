@@ -127,6 +127,18 @@ impl DiffRenderer {
                                     gpui::ListHorizontalSizingBehavior::Unconstrained,
                                 )
                             });
+                    let smooth_axis = if self.diff_word_wrap {
+                        crate::smooth_scroll::SmoothScrollAxis::Vertical
+                    } else {
+                        crate::smooth_scroll::SmoothScrollAxis::Both
+                    };
+                    let list = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list_with_controller(
+                        "diff_smooth_scroll",
+                        smooth_axis,
+                        &self.diff_scroll,
+                        self.diff_smooth_scroll.clone(),
+                        list,
+                    );
                     let over =
                         self.render_hosted_over_layer(None, scrollbar_gutter, bottom_gutter, cx);
                     div()
@@ -221,6 +233,43 @@ impl DiffRenderer {
                         list.with_horizontal_sizing_behavior(
                             gpui::ListHorizontalSizingBehavior::Unconstrained,
                         )
+                    });
+                    let smooth_axis = if self.diff_word_wrap {
+                        crate::smooth_scroll::SmoothScrollAxis::Vertical
+                    } else {
+                        crate::smooth_scroll::SmoothScrollAxis::Both
+                    };
+                    let sync_enabled = self.diff_scroll_sync.includes_vertical()
+                        || self.diff_scroll_sync.includes_horizontal();
+                    let left = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list_with_controller(
+                        "diff_split_left_smooth_scroll",
+                        smooth_axis,
+                        &self.diff_scroll,
+                        self.diff_smooth_scroll.clone(),
+                        left,
+                    )
+                    .on_intercept({
+                        let peer = self.diff_split_right_smooth_scroll.clone();
+                        move |_, _, _| {
+                            if sync_enabled {
+                                peer.cancel();
+                            }
+                        }
+                    });
+                    let right = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list_with_controller(
+                        "diff_split_right_smooth_scroll",
+                        smooth_axis,
+                        &self.diff_split_right_scroll,
+                        self.diff_split_right_smooth_scroll.clone(),
+                        right,
+                    )
+                    .on_intercept({
+                        let peer = self.diff_smooth_scroll.clone();
+                        move |_, _, _| {
+                            if sync_enabled {
+                                peer.cancel();
+                            }
+                        }
                     });
                     // Over the columns' rows, short of their scrollbars.
                     let left_over = self.render_hosted_over_layer(

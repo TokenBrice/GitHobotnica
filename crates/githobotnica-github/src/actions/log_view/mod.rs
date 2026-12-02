@@ -2,17 +2,29 @@
 //!
 //! [`JobLogView`] inspects one workflow job: a header with its state, timing,
 //! runner and actions; the check run's annotations; the job's steps, each a
-//! filter over the log; and the log itself. The log is parsed off the main
-//! thread and drawn as a virtualized list, so a 100,000-line log scrolls at
-//! display rate, and search runs off the main thread over the lines in scope
-//! whatever is folded. With the view focused, Up/Down or k/j scroll a row,
-//! Page Up/Down a screen, Home/g and End/G to either end, and `/` searches.
+//! filter over the log; and the log itself. The log is parsed and wrapped off
+//! the main thread and drawn as a virtualized list, so a 100,000-line log
+//! scrolls at display rate, and search runs off the main thread over the lines
+//! in scope whatever is folded. With the view focused, Up/Down or k/j scroll a
+//! row, Page Up/Down a screen, Home/g and End/G to either end, `/` searches,
+//! and Alt+Up/Down steps between errors.
 
-use super::api::{JobAnnotation, JobLogResult, WorkflowJob, WorkflowStep};
-use super::logs::{
-    AnsiColor, AnsiStyle, LogAnnotationKind, ParsedJobLog, ParsedLogLine, StepWindow, StyledSpan,
+mod rows;
+mod search;
+
+use self::rows::{
+    CachedRow, Level, LogInk, LogRow, RowMetrics, annotation_label, annotation_row, banner,
+    capped_list, cells, chip, lines_text, panel, panel_header, quick_copy_right_inset,
+    widest_cells,
 };
-use super::style::{self, ActionState, FlowPalette};
+use self::search::{
+    LogKey, Matcher, Reveal, VisualRow, WrappedRows, build_scrollbar_markers, build_wrap_rows,
+    first_match_from, log_key, page_rows, scrolled, step_match, visual_row_for_line,
+    wrap_bucket_cols,
+};
+use super::api::{JobAnnotation, JobLogResult, WorkflowJob, WorkflowStep};
+use super::logs::{ParsedJobLog, StepWindow};
+use super::style::{self, ActionState, window_theme};
 use crate::search_list::Step;
 use crate::ui::{self, Load};
 use crate::util::parse_timestamp;
@@ -20,65 +32,62 @@ use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::clipboard::{self, CopySource};
 use gitcomet_ui_kit::components::{
-    Button, ButtonSlot, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle, TextInput,
-    TextInputOptions, control_height,
+    Button, ButtonSlot, ButtonStyle, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle,
+    TextInput, TextInputOptions,
 };
+use gitcomet_ui_kit::font_preferences::tabular_numerals_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, FontStyle, FontWeight,
-    HighlightStyle, Hsla, KeyDownEvent, Keystroke, ListHorizontalSizingBehavior, MouseButton,
-    Pixels, Rgba, ScrollHandle, ScrollStrategy, SharedString, Stateful, StyledText, Subscription,
-    Task, UnderlineStyle, UniformListScrollHandle, Window, div, point, px, uniform_list,
+    AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent,
+    ListHorizontalSizingBehavior, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window, div, point, px,
+    uniform_list,
 };
-use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, composite_over, readable_on, with_alpha};
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
+use gitcomet_ui_kit::theme::{AppTheme, with_alpha};
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis};
+use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, ScrollbarMarker};
 use lru::LruCache;
-use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ICON_CHEVRON_RIGHT: &str = "icons/chevron_right.svg";
-const ICON_CHEVRON_DOWN: &str = "icons/chevron_down.svg";
+pub(super) const ICON_CHEVRON_RIGHT: &str = "icons/chevron_right.svg";
+pub(super) const ICON_CHEVRON_DOWN: &str = "icons/chevron_down.svg";
 const ICON_RERUN: &str = "icons/refresh.svg";
 const ICON_EXTERNAL: &str = "icons/open_external.svg";
-const ICON_COPY: &str = "icons/copy.svg";
+pub(super) const ICON_COPY: &str = "icons/copy.svg";
 const ICON_PREV: &str = "icons/arrow_up.svg";
 const ICON_NEXT: &str = "icons/arrow_down.svg";
 const ICON_CLEAR: &str = "icons/generic_close.svg";
-const ICON_ERROR: &str = "icons/circle_alert.svg";
-const ICON_WARNING: &str = "icons/warning.svg";
+pub(super) const ICON_ERROR: &str = "icons/circle_alert.svg";
+pub(super) const ICON_WARNING: &str = "icons/warning.svg";
 const ICON_CLOCK: &str = "icons/history.svg";
 const ICON_GROUPS: &str = "icons/list_tree.svg";
 const ICON_RUNNER: &str = "icons/terminal.svg";
+const ICON_WRAP: &str = "icons/squash_arrow.svg";
 
 /// Bytes of a line that are drawn. The rest is still searched and copied, but
 /// never shaped, so a minified megabyte on one line cannot stall a frame.
-const MAX_DRAWN_BYTES: usize = 3_000;
+pub(super) const MAX_DRAWN_BYTES: usize = 3_000;
 /// Rows the steps and annotations panels show before they scroll, half a
-/// row more showing that they do. Kept compact (about 170 and 150 design
-/// pixels) so the log keeps the height; a short window shrinks them first.
+/// row more showing that they do.
 const STEPS_MAX_ROWS: f32 = 6.5;
 const ANNOTATIONS_MAX_ROWS: f32 = 3.5;
 /// Panel row heights in design pixels.
 const STEP_ROW_HEIGHT: f32 = 26.0;
-const ANNOTATION_ROW_HEIGHT: f32 = 44.0;
+pub(super) const ANNOTATION_ROW_HEIGHT: f32 = 44.0;
 /// The log pane's least height in design pixels, however much stacks above.
 const LOG_MIN_HEIGHT: f32 = 160.0;
-/// A monospace glyph's advance as a fraction of the font size (Lilex's is
-/// 0.6, so this errs wide); line-number and timestamp columns and the
-/// horizontal scroll width are sized from it.
-const MONO_ADVANCE: f32 = 0.62;
-/// Distinct ANSI colours kept lifted before the cache starts over.
-const MAX_CACHED_COLORS: usize = 4_096;
+/// A monospace glyph's advance as a fraction of the font size.
+pub(super) const MONO_ADVANCE: f32 = 0.62;
 /// Styled rows kept for repaints: several screens of the tallest window.
 const CACHED_ROWS: NonZeroUsize = NonZeroUsize::new(1_024).unwrap();
-/// Rows Page Up/Down move before the log has been laid out once.
-const PAGE_ROWS: isize = 20;
+/// Default column bucket before the log pane has been measured once.
+const DEFAULT_WRAP_COLS: u16 = 96;
 
 /// What [`JobLogView`] asks its host to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +98,15 @@ pub enum JobLogEvent {
     OpenUrl(String),
     /// The log went to the clipboard; worth a toast.
     CopyNotice(SharedString),
+    /// Open a context menu for a log line (Copy line, Copy step log, Send to Hobotnica).
+    LineContextMenu {
+        anchor: Point<Pixels>,
+        job_name: String,
+        line_number: usize,
+        line_text: String,
+        step_name: Option<String>,
+        step_range: Option<Range<usize>>,
+    },
 }
 
 /// A job's log as the view holds it.
@@ -105,7 +123,7 @@ enum LogState {
     },
     Ready {
         text: Arc<String>,
-        /// Shared with searches running off the main thread.
+        /// Shared with searches and line wrapping running off the main thread.
         log: Arc<ParsedLog>,
         truncated: bool,
     },
@@ -152,275 +170,6 @@ impl ParsedLog {
     }
 }
 
-/// Monospace cells `text` takes: two for East Asian wide characters and
-/// emoji, four for a tab, one for the rest. Erring wide only adds scroll
-/// room; erring narrow would cut the widest row's end off.
-fn cells(text: &str) -> usize {
-    if text.is_ascii() && !text.contains('\t') {
-        return text.len();
-    }
-    text.chars()
-        .map(|c| match c as u32 {
-            0x09 => 4,
-            0x1100..=0x115F
-            | 0x2600..=0x27BF
-            | 0x2E80..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE30..=0xFE4F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD => 2,
-            _ => 1,
-        })
-        .sum()
-}
-
-/// A case-insensitive search query. An ASCII query compares bytes, ignoring
-/// ASCII case; any other folds both sides to Unicode lowercase a character
-/// at a time, so "échec" finds "Échec" and the spans drawn are exactly the
-/// hits counted.
-#[derive(Debug, PartialEq, Eq)]
-struct Matcher {
-    /// The query, folded unless `ascii`.
-    needle: String,
-    ascii: bool,
-}
-
-impl Matcher {
-    fn new(query: &str) -> Option<Self> {
-        if query.is_empty() {
-            return None;
-        }
-        let ascii = query.is_ascii();
-        let needle = if ascii {
-            query.to_owned()
-        } else {
-            fold_case(query)
-        };
-        Some(Self { needle, ascii })
-    }
-
-    /// The lines of `scope` holding a match, ascending.
-    fn find(&self, log: &ParsedJobLog, scope: &[usize]) -> Vec<usize> {
-        let mut folded = String::new();
-        scope
-            .iter()
-            .copied()
-            .filter(|&index| {
-                log.lines
-                    .get(index)
-                    .is_some_and(|line| self.is_match(&line.plain, &mut folded))
-            })
-            .collect()
-    }
-
-    /// Whether `haystack` holds a match; `scratch` is reused across lines.
-    fn is_match(&self, haystack: &str, scratch: &mut String) -> bool {
-        if self.ascii {
-            return find_ascii(haystack.as_bytes(), self.needle.as_bytes(), 0).is_some();
-        }
-        // ASCII folds to ASCII, which never holds a non-ASCII needle.
-        if haystack.is_ascii() && !self.needle.is_ascii() {
-            return false;
-        }
-        scratch.clear();
-        scratch.extend(haystack.chars().flat_map(fold_char));
-        scratch.contains(self.needle.as_str())
-    }
-
-    /// Byte ranges of `haystack` that match, left to right and disjoint, on
-    /// character boundaries of `haystack` itself.
-    fn ranges(&self, haystack: &str) -> Vec<Range<usize>> {
-        if self.ascii {
-            let (bytes, needle) = (haystack.as_bytes(), self.needle.as_bytes());
-            let mut ranges = Vec::new();
-            let mut from = 0;
-            while let Some(start) = find_ascii(bytes, needle, from) {
-                ranges.push(start..start + needle.len());
-                from = start + needle.len();
-            }
-            return ranges;
-        }
-        if haystack.is_ascii() && !self.needle.is_ascii() {
-            return Vec::new();
-        }
-        // Where each character's fold starts in `folded`, with the bytes it
-        // came from: a match maps back to the characters it touches.
-        let mut folded = String::with_capacity(haystack.len());
-        let mut marks: Vec<(usize, Range<usize>)> = Vec::with_capacity(haystack.len());
-        for (start, ch) in haystack.char_indices() {
-            marks.push((folded.len(), start..start + ch.len_utf8()));
-            folded.extend(fold_char(ch));
-        }
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        for (at, found) in folded.match_indices(self.needle.as_str()) {
-            let first = marks.partition_point(|(mark, _)| *mark <= at) - 1;
-            let last = marks.partition_point(|(mark, _)| *mark < at + found.len()) - 1;
-            let range = marks[first].1.start..marks[last].1.end;
-            // Two matches inside one character's longer fold share it.
-            match ranges.last_mut() {
-                Some(previous) if range.start < previous.end => {
-                    previous.end = previous.end.max(range.end);
-                }
-                _ => ranges.push(range),
-            }
-        }
-        ranges
-    }
-}
-
-/// `text` folded for search, a character at a time, the same on both sides
-/// (`str::to_lowercase` would fold a word-final capital sigma apart).
-fn fold_case(text: &str) -> String {
-    text.chars().flat_map(fold_char).collect()
-}
-
-/// A character in Unicode lowercase, with final sigma as plain sigma, as
-/// Unicode case folding has it.
-fn fold_char(ch: char) -> impl Iterator<Item = char> {
-    ch.to_lowercase()
-        .map(|ch| if ch == '\u{3c2}' { '\u{3c3}' } else { ch })
-}
-
-/// What a search shows once its matches arrive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reveal {
-    /// Leave the view where it is.
-    Nothing,
-    /// Scroll to the current match.
-    Match,
-    /// Scroll to the current match, or with none to the failure.
-    MatchOrFailure,
-}
-
-/// A drawn row's text and styling, kept so repaints restyle nothing.
-struct CachedRow {
-    text: SharedString,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
-    number: SharedString,
-    timestamp: Option<SharedString>,
-    elided: Option<SharedString>,
-    /// Styled as the current match.
-    active: bool,
-}
-
-impl CachedRow {
-    fn new(
-        line: &ParsedLogLine,
-        matcher: Option<&Matcher>,
-        active: bool,
-        ink: &mut LogInk,
-    ) -> Self {
-        let drawn = line.plain.floor_char_boundary(MAX_DRAWN_BYTES);
-        let text = &line.plain[..drawn];
-        let ranges = matcher
-            .map(|matcher| matcher.ranges(text))
-            .unwrap_or_default();
-        let base = ink.line_color(line.annotation);
-        let match_style = ink.match_style(active);
-        let highlights = line_highlights(
-            &line.spans,
-            drawn,
-            &ranges,
-            |style| ink.highlight(style, base),
-            match_style,
-        );
-        let elided = line.plain.len() - drawn;
-        Self {
-            text: text.to_owned().into(),
-            highlights,
-            number: (line.index + 1).to_string().into(),
-            timestamp: line.timestamp.clone().map(SharedString::from),
-            elided: (elided > 0).then(|| format!("… {elided} more bytes").into()),
-            active,
-        }
-    }
-}
-
-/// What a key pressed on the log (not in a field) asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LogKey {
-    Scroll(Step),
-    Search,
-}
-
-/// The log's keys: Up/k, Down/j, Page Up/Down, Home/g, End/G and `/`.
-fn log_key(keystroke: &Keystroke) -> Option<LogKey> {
-    let modifiers = keystroke.modifiers;
-    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
-        return None;
-    }
-    let typed = keystroke.key_char.as_deref();
-    // Some layouts type `/` with Shift.
-    if keystroke.key == "/" || typed == Some("/") {
-        return Some(LogKey::Search);
-    }
-    if typed == Some("G") || (modifiers.shift && keystroke.key == "g") {
-        return Some(LogKey::Scroll(Step::Last));
-    }
-    if modifiers.shift {
-        return None;
-    }
-    Some(LogKey::Scroll(match keystroke.key.as_str() {
-        "up" | "k" => Step::By(-1),
-        "down" | "j" => Step::By(1),
-        "pageup" => Step::Page(-1),
-        "pagedown" => Step::Page(1),
-        "home" | "g" => Step::First,
-        "end" => Step::Last,
-        _ => return None,
-    }))
-}
-
-/// Rows a page moves: a screenful less one kept for context.
-fn page_rows(viewport: Pixels, row: Pixels) -> isize {
-    if viewport <= px(0.0) || row <= px(0.0) {
-        return PAGE_ROWS;
-    }
-    ((viewport / row).floor() as isize - 1).max(1)
-}
-
-/// The vertical scroll offset `by` further down from `offset`, within the
-/// `max` a list scrolls (offsets run negative as a list scrolls down).
-fn scrolled(offset: Pixels, by: Pixels, max: Pixels) -> Pixels {
-    (offset - by).clamp(-max.max(px(0.0)), px(0.0))
-}
-
-/// How bad an annotation is, worst first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Level {
-    Failure,
-    Warning,
-    Notice,
-}
-
-impl Level {
-    fn of(annotation: &JobAnnotation) -> Self {
-        let level = annotation.annotation_level.trim();
-        if level.eq_ignore_ascii_case("failure") {
-            Self::Failure
-        } else if level.eq_ignore_ascii_case("warning") {
-            Self::Warning
-        } else {
-            Self::Notice
-        }
-    }
-
-    fn look(self, theme: AppTheme, palette: &FlowPalette) -> (&'static str, Rgba, &'static str) {
-        match self {
-            Self::Failure => (ICON_ERROR, palette.log_error_border, "Error"),
-            Self::Warning => (ICON_WARNING, palette.log_warning_border, "Warning"),
-            Self::Notice => (
-                ui::ICON_COMMENT,
-                theme.colors.status.info.foreground,
-                "Notice",
-            ),
-        }
-    }
-}
-
 /// Inspects one workflow job: its steps, annotations and log.
 pub struct JobLogView {
     job: Option<WorkflowJob>,
@@ -429,6 +178,7 @@ pub struct JobLogView {
     logs: LogState,
     annotations: Vec<JobAnnotation>,
     annotations_open: bool,
+    annotations_user_toggled: bool,
     steps_open: bool,
     /// Folded `##[group]`s; every group starts folded, as on GitHub.
     collapsed: HashSet<usize>,
@@ -436,29 +186,35 @@ pub struct JobLogView {
     step_filter: Option<u64>,
     problems_only: bool,
     timestamps: bool,
+    /// Soft line-wrap mode backed by off-thread visual row pre-wrapping.
+    wrap: bool,
+    wrap_cols: u16,
+    wrapped: Option<Arc<WrappedRows>>,
+    wrap_generation: u64,
+    _wrap: Option<Task<()>>,
+    /// Scroll target deferred until an in-flight off-thread line-wrap rebuild lands.
+    pending_scroll: Option<(usize, ScrollStrategy)>,
+    /// Cached scrollbar markers, recomputed only when visible/wrapped/matches change.
+    scrollbar_markers: Vec<ScrollbarMarker>,
+    /// Clicked / highlighted logical line index.
+    selected_line: Option<usize>,
+    /// Active error cursor for Prev / Next Error navigation.
+    active_error: Option<usize>,
     /// The lines a step and the problem filter keep, folded or not: what
-    /// search looks through and what Copy copies. Rebuilt only when the
-    /// log, the step or the filter changes, never per keystroke.
+    /// search looks through and what Copy copies.
     scope: Arc<Vec<usize>>,
     /// Line indices of the rows drawn, ascending.
     visible: Vec<usize>,
-    /// Monospace cells of the widest row drawn, which sizes horizontal
-    /// scrolling without that row being laid out to measure it.
+    /// Monospace cells of the widest row drawn.
     widest_cells: u16,
     search: Entity<TextInput>,
     query: String,
-    /// What `matches` were found with. Rows highlight with it, so they
-    /// agree with the counter while a newer search is still running.
     matcher: Option<Arc<Matcher>>,
-    /// Line indices in scope that match, ascending; folding never hides a
-    /// match, it unfolds when the match becomes current.
     matches: Vec<usize>,
     active_match: Option<usize>,
     search_generation: u64,
     _search: Option<Task<()>>,
-    /// Drawn rows' text and highlights by line index, so a repaint (a
-    /// spinner ticks at 30 fps) styles no row again. Cleared when the log,
-    /// the matches or the theme change.
+    /// Drawn logical lines' text and highlights by line index.
     rows: LruCache<usize, CachedRow>,
     scroll: UniformListScrollHandle,
     steps_scroll: ScrollHandle,
@@ -467,7 +223,6 @@ pub struct JobLogView {
     ink: Option<LogInk>,
     parse_generation: u64,
     _parse: Option<Task<()>>,
-    /// Out of sight: live durations stop ticking.
     suspended: bool,
     ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -490,8 +245,6 @@ impl JobLogView {
         let observe = cx.observe_in(&search, window, |this, _, window, cx| {
             this.search_event(window, cx);
         });
-        // A single-line field ignores Shift+Enter; take it before key
-        // bindings do, as the field itself takes Ctrl+Enter.
         let view = cx.weak_entity();
         let field = search.read(cx).focus_handle();
         let shift_enter = cx.intercept_keystrokes(move |event, window, cx| {
@@ -512,13 +265,23 @@ impl JobLogView {
             rerunning: false,
             logs: LogState::Idle,
             annotations: Vec::new(),
-            annotations_open: true,
+            annotations_open: false,
+            annotations_user_toggled: false,
             steps_open: true,
             collapsed: HashSet::new(),
             groups_folded_once: false,
             step_filter: None,
             problems_only: false,
             timestamps: false,
+            wrap: false,
+            wrap_cols: DEFAULT_WRAP_COLS,
+            wrapped: None,
+            wrap_generation: 0,
+            _wrap: None,
+            pending_scroll: None,
+            scrollbar_markers: Vec::new(),
+            selected_line: None,
+            active_error: None,
             scope: Arc::default(),
             visible: Vec::new(),
             widest_cells: 0,
@@ -543,9 +306,6 @@ impl JobLogView {
         }
     }
 
-    /// Shows `job`. Another job starts afresh (logs and annotations follow
-    /// with their own setters); the same job keeps its filters, search and
-    /// folds while its steps update.
     pub fn set_job(&mut self, job: WorkflowJob, rerunning: bool, cx: &mut Context<Self>) {
         let same = self.job.as_ref().is_some_and(|shown| shown.id == job.id);
         if !same {
@@ -556,8 +316,6 @@ impl JobLogView {
         self.windows = windows;
         self.rerunning = rerunning;
         self.job = Some(job);
-        // Step times place lines in steps, so a log parsed under other times
-        // is parsed again.
         if retimed && let Some((text, truncated)) = self.logs.text() {
             self.parse(text, truncated, cx);
         }
@@ -572,8 +330,6 @@ impl JobLogView {
         }
     }
 
-    /// The job's log. A reload keeps the log on screen until the new one is
-    /// ready, and the same text again changes nothing.
     pub fn set_logs(&mut self, logs: Load<JobLogResult>, cx: &mut Context<Self>) {
         match logs {
             Load::Idle => self.set_log_state(LogState::Idle),
@@ -603,9 +359,13 @@ impl JobLogView {
         cx.notify();
     }
 
-    /// The check run's annotations, shown worst first.
+    /// The check run's annotations, shown worst first. Auto-collapses when
+    /// there are no failure annotations unless the user manually toggled it.
     pub fn set_annotations(&mut self, mut annotations: Vec<JobAnnotation>, cx: &mut Context<Self>) {
         annotations.sort_by_key(Level::of);
+        if !self.annotations_user_toggled {
+            self.annotations_open = annotations.iter().any(|a| Level::of(a) == Level::Failure);
+        }
         self.annotations = annotations;
         cx.notify();
     }
@@ -614,8 +374,6 @@ impl JobLogView {
         self.job.as_ref().map(|job| job.id)
     }
 
-    /// Stops the live duration ticker while the view is out of sight; back
-    /// in sight, a running job's times tick again straight away.
     pub fn set_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
         self.suspended = suspended;
         if suspended {
@@ -631,18 +389,23 @@ impl JobLogView {
     fn reset(&mut self) {
         self.set_log_state(LogState::Idle);
         self.annotations.clear();
+        self.annotations_open = false;
+        self.annotations_user_toggled = false;
         self.collapsed.clear();
         self.groups_folded_once = false;
         self.step_filter = None;
         self.problems_only = false;
+        self.selected_line = None;
+        self.active_error = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn set_log_state(&mut self, state: LogState) {
-        // A parse or search still running belongs to the log being replaced.
         self.parse_generation += 1;
         self._parse = None;
         self.cancel_search();
+        self.cancel_wrap();
+        self.pending_scroll = None;
         self.logs = state;
         self.scope = Arc::default();
         self.visible.clear();
@@ -650,7 +413,10 @@ impl JobLogView {
         self.matcher = None;
         self.matches.clear();
         self.active_match = None;
+        self.active_error = None;
+        self.selected_line = None;
         self.rows.clear();
+        self.scrollbar_markers.clear();
     }
 
     fn parse(&mut self, text: Arc<String>, truncated: bool, cx: &mut Context<Self>) {
@@ -697,8 +463,7 @@ impl JobLogView {
         };
         self.rows.clear();
         self.rescope_lines();
-        self.recompute_visible();
-        // A failed job opens where it failed, unless a search takes the view.
+        self.recompute_visible(cx);
         let reveal = if first {
             Reveal::MatchOrFailure
         } else {
@@ -714,8 +479,6 @@ impl JobLogView {
             .map(|job| ActionState::from_api(&job.status, job.conclusion.as_deref()))
     }
 
-    /// Ticks once a second while the job runs in sight, so elapsed times
-    /// stay live.
     fn sync_ticker(&mut self, cx: &mut Context<Self>) {
         if self.suspended || !self.job_state().is_some_and(ActionState::is_active) {
             self.ticker = None;
@@ -733,19 +496,133 @@ impl JobLogView {
         }
     }
 
-    fn recompute_visible(&mut self) {
+    fn cancel_wrap(&mut self) {
+        self.wrap_generation += 1;
+        self._wrap = None;
+        self.wrapped = None;
+        self.pending_scroll = None;
+    }
+
+    fn rebuild_scrollbar_markers(&mut self) {
+        let LogState::Ready { log, .. } = &self.logs else {
+            self.scrollbar_markers.clear();
+            return;
+        };
+        let row_count = self.visual_row_count();
+        let wrapped = self.active_wrapped_rows();
+        self.scrollbar_markers = build_scrollbar_markers(
+            row_count,
+            &self.visible,
+            wrapped,
+            &log.log.error_lines,
+            &log.log.warning_lines,
+            &self.matches,
+        );
+    }
+
+    fn recompute_visible(&mut self, cx: &mut Context<Self>) {
         let LogState::Ready { log, .. } = &self.logs else {
             self.visible.clear();
             self.widest_cells = 0;
+            self.cancel_wrap();
+            self.scrollbar_markers.clear();
             return;
         };
         self.visible = log
             .log
             .visible_lines(&self.collapsed, self.step_filter, self.problems_only);
         self.widest_cells = widest_cells(&self.visible, &log.widths);
+        if self.wrap {
+            // Drop stale wrapped rows immediately so old visible sets are never
+            // painted or searched while the background rebuild is in flight.
+            self.wrapped = None;
+            self.schedule_wrap_rebuild(self.wrap_cols, cx);
+        } else {
+            self.cancel_wrap();
+        }
+        self.rebuild_scrollbar_markers();
     }
 
-    /// Rebuilds [`Self::scope`] for the log, step and filter now shown.
+    fn schedule_wrap_rebuild(&mut self, cols: u16, cx: &mut Context<Self>) {
+        self.wrap_cols = cols;
+        self.wrap_generation += 1;
+        self._wrap = None;
+        let LogState::Ready { log, .. } = &self.logs else {
+            self.wrapped = None;
+            return;
+        };
+        let generation = self.wrap_generation;
+        let log = log.clone();
+        let visible = self.visible.clone();
+        self._wrap = Some(cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move { Arc::new(build_wrap_rows(&log.log, &visible, cols)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.wrap_generation == generation && this.wrap {
+                    this.wrapped = Some(built);
+                    this._wrap = None;
+                    this.rebuild_scrollbar_markers();
+                    if let Some((line, strategy)) = this.pending_scroll.take() {
+                        this.scroll_to_logical_line(line, strategy);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.top_line();
+        self.wrap = !self.wrap;
+        if self.wrap {
+            let cols = self.measured_wrap_cols(UiScale::current(cx));
+            self.schedule_wrap_rebuild(cols, cx);
+        } else {
+            self.cancel_wrap();
+            self.rebuild_scrollbar_markers();
+        }
+        self.scroll_to_logical_line(anchor, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn measured_wrap_cols(&self, scale: UiScale) -> u16 {
+        let lines_len = match &self.logs {
+            LogState::Ready { log, .. } => log.log.lines.len(),
+            _ => 0,
+        };
+        let metrics = RowMetrics::new(scale, lines_len, self.timestamps);
+        let viewport_w = {
+            let state = self.scroll.0.borrow();
+            let bounds_w = f32::from(state.base_handle.bounds().size.width);
+            if bounds_w > 0.0 {
+                bounds_w
+            } else {
+                state
+                    .last_item_size
+                    .map(|s| f32::from(s.item.width))
+                    .unwrap_or(0.0)
+            }
+        };
+        if viewport_w <= 0.0 {
+            return self.wrap_cols;
+        }
+        let avail = (viewport_w - metrics.fixed_gutter_px()).max(metrics.cell * 24.0);
+        wrap_bucket_cols(avail, metrics.cell)
+    }
+
+    fn active_wrapped_rows(&self) -> Option<&[VisualRow]> {
+        self.wrap
+            .then(|| self.wrapped.as_deref().map(|w| w.rows.as_slice()))
+            .flatten()
+    }
+
+    fn visual_row_count(&self) -> usize {
+        self.active_wrapped_rows()
+            .map_or(self.visible.len(), |rows| rows.len())
+    }
+
     fn rescope_lines(&mut self) {
         self.scope = Arc::new(match &self.logs {
             LogState::Ready { log, .. } => {
@@ -756,15 +633,11 @@ impl JobLogView {
         });
     }
 
-    /// Drops a search still running: its matches would be stale.
     fn cancel_search(&mut self) {
         self.search_generation += 1;
         self._search = None;
     }
 
-    /// Finds the query in scope off the main thread. Once found, the first
-    /// match at or below `from` (a line index) is current and `reveal` says
-    /// what to show; until then the last search's matches stay up.
     fn refresh_matches(&mut self, from: usize, reveal: Reveal, cx: &mut Context<Self>) {
         self.cancel_search();
         let (LogState::Ready { log, .. }, Some(matcher)) = (&self.logs, Matcher::new(&self.query))
@@ -803,56 +676,191 @@ impl JobLogView {
         self.matches = matches;
         self.active_match = first_match_from(&self.matches, from);
         self.rows.clear();
+        self.rebuild_scrollbar_markers();
         match reveal {
             Reveal::Nothing => {}
             Reveal::MatchOrFailure if self.active_match.is_none() => {
                 self.jump_to_failure(false, cx);
             }
-            Reveal::Match | Reveal::MatchOrFailure => self.reveal_active_match(),
+            Reveal::Match | Reveal::MatchOrFailure => self.reveal_active_match(cx),
         }
     }
 
-    /// Unfolds the groups around the current match and scrolls it into view.
-    fn reveal_active_match(&mut self) {
+    fn reveal_active_match(&mut self, cx: &mut Context<Self>) {
         let Some(line) = self
             .active_match
             .and_then(|index| self.matches.get(index).copied())
         else {
             return;
         };
-        self.reveal(line, ScrollStrategy::Center);
+        self.reveal(line, ScrollStrategy::Center, cx);
     }
 
-    fn reveal(&mut self, line: usize, strategy: ScrollStrategy) {
+    fn scroll_to_logical_line(&mut self, line: usize, strategy: ScrollStrategy) {
+        if self.wrap && self._wrap.is_some() {
+            self.pending_scroll = Some((line, strategy));
+            return;
+        }
+        self.pending_scroll = None;
+        if let Some(row_idx) = visual_row_for_line(line, &self.visible, self.active_wrapped_rows())
+        {
+            match strategy {
+                ScrollStrategy::Nearest => self.scroll.scroll_to_item(row_idx, strategy),
+                _ => self.scroll.scroll_to_item_strict(row_idx, strategy),
+            }
+        }
+    }
+
+    fn reveal(&mut self, line: usize, strategy: ScrollStrategy, cx: &mut Context<Self>) {
         let unfolded = match &self.logs {
             LogState::Ready { log, .. } => reveal_line(&mut self.collapsed, &log.log, line),
             _ => false,
         };
         if unfolded {
-            self.recompute_visible();
+            self.recompute_visible(cx);
         }
-        if let Ok(position) = self.visible.binary_search(&line) {
-            self.scroll.scroll_to_item(position, strategy);
-        }
+        self.scroll_to_logical_line(line, strategy);
     }
 
-    /// The line at the top of the view: where a pending scroll is headed, or
-    /// the row the last layout's offset reaches.
+    /// Logical line at the top of the view.
     fn top_line(&self) -> usize {
+        let count = self.visual_row_count();
         let state = self.scroll.0.borrow();
         let position = match (&state.deferred_scroll_to_item, state.last_item_size) {
             (Some(deferred), _) => deferred.item_index,
-            (None, Some(size)) if !self.visible.is_empty() && size.contents.height > px(0.0) => {
-                let row = size.contents.height / self.visible.len() as f32;
+            (None, Some(size)) if count > 0 && size.contents.height > px(0.0) => {
+                let row = size.contents.height / count as f32;
                 (-state.base_handle.offset().y / row).floor().max(0.0) as usize
             }
             _ => 0,
         };
-        self.visible
-            .get(position)
-            .or(self.visible.last())
+        if let Some(wrapped) = self.active_wrapped_rows() {
+            wrapped
+                .get(position)
+                .or(wrapped.last())
+                .map(|r| r.line)
+                .unwrap_or(0)
+        } else {
+            self.visible
+                .get(position)
+                .or(self.visible.last())
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    /// Zero-allocation check for whether any error or warning exists in scope.
+    fn has_navigable_problem_lines(&self) -> bool {
+        let LogState::Ready { log, .. } = &self.logs else {
+            return false;
+        };
+        let in_scope = |line: &usize| self.scope.binary_search(line).is_ok();
+        log.log.error_lines.iter().any(in_scope) || log.log.warning_lines.iter().any(in_scope)
+    }
+
+    /// Problem lines navigable via Prev/Next Error (errors in current scope,
+    /// falling back to warnings in current scope when no errors exist).
+    fn navigable_problem_lines(&self) -> Vec<usize> {
+        let LogState::Ready { log, .. } = &self.logs else {
+            return Vec::new();
+        };
+        let in_scope = |line: usize| self.scope.binary_search(&line).is_ok();
+        let errors: Vec<usize> = log
+            .log
+            .error_lines
+            .iter()
             .copied()
-            .unwrap_or(0)
+            .filter(|&line| in_scope(line))
+            .collect();
+        if !errors.is_empty() {
+            return errors;
+        }
+        log.log
+            .warning_lines
+            .iter()
+            .copied()
+            .filter(|&line| in_scope(line))
+            .collect()
+    }
+
+    fn go_to_error(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let problems = self.navigable_problem_lines();
+        if problems.is_empty() {
+            self.active_error = None;
+            return;
+        }
+        let next = step_match(self.active_error, problems.len(), forward);
+        self.active_error = next;
+        if let Some(line) = next.and_then(|idx| problems.get(idx).copied()) {
+            self.selected_line = Some(line);
+            self.reveal(line, ScrollStrategy::Center, cx);
+        }
+        cx.notify();
+    }
+
+    /// Step active at the top of the viewport (or the filtered step).
+    fn active_step(&self) -> Option<&WorkflowStep> {
+        let job = self.job.as_ref()?;
+        if job.steps.is_empty() {
+            return None;
+        }
+        if let Some(number) = self.step_filter {
+            return job.steps.iter().find(|step| step.number == number);
+        }
+        if let LogState::Ready { log, .. } = &self.logs {
+            let top = self.top_line();
+            if let Some(range) = log
+                .log
+                .step_ranges
+                .iter()
+                .find(|r| r.line_range.contains(&top))
+                && let Some(step) = job.steps.iter().find(|s| s.number == range.step_number)
+            {
+                return Some(step);
+            }
+        }
+        job.steps.first()
+    }
+
+    /// Moves to the previous or next workflow step from the sticky breadcrumb bar.
+    fn step_breadcrumb_navigate(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(job) = self.job.as_ref() else {
+            return;
+        };
+        if job.steps.is_empty() {
+            return;
+        }
+        let current_num = self.active_step().map(|s| s.number);
+        let current_idx = current_num
+            .and_then(|num| job.steps.iter().position(|s| s.number == num))
+            .unwrap_or(0);
+        let len = job.steps.len() as isize;
+        if self.step_filter.is_some() {
+            let next_idx = ((current_idx as isize + delta).rem_euclid(len)) as usize;
+            let target_step = job.steps[next_idx].number;
+            self.step_filter = Some(target_step);
+            self.rescope(cx);
+            return;
+        }
+        let LogState::Ready { log, .. } = &self.logs else {
+            return;
+        };
+        let target_line = (1..job.steps.len()).find_map(|offset| {
+            let idx = ((current_idx as isize + delta * offset as isize).rem_euclid(len)) as usize;
+            let range = log.log.line_range_for_step(job.steps[idx].number)?;
+            if range.is_empty() {
+                return None;
+            }
+            let pos = self.scope.partition_point(|&line| line < range.start);
+            self.scope
+                .get(pos)
+                .copied()
+                .filter(|&line| line < range.end)
+        });
+        if let Some(line) = target_line {
+            self.reveal(line, ScrollStrategy::Top, cx);
+            cx.notify();
+        }
     }
 
     fn search_event(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -861,7 +869,6 @@ impl JobLogView {
             input.clear_transient_key_presses();
             keys
         });
-        // The field also notifies for caret blinks and selection moves.
         let text = self.search.read(cx).text();
         if text != self.query {
             self.query = text.to_string();
@@ -891,12 +898,10 @@ impl JobLogView {
 
     fn go_to_match(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.active_match = step_match(self.active_match, self.matches.len(), forward);
-        self.reveal_active_match();
+        self.reveal_active_match(cx);
         cx.notify();
     }
 
-    /// Filters the log to step `number`, or back to every step when it is
-    /// the step already shown.
     fn select_step(&mut self, number: u64, cx: &mut Context<Self>) {
         self.step_filter = (self.step_filter != Some(number)).then_some(number);
         self.rescope(cx);
@@ -908,22 +913,23 @@ impl JobLogView {
     }
 
     fn rescope(&mut self, cx: &mut Context<Self>) {
+        self.active_error = None;
+        self.pending_scroll = None;
         self.rescope_lines();
-        self.recompute_visible();
+        self.recompute_visible(cx);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let from = self.visible.first().copied().unwrap_or(0);
         self.refresh_matches(from, Reveal::Match, cx);
         cx.notify();
     }
 
-    fn toggle_group(&mut self, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_group(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.pending_scroll = None;
         toggle_group(&mut self.collapsed, id);
-        self.recompute_visible();
+        self.recompute_visible(cx);
         cx.notify();
     }
 
-    /// Unfolds every group, or folds them all when none is folded, keeping
-    /// the line at the top of the view in place.
     fn toggle_all_groups(&mut self, cx: &mut Context<Self>) {
         let LogState::Ready { log, .. } = &self.logs else {
             return;
@@ -934,16 +940,14 @@ impl JobLogView {
         } else {
             self.collapsed.clear();
         }
-        self.recompute_visible();
+        self.recompute_visible(cx);
         let position = self.visible.partition_point(|&line| line <= anchor);
-        self.scroll
-            .scroll_to_item(position.saturating_sub(1), ScrollStrategy::Top);
+        if let Some(&line) = self.visible.get(position.saturating_sub(1)) {
+            self.scroll_to_logical_line(line, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
-    /// Shows the failure: the first failed step's first error, or its last
-    /// line, where runners print why it stopped. With `filter`, the log is
-    /// narrowed to that step too.
     fn jump_to_failure(&mut self, filter: bool, cx: &mut Context<Self>) {
         let (Some(job), LogState::Ready { log, .. }) = (&self.job, &self.logs) else {
             return;
@@ -958,17 +962,95 @@ impl JobLogView {
         if filter {
             self.step_filter = step.map(|step| step.number);
             self.rescope_lines();
-            self.recompute_visible();
-            // The search follows the new scope without taking the view.
+            self.recompute_visible(cx);
             self.refresh_matches(target.unwrap_or(0), Reveal::Nothing, cx);
         }
         if let Some(line) = target {
-            self.reveal(line, ScrollStrategy::Center);
+            self.reveal(line, ScrollStrategy::Center, cx);
         }
     }
 
+    pub(super) fn select_line(
+        &mut self,
+        line_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        if self.selected_line != Some(line_index) {
+            self.selected_line = Some(line_index);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_single_line(&mut self, line_index: usize, cx: &mut Context<Self>) {
+        let LogState::Ready { log, .. } = &self.logs else {
+            return;
+        };
+        let text = lines_text(&log.log, &[line_index], self.timestamps);
+        clipboard::write_text(cx, text, CopySource::Extension);
+        cx.emit(JobLogEvent::CopyNotice(
+            format!("Copied line {}", line_index + 1).into(),
+        ));
+    }
+
+    /// Materializes a range of logical lines lazily (for example when `"Copy step log"`
+    /// is activated from a line context menu).
+    pub fn line_range_text(&self, range: Range<usize>) -> Option<String> {
+        let LogState::Ready { log, .. } = &self.logs else {
+            return None;
+        };
+        let end = range.end.min(log.log.lines.len());
+        if range.start >= end {
+            return None;
+        }
+        let indices: Vec<usize> = (range.start..end).collect();
+        Some(lines_text(&log.log, &indices, self.timestamps))
+    }
+
+    pub(super) fn open_line_context_menu(
+        &mut self,
+        line_index: usize,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_line(line_index, window, cx);
+        let LogState::Ready { log, .. } = &self.logs else {
+            return;
+        };
+        let line_text = lines_text(&log.log, &[line_index], self.timestamps);
+        let job_name = self
+            .job
+            .as_ref()
+            .map(|j| j.name.clone())
+            .unwrap_or_else(|| "Job".into());
+        let (step_name, step_range) = log
+            .log
+            .step_ranges
+            .iter()
+            .find(|r| r.line_range.contains(&line_index))
+            .map(|r| {
+                let name = self
+                    .job
+                    .as_ref()
+                    .and_then(|job| job.steps.iter().find(|s| s.number == r.step_number))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| format!("Step #{}", r.step_number));
+                (Some(name), Some(r.line_range.clone()))
+            })
+            .unwrap_or((None, None));
+        cx.emit(JobLogEvent::LineContextMenu {
+            anchor,
+            job_name,
+            line_number: line_index + 1,
+            line_text,
+            step_name,
+            step_range,
+        });
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Keys typed in the search field or on a focused step row are theirs.
         if !self.focus.is_focused(window) || !matches!(self.logs, LogState::Ready { .. }) {
             return;
         }
@@ -977,7 +1059,14 @@ impl JobLogView {
                 let field = self.search.read(cx).focus_handle();
                 window.defer(cx, move |window, cx| window.focus(&field, cx));
             }
-            Some(LogKey::Scroll(step)) if !self.visible.is_empty() => {
+            Some(LogKey::PrevError) => {
+                self.go_to_error(false, cx);
+            }
+            Some(LogKey::NextError) => {
+                self.go_to_error(true, cx);
+            }
+            Some(LogKey::Scroll(step)) if self.visual_row_count() > 0 => {
+                self.pending_scroll = None;
                 let row = RowMetrics::new(UiScale::current(cx), 0, false).height;
                 self.scroll_log(step, row);
                 cx.notify();
@@ -987,9 +1076,9 @@ impl JobLogView {
         cx.stop_propagation();
     }
 
-    /// Scrolls the log a row or a page of `row`-high rows, or to an end.
     fn scroll_log(&self, step: Step, row: Pixels) {
-        let last = self.visible.len().saturating_sub(1);
+        let count = self.visual_row_count();
+        let last = count.saturating_sub(1);
         let rows = match step {
             Step::First => return self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top),
             Step::Last => {
@@ -1004,13 +1093,12 @@ impl JobLogView {
             }
         };
         let state = self.scroll.0.borrow();
-        let max = row * self.visible.len() as f32 - self.viewport_height();
+        let max = row * count as f32 - self.viewport_height();
         let offset = state.base_handle.offset();
         let y = scrolled(offset.y, row * rows as f32, max);
         state.base_handle.set_offset(point(offset.x, y));
     }
 
-    /// The log list's height at its last layout, or zero before one.
     fn viewport_height(&self) -> Pixels {
         self.scroll
             .0
@@ -1061,12 +1149,19 @@ impl JobLogView {
 }
 
 impl Render for JobLogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = gitcomet_ui_kit::theme::AppTheme::current(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = window_theme(window, cx);
         let scale = UiScale::current(cx);
         if self.ink.as_ref().is_none_or(|ink| ink.theme != theme) {
             self.ink = Some(LogInk::new(theme));
             self.rows.clear();
+        }
+        if self.wrap {
+            let cols = self.measured_wrap_cols(scale);
+            let stale = self.wrapped.as_ref().is_some_and(|w| w.cols != cols);
+            if cols != self.wrap_cols || (stale && self._wrap.is_none()) {
+                self.schedule_wrap_rebuild(cols, cx);
+            }
         }
         let root = div()
             .id("gh-job-log")
@@ -1087,7 +1182,6 @@ impl Render for JobLogView {
                 .into_any_element();
         };
         let state = ActionState::from_api(&job.status, job.conclusion.as_deref());
-        // A running job's log is explained by its banner instead.
         let has_log = match self.logs {
             LogState::Parsing { .. } | LogState::Ready { .. } => true,
             LogState::Loading => !state.is_active(),
@@ -1096,9 +1190,17 @@ impl Render for JobLogView {
         let header = self.header(theme, scale, cx);
         let annotations = self.annotations_strip(theme, scale, cx);
         let notice = self.log_notice(state, theme, scale, cx);
-        let steps = self.steps_panel(!has_log, theme, scale, cx);
+        // When the steps drawer is collapsed and a log is ready, the sticky
+        // breadcrumb bar anchored inside `log_pane` takes over step controls
+        // to reclaim vertical viewport height.
+        let show_sticky_breadcrumb = !self.steps_open
+            && matches!(self.logs, LogState::Ready { .. })
+            && !job.steps.is_empty();
+        let steps = (!show_sticky_breadcrumb)
+            .then(|| self.steps_panel(!has_log, theme, scale, cx))
+            .flatten();
         let toolbar = self.toolbar(theme, scale, cx);
-        let pane = has_log.then(|| self.log_pane(theme, scale, cx));
+        let pane = has_log.then(|| self.log_pane(show_sticky_breadcrumb, theme, scale, cx));
         root.child(header)
             .children(annotations)
             .children(notice)
@@ -1139,7 +1241,9 @@ impl JobLogView {
             )
             .child(state.badge(theme, scale))
             .children(duration.map(|duration| {
-                ui::pill(theme, scale, duration, quiet).font_family(UI_MONOSPACE_FONT_FAMILY)
+                ui::pill(theme, scale, duration, quiet)
+                    .font_family(UI_MONOSPACE_FONT_FAMILY)
+                    .font_features(tabular_numerals_features(false))
             }));
         let runner = job.runner_name.as_ref().filter(|name| !name.is_empty());
         let meta = (runner.is_some() || !job.labels.is_empty()).then(|| {
@@ -1259,11 +1363,10 @@ impl JobLogView {
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.annotations_open = !this.annotations_open;
+            this.annotations_user_toggled = true;
             cx.notify();
         }))
         .children(pills);
-        // A lint job can annotate hundreds of lines: only the rows in view
-        // are built.
         let body = open.then(|| {
             let count = self.annotations.len();
             let list = uniform_list(
@@ -1273,6 +1376,12 @@ impl JobLogView {
             )
             .size_full()
             .track_scroll(&self.annotations_scroll);
+            let list = SmoothScrollElement::wrap_uniform_list(
+                "gh-job-annotations-smooth",
+                SmoothScrollAxis::Vertical,
+                &self.annotations_scroll,
+                list,
+            );
             div()
                 .relative()
                 .flex_shrink_1()
@@ -1304,10 +1413,10 @@ impl JobLogView {
     fn render_annotations(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme = AppTheme::current(cx);
+        let theme = window_theme(window, cx);
         let scale = UiScale::current(cx);
         let Some(palette) = self.ink.as_ref().map(|ink| ink.palette) else {
             return Vec::new();
@@ -1353,6 +1462,7 @@ impl JobLogView {
             }))
             .child(
                 div()
+                    .font_features(tabular_numerals_features(false))
                     .text_size(theme.ui_text(TypeScale::CAPTION))
                     .text_color(quiet)
                     .child(format!("{done} of {} done", job.steps.len())),
@@ -1403,17 +1513,138 @@ impl JobLogView {
                 )
             }
         });
-        let panel = if fill && open {
+        let panel_div = if fill && open {
             div().flex().flex_col().flex_1().min_h(px(0.0))
         } else {
             panel(scale)
         };
         Some(
-            panel
+            panel_div
                 .border_b_1()
                 .border_color(theme.colors.stroke.subtle)
                 .child(header)
                 .children(body),
+        )
+    }
+
+    /// Compact sticky breadcrumb bar anchored at the top of `log_pane` when
+    /// the steps drawer is collapsed.
+    fn sticky_step_breadcrumb(
+        &self,
+        theme: AppTheme,
+        scale: UiScale,
+        cx: &mut Context<Self>,
+    ) -> Option<gitcomet_ui_kit::gpui::Stateful<Div>> {
+        let job = self.job.as_ref()?;
+        let step = self.active_step()?;
+        let state = ActionState::from_api(&step.status, step.conclusion.as_deref());
+        let live = ActionState::from_api(&job.status, job.conclusion.as_deref()).is_active();
+        let duration = span_secs(
+            step.started_at.as_deref(),
+            step.completed_at.as_deref(),
+            live && state == ActionState::InProgress,
+            now_secs(),
+        )
+        .map(style::format_duration_secs);
+        let quiet = theme.colors.foreground.secondary;
+        let icon_size = scale.scale_f32(12.0);
+        let multi = job.steps.len() > 1;
+        Some(
+            div()
+                .id("gh-job-step-breadcrumb")
+                .debug_selector(|| "gh-job-step-breadcrumb".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .bg(theme.colors.surface.panel)
+                .border_b_1()
+                .border_color(theme.colors.stroke.hairline)
+                .child(
+                    div()
+                        .id("gh-job-step-breadcrumb-toggle")
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.steps_open = true;
+                            cx.notify();
+                        }))
+                        .gitcomet_tooltip(theme, "Expand steps list".into())
+                        .child(ui::icon(ICON_CHEVRON_RIGHT, quiet, icon_size))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(UI_MONOSPACE_FONT_FAMILY)
+                                .font_features(tabular_numerals_features(false))
+                                .text_size(theme.ui_text(TypeScale::CAPTION))
+                                .text_color(quiet)
+                                .child(format!("#{}", step.number)),
+                        )
+                        .child(state.indicator(
+                            "gh-job-breadcrumb-state",
+                            theme,
+                            scale.scale_f32(13.0),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(theme.ui_text(TypeScale::CAPTION))
+                                .text_color(theme.colors.foreground.primary)
+                                .child(step.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(theme.ui_text(TypeScale::CAPTION))
+                                .text_color(quiet)
+                                .child(format!("· {}", state.label())),
+                        )
+                        .children(duration.map(|d| {
+                            div()
+                                .flex_none()
+                                .font_family(UI_MONOSPACE_FONT_FAMILY)
+                                .font_features(tabular_numerals_features(false))
+                                .text_size(theme.ui_text(TypeScale::CAPTION))
+                                .text_color(quiet)
+                                .child(format!("· {d}"))
+                        })),
+                )
+                .children(self.step_filter.map(|_| {
+                    Button::new("gh-job-breadcrumb-all", "All steps")
+                        .style(ButtonStyle::Subtle)
+                        .on_click(theme, cx, |this, _, _, cx| {
+                            this.step_filter = None;
+                            this.rescope(cx);
+                        })
+                }))
+                .child(
+                    Button::new("gh-job-breadcrumb-prev", "")
+                        .style(ButtonStyle::Subtle)
+                        .disabled(!multi)
+                        .start_slot(ui::icon(ICON_PREV, quiet, icon_size))
+                        .on_click(theme, cx, |this, _, _, cx| {
+                            this.step_breadcrumb_navigate(-1, cx);
+                        })
+                        .gitcomet_tooltip(theme, "Previous step".into()),
+                )
+                .child(
+                    Button::new("gh-job-breadcrumb-next", "")
+                        .style(ButtonStyle::Subtle)
+                        .disabled(!multi)
+                        .start_slot(ui::icon(ICON_NEXT, quiet, icon_size))
+                        .on_click(theme, cx, |this, _, _, cx| {
+                            this.step_breadcrumb_navigate(1, cx);
+                        })
+                        .gitcomet_tooltip(theme, "Next step".into()),
+                ),
         )
     }
 
@@ -1437,8 +1668,6 @@ impl JobLogView {
         let style = InteractiveRowStyle::new(theme, theme.colors.surface.canvas)
             .flat()
             .tinted(failed.then(|| with_alpha(danger, if theme.is_dark { 0.1 } else { 0.07 })));
-        // Without a log a step filters nothing, so it neither lights on hover
-        // nor takes focus.
         let style = if ready { style } else { style.without_hover() };
         let row_state = InteractiveRowState::default().selected(
             selected,
@@ -1472,7 +1701,6 @@ impl JobLogView {
             .when(selected, |row| {
                 row.child(crate::search_list::selection_bar(theme, scale))
             })
-            // Focused, Enter or Space clicks it, and the row shows the ring.
             .when(ready, |row| {
                 row.cursor_pointer()
                     .tab_index(0)
@@ -1484,6 +1712,7 @@ impl JobLogView {
                     .w(scale.px(26.0))
                     .flex_none()
                     .font_family(UI_MONOSPACE_FONT_FAMILY)
+                    .font_features(tabular_numerals_features(false))
                     .text_size(theme.ui_text(TypeScale::CAPTION))
                     .text_color(quiet)
                     .child(format!("#{number}")),
@@ -1504,6 +1733,7 @@ impl JobLogView {
                 div()
                     .flex_none()
                     .font_family(UI_MONOSPACE_FONT_FAMILY)
+                    .font_features(tabular_numerals_features(false))
                     .text_size(theme.ui_text(TypeScale::CAPTION))
                     .text_color(quiet)
                     .child(duration)
@@ -1511,7 +1741,6 @@ impl JobLogView {
             .into_any_element()
     }
 
-    /// Why there is no log, or what to know about the one shown.
     fn log_notice(
         &self,
         state: ActionState,
@@ -1605,6 +1834,7 @@ impl JobLogView {
             None => "0 matches".to_string(),
         });
         let problems = log.log.error_lines.len() + log.log.warning_lines.len();
+        let has_navigable_problems = self.has_navigable_problem_lines();
         let icon_button = |id: &'static str, path: &'static str| {
             Button::new(id, "").start_slot(ui::icon(path, quiet, icon_size))
         };
@@ -1619,7 +1849,7 @@ impl JobLogView {
                 .py_2()
                 .child(
                     div()
-                        .w(scale.px(300.0))
+                        .w(scale.px(280.0))
                         .min_w(scale.px(160.0))
                         .child(self.search.clone()),
                 )
@@ -1628,6 +1858,7 @@ impl JobLogView {
                         .flex_none()
                         .min_w(scale.px(64.0))
                         .font_family(UI_MONOSPACE_FONT_FAMILY)
+                        .font_features(tabular_numerals_features(false))
                         .text_size(theme.ui_text(TypeScale::CAPTION))
                         .text_color(quiet)
                         .child(counter)
@@ -1674,13 +1905,44 @@ impl JobLogView {
                         ))
                         .on_click(theme, cx, |this, _, _, cx| this.toggle_problems(cx)),
                     )
+                    .child(
+                        icon_button("gh-job-log-prev-error", ICON_PREV)
+                            .disabled(!has_navigable_problems)
+                            .on_click(theme, cx, |this, _, _, cx| this.go_to_error(false, cx))
+                            .gitcomet_tooltip_keyed(
+                                theme,
+                                "Previous error".into(),
+                                vec!["Alt+Up".into()],
+                            ),
+                    )
+                    .child(
+                        icon_button("gh-job-log-next-error", ICON_NEXT)
+                            .disabled(!has_navigable_problems)
+                            .on_click(theme, cx, |this, _, _, cx| this.go_to_error(true, cx))
+                            .gitcomet_tooltip_keyed(
+                                theme,
+                                "Next error".into(),
+                                vec!["Alt+Down".into()],
+                            ),
+                    )
                 })
+                .child(
+                    Button::new("gh-job-log-wrap", "Wrap")
+                        .selected(self.wrap)
+                        .start_slot(ui::icon(ICON_WRAP, quiet, icon_size))
+                        .on_click(theme, cx, |this, _, _, cx| this.toggle_wrap(cx))
+                        .gitcomet_tooltip(theme, "Wrap long log lines".into()),
+                )
                 .child(
                     Button::new("gh-job-log-timestamps", "Timestamps")
                         .selected(self.timestamps)
                         .start_slot(ui::icon(ICON_CLOCK, quiet, icon_size))
                         .on_click(theme, cx, |this, _, _, cx| {
                             this.timestamps = !this.timestamps;
+                            if this.wrap {
+                                let cols = this.measured_wrap_cols(UiScale::current(cx));
+                                this.schedule_wrap_rebuild(cols, cx);
+                            }
                             cx.notify();
                         }),
                 )
@@ -1712,17 +1974,24 @@ impl JobLogView {
         )
     }
 
-    fn log_pane(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
-        // Panels above give up their height first, so the log never folds
-        // away; a click in it takes the keyboard for scrolling.
+    fn log_pane(
+        &self,
+        show_sticky_breadcrumb: bool,
+        theme: AppTheme,
+        scale: UiScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let frame = div()
             .debug_selector(|| "gh-job-log-pane".into())
             .relative()
             .flex_1()
+            .flex()
+            .flex_col()
             .min_h(scale.px(LOG_MIN_HEIGHT))
             .mx_3()
             .mb_3()
             .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
             .border_1()
             .border_color(theme.colors.stroke.subtle)
             .overflow_hidden()
@@ -1738,7 +2007,6 @@ impl JobLogView {
             LogState::Ready { log, .. } => log,
             _ => {
                 return frame
-                    .flex()
                     .items_center()
                     .justify_center()
                     .gap_2()
@@ -1756,6 +2024,9 @@ impl JobLogView {
                     .into_any_element();
             }
         };
+        let breadcrumb = show_sticky_breadcrumb
+            .then(|| self.sticky_step_breadcrumb(theme, scale, cx))
+            .flatten();
         if self.visible.is_empty() {
             let text = match (self.step_filter.is_some(), self.problems_only) {
                 (true, true) => "No errors or warnings in this step.",
@@ -1764,65 +2035,112 @@ impl JobLogView {
                 (false, false) if log.log.lines.is_empty() => "This log is empty.",
                 (false, false) => "Every line is folded away.",
             };
-            return frame.child(ui::empty(theme, text)).into_any_element();
+            return frame
+                .children(breadcrumb)
+                .child(div().flex_1().child(ui::empty(theme, text)))
+                .into_any_element();
         }
         let metrics = RowMetrics::new(scale, log.log.lines.len(), self.timestamps);
-        // Every row is at least the widest row's estimated width, so the
-        // list's measured first row sizes horizontal scrolling and the
-        // widest row is never laid out (and shaped) just to measure it.
-        let list = uniform_list(
+        let row_count = self.visual_row_count();
+        let mut list = uniform_list(
             "gh-job-log-lines",
-            self.visible.len(),
+            row_count,
             cx.processor(Self::render_rows),
         )
         .size_full()
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(&self.scroll);
+        if !self.wrap {
+            list =
+                list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained);
+        }
+        let list = SmoothScrollElement::wrap_uniform_list(
+            "gh-job-log-lines-smooth",
+            if self.wrap {
+                SmoothScrollAxis::Vertical
+            } else {
+                SmoothScrollAxis::Both
+            },
+            &self.scroll,
+            list,
+        );
         let vertical = Scrollbar::gutter(ScrollbarAxis::Vertical);
-        let horizontal = Scrollbar::gutter(ScrollbarAxis::Horizontal);
-        frame
+        let horizontal = if self.wrap {
+            px(0.0)
+        } else {
+            Scrollbar::gutter(ScrollbarAxis::Horizontal)
+        };
+        let markers = self.scrollbar_markers.clone();
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
             .font_family(UI_MONOSPACE_FONT_FAMILY)
             .text_size(metrics.font)
             .child(div().size_full().pr(vertical).pb(horizontal).child(list))
-            .child(Scrollbar::new("gh-job-log-scrollbar", self.scroll.clone()).render(theme))
             .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right(vertical)
-                    .bottom_0()
-                    .h(horizontal)
-                    .child(
-                        Scrollbar::horizontal("gh-job-log-hscrollbar", self.scroll.clone())
-                            .render(theme),
-                    ),
+                Scrollbar::new("gh-job-log-scrollbar", self.scroll.clone())
+                    .auto_hide()
+                    .markers(markers)
+                    .render(theme),
             )
-            .into_any_element()
+            .when(!self.wrap, |body| {
+                body.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right(vertical)
+                        .bottom_0()
+                        .h(horizontal)
+                        .child(
+                            Scrollbar::horizontal("gh-job-log-hscrollbar", self.scroll.clone())
+                                .auto_hide()
+                                .render(theme),
+                        ),
+                )
+            });
+
+        frame.children(breadcrumb).child(body).into_any_element()
     }
 
     fn render_rows(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme = gitcomet_ui_kit::theme::AppTheme::current(cx);
+        let theme = window_theme(window, cx);
         let scale = UiScale::current(cx);
         let (LogState::Ready { log, .. }, Some(ink)) = (&self.logs, self.ink.as_mut()) else {
             return Vec::new();
         };
         let metrics = RowMetrics::new(scale, log.log.lines.len(), self.timestamps);
-        let width = metrics.row_width(self.widest_cells);
+        let width = (!self.wrap).then(|| metrics.row_width(self.widest_cells));
+        let (viewport_width, scroll_offset_x) = {
+            let state = self.scroll.0.borrow();
+            (
+                state.base_handle.bounds().size.width,
+                state.base_handle.offset().x,
+            )
+        };
+        let quick_copy_right =
+            quick_copy_right_inset(width, viewport_width, scroll_offset_x, scale.px(6.0));
         let active = self
             .active_match
             .and_then(|index| self.matches.get(index).copied());
+        let wrapped = self.wrap.then(|| self.wrapped.clone()).flatten();
         let mut rows = Vec::with_capacity(range.len());
         for position in range {
-            let Some(line) = self
-                .visible
-                .get(position)
-                .and_then(|&index| log.log.lines.get(index))
-            else {
+            let (line_index, visual) = match wrapped.as_deref() {
+                Some(wrapped) => match wrapped.rows.get(position).copied() {
+                    Some(v) => (v.line, Some(v)),
+                    None => continue,
+                },
+                None => match self.visible.get(position).copied() {
+                    Some(idx) => (idx, None),
+                    None => continue,
+                },
+            };
+            let Some(line) = log.log.lines.get(line_index) else {
                 continue;
             };
             let current = active == Some(line.index);
@@ -1833,7 +2151,6 @@ impl JobLogView {
             let styled = self
                 .rows
                 .get_or_insert_mut(line.index, || CachedRow::new(line, matcher, current, ink));
-            // Moving between matches restyles only the two rows involved.
             if styled.active != current {
                 *styled = CachedRow::new(line, matcher, current, ink);
             }
@@ -1841,577 +2158,19 @@ impl JobLogView {
                 line,
                 styled,
                 position,
+                visual,
                 folded: line
                     .group_header_id
                     .is_some_and(|id| self.collapsed.contains(&id)),
+                selected: self.selected_line == Some(line.index),
                 timestamps: self.timestamps,
                 width,
+                quick_copy_right,
             };
-            rows.push(row.render(ink, &metrics, theme, cx));
+            rows.push(row.render(ink, &metrics, theme, scale, cx));
         }
         rows
     }
-}
-
-/// Geometry of a log row, from the log font.
-struct RowMetrics {
-    font: Pixels,
-    height: Pixels,
-    /// One monospace cell's advance.
-    cell: f32,
-    line_numbers: Pixels,
-    timestamp: Pixels,
-    /// One fold level, and the chevron slot every row keeps so text lines up
-    /// under its group's title.
-    indent: Pixels,
-    accent: Pixels,
-}
-
-impl RowMetrics {
-    fn new(scale: UiScale, lines: usize, timestamps: bool) -> Self {
-        let font = scale.ui_text(TypeScale::CAPTION);
-        let size = f32::from(font);
-        let cell = size * MONO_ADVANCE;
-        let cells = |count: usize| px((cell * count as f32).ceil());
-        let digits = lines.max(1).ilog10() as usize + 1;
-        Self {
-            font,
-            height: px((size * 1.6).round()),
-            cell,
-            line_numbers: cells(digits.max(3)) + scale.px(20.0),
-            timestamp: if timestamps {
-                cells("00:00:00.000".len()) + scale.px(12.0)
-            } else {
-                px(0.0)
-            },
-            indent: px((size * 1.25).round()),
-            accent: scale.px(2.0),
-        }
-    }
-
-    /// A row `cells` wide (its [`ParsedLog::widths`], which count the fold
-    /// slot, label and elision): the gutters, then the cells, then the half
-    /// slot and trailing padding the cells leave out.
-    fn row_width(&self, cells: u16) -> Pixels {
-        self.accent
-            + self.line_numbers
-            + self.timestamp
-            + self.indent * 1.5
-            + px((self.cell * f32::from(cells)).ceil())
-    }
-}
-
-/// One line of the log, ready to draw.
-struct LogRow<'a> {
-    line: &'a ParsedLogLine,
-    styled: &'a CachedRow,
-    position: usize,
-    folded: bool,
-    timestamps: bool,
-    /// The least width of every row: the widest row's.
-    width: Pixels,
-}
-
-impl LogRow<'_> {
-    fn render(
-        self,
-        ink: &mut LogInk,
-        metrics: &RowMetrics,
-        theme: AppTheme,
-        cx: &mut Context<JobLogView>,
-    ) -> AnyElement {
-        let palette = ink.palette;
-        let (line, styled) = (self.line, self.styled);
-        let header = line.group_header_id;
-        let (fill, accent) = match line.annotation {
-            Some(LogAnnotationKind::Error) => {
-                (Some(palette.log_error_bg), Some(palette.log_error_border))
-            }
-            Some(LogAnnotationKind::Warning) => (
-                Some(palette.log_warning_bg),
-                Some(palette.log_warning_border),
-            ),
-            _ if header.is_some() => (Some(palette.log_group_bg), None),
-            _ => (None, None),
-        };
-        let text_color = ink.line_color(line.annotation);
-        let text =
-            StyledText::new(styled.text.clone()).with_highlights(styled.highlights.iter().cloned());
-        let chevron = header.map(|_| {
-            ui::icon(
-                if self.folded {
-                    ICON_CHEVRON_RIGHT
-                } else {
-                    ICON_CHEVRON_DOWN
-                },
-                palette.log_gutter_text,
-                f32::from(metrics.font),
-            )
-        });
-        let content = div()
-            .h_full()
-            .flex()
-            .flex_none()
-            .items_center()
-            .child(
-                div()
-                    .w(metrics.accent)
-                    .h_full()
-                    .flex_none()
-                    .when_some(accent, |bar, color| bar.bg(color)),
-            )
-            .child(
-                div()
-                    .w(metrics.line_numbers)
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pr(metrics.indent * 0.5)
-                    .bg(palette.log_gutter_bg)
-                    .text_color(palette.log_gutter_text)
-                    .child(styled.number.clone()),
-            )
-            .when(self.timestamps, |row| {
-                row.child(
-                    div()
-                        .w(metrics.timestamp)
-                        .flex_none()
-                        .pl(metrics.indent * 0.5)
-                        .text_color(palette.log_gutter_text)
-                        .children(styled.timestamp.clone()),
-                )
-            })
-            .child(
-                div()
-                    .w(metrics.indent * (line.group_depth as f32 + 1.0) + metrics.indent * 0.5)
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .children(chevron),
-            )
-            .children(line.annotation.and_then(annotation_label).map(|label| {
-                div()
-                    .flex_none()
-                    .mr(metrics.indent * 0.5)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(label)
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .pr(metrics.indent)
-                    .when(header.is_some(), |text| {
-                        text.font_weight(FontWeight::MEDIUM)
-                    })
-                    .child(text),
-            )
-            .children(styled.elided.clone().map(|elided| {
-                div()
-                    .flex_none()
-                    .pr(metrics.indent)
-                    .text_color(palette.log_gutter_text)
-                    .child(elided)
-            }));
-        let row = div()
-            .id(("gh-job-log-row", self.position))
-            .h(metrics.height)
-            .w_full()
-            .min_w(self.width)
-            .flex()
-            .whitespace_nowrap()
-            .text_color(text_color)
-            .when_some(fill, |row, fill| row.bg(fill))
-            .child(content);
-        match header {
-            Some(id) => row
-                .cursor_pointer()
-                .interactive_row(
-                    InteractiveRowStyle::new(theme, palette.log_group_bg).flat(),
-                    InteractiveRowState::default(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(id, cx)))
-                .into_any_element(),
-            None => row.into_any_element(),
-        }
-    }
-}
-
-/// Theme-derived log colours, rebuilt when the theme changes. ANSI colours
-/// are lifted to AA once each and kept, since rows repaint every frame.
-struct LogInk {
-    theme: AppTheme,
-    palette: FlowPalette,
-    text: Rgba,
-    match_text: Rgba,
-    active_match_text: Rgba,
-    ansi: FxHashMap<u32, Rgba>,
-}
-
-impl LogInk {
-    fn new(theme: AppTheme) -> Self {
-        let palette = FlowPalette::for_theme(theme);
-        let rows = [
-            palette.log_bg,
-            palette.log_group_bg,
-            palette.log_error_bg,
-            palette.log_warning_bg,
-        ];
-        let ink = theme.colors.editor.foreground;
-        let text = rows
-            .iter()
-            .fold(ink, |color, row| readable_on(color, *row, WCAG_AA_TEXT));
-        Self {
-            theme,
-            palette,
-            text,
-            match_text: readable_on(ink, palette.log_match_bg, WCAG_AA_TEXT),
-            active_match_text: readable_on(ink, palette.log_active_match_bg, WCAG_AA_TEXT),
-            ansi: FxHashMap::default(),
-        }
-    }
-
-    fn color(&mut self, color: AnsiColor) -> Option<Rgba> {
-        let key = match color {
-            AnsiColor::Default => return None,
-            AnsiColor::Named(index) => 1 << 24 | u32::from(index),
-            AnsiColor::Indexed(index) => 2 << 24 | u32::from(index),
-            AnsiColor::Rgb(r, g, b) => {
-                3 << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
-            }
-        };
-        if let Some(found) = self.ansi.get(&key) {
-            return Some(*found);
-        }
-        let theme = self.theme;
-        let lifted = match color {
-            AnsiColor::Named(index) => style::ansi_named_color(theme, index),
-            AnsiColor::Indexed(index) => style::ansi_indexed_color(theme, index),
-            AnsiColor::Rgb(r, g, b) => style::ansi_rgb_color(theme, r, g, b),
-            AnsiColor::Default => return None,
-        };
-        if self.ansi.len() >= MAX_CACHED_COLORS {
-            self.ansi.clear();
-        }
-        self.ansi.insert(key, lifted);
-        Some(lifted)
-    }
-
-    /// A line's own ink: workflow commands read in their status hue, as on
-    /// GitHub, and everything else in the editor's.
-    fn line_color(&mut self, annotation: Option<LogAnnotationKind>) -> Rgba {
-        let named = match annotation {
-            Some(LogAnnotationKind::Error) => 1,
-            Some(LogAnnotationKind::Warning) => 3,
-            Some(LogAnnotationKind::Debug) => 5,
-            Some(LogAnnotationKind::Notice) | None => return self.text,
-        };
-        self.color(AnsiColor::Named(named)).unwrap_or(self.text)
-    }
-
-    /// An ANSI style's ink and background wash. Over a wash, the tool's ink
-    /// (or the row's `base` ink) is lifted again to read at AA on it.
-    fn ansi_ink(&mut self, style: &AnsiStyle, base: Rgba) -> (Option<Rgba>, Option<Rgba>) {
-        let wash = self
-            .color(style.bg)
-            .map(|color| composite_over(self.palette.log_bg, with_alpha(color, 0.3)));
-        let ink = self.color(style.fg);
-        let ink = match wash {
-            Some(wash) => Some(readable_on(ink.unwrap_or(base), wash, WCAG_AA_TEXT)),
-            None => ink,
-        };
-        (ink, wash)
-    }
-
-    /// The highlight for an ANSI style on a row inked `base`; `None` for
-    /// plain text, which takes the row's colour.
-    fn highlight(&mut self, style: &AnsiStyle, base: Rgba) -> Option<HighlightStyle> {
-        if *style == AnsiStyle::default() {
-            return None;
-        }
-        let (ink, wash) = self.ansi_ink(style, base);
-        Some(HighlightStyle {
-            color: ink.map(hsla),
-            background_color: wash.map(hsla),
-            font_weight: style.bold.then_some(FontWeight::BOLD),
-            font_style: style.italic.then_some(FontStyle::Italic),
-            underline: style.underline.then(|| UnderlineStyle {
-                thickness: px(1.0),
-                ..UnderlineStyle::default()
-            }),
-            fade_out: style.dim.then_some(0.35),
-            ..HighlightStyle::default()
-        })
-    }
-
-    /// Search matches in the theme's own high-contrast ink over the match
-    /// fill, whatever colour the tool printed them in.
-    fn match_style(&self, active: bool) -> HighlightStyle {
-        let (text, fill) = if active {
-            (self.active_match_text, self.palette.log_active_match_bg)
-        } else {
-            (self.match_text, self.palette.log_match_bg)
-        };
-        HighlightStyle {
-            color: Some(hsla(text)),
-            background_color: Some(hsla(fill)),
-            ..HighlightStyle::default()
-        }
-    }
-}
-
-/// `color` as the HSL that text highlights take. This crate cannot name
-/// `palette`'s conversion trait, so it converts as `palette` does between
-/// sRGB and HSL in the same (gamma-encoded) space, hue in degrees.
-fn hsla(color: Rgba) -> Hsla {
-    let [red, green, blue] = [color.red, color.green, color.blue].map(|c| c.clamp(0.0, 1.0));
-    let (max, min) = (red.max(green).max(blue), red.min(green).min(blue));
-    let lightness = (max + min) / 2.0;
-    let chroma = max - min;
-    if chroma <= f32::EPSILON {
-        return Hsla::new(0.0, 0.0, lightness, color.alpha);
-    }
-    let saturation = chroma / (1.0 - (2.0 * lightness - 1.0).abs());
-    let hue = if max == red {
-        ((green - blue) / chroma).rem_euclid(6.0)
-    } else if max == green {
-        (blue - red) / chroma + 2.0
-    } else {
-        (red - green) / chroma + 4.0
-    };
-    Hsla::new(hue * 60.0, saturation.min(1.0), lightness, color.alpha)
-}
-
-/// The word GitHub prints before a workflow command's message.
-fn annotation_label(kind: LogAnnotationKind) -> Option<&'static str> {
-    match kind {
-        LogAnnotationKind::Error => Some("Error:"),
-        LogAnnotationKind::Warning => Some("Warning:"),
-        LogAnnotationKind::Notice => Some("Notice:"),
-        LogAnnotationKind::Debug => None,
-    }
-}
-
-/// A panel's title row's height: its tallest control with room around it.
-fn panel_header_height(scale: UiScale) -> Pixels {
-    control_height(scale) + scale.px(8.0)
-}
-
-/// A steps or annotations panel. Where the window is short it shrinks, down
-/// to its title row, before the log pane gives up its least height.
-fn panel(scale: UiScale) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_1()
-        .min_h(panel_header_height(scale) + px(1.0))
-        .overflow_hidden()
-}
-
-/// A panel's title row: a chevron that folds it and its name.
-fn panel_header(
-    id: &'static str,
-    theme: AppTheme,
-    scale: UiScale,
-    open: bool,
-    title: &'static str,
-) -> Stateful<Div> {
-    let quiet = theme.colors.foreground.secondary;
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .h(panel_header_height(scale))
-        .cursor_pointer()
-        .child(ui::icon(
-            if open {
-                ICON_CHEVRON_DOWN
-            } else {
-                ICON_CHEVRON_RIGHT
-            },
-            quiet,
-            scale.scale_f32(12.0),
-        ))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(theme.ui_text(TypeScale::CAPTION))
-                .text_color(quiet)
-                .child(title),
-        )
-}
-
-/// Rows in a list `height` tall that scrolls past it, and shrinks with its
-/// panel on a short window.
-fn capped_list(
-    id: &'static str,
-    scroll: &ScrollHandle,
-    theme: AppTheme,
-    height: Pixels,
-    rows: Vec<AnyElement>,
-) -> Div {
-    div()
-        .flex_shrink_1()
-        .min_h(px(0.0))
-        .h(height)
-        .child(ui::scrollable(
-            id,
-            scroll,
-            theme,
-            div().flex().flex_col().children(rows),
-        ))
-}
-
-fn annotation_row(
-    index: usize,
-    annotation: &JobAnnotation,
-    theme: AppTheme,
-    scale: UiScale,
-    palette: &FlowPalette,
-) -> AnyElement {
-    let (glyph, color, label) = Level::of(annotation).look(theme, palette);
-    let quiet = theme.colors.foreground.secondary;
-    let title = annotation
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or(label)
-        .to_string();
-    let message = annotation.message.trim().to_string();
-    let location = if annotation.path.is_empty() {
-        None
-    } else {
-        Some(format!("{}:{}", annotation.path, annotation.start_line))
-    };
-    div()
-        .id(("gh-job-annotation", index))
-        .relative()
-        .w_full()
-        .h(scale.px(ANNOTATION_ROW_HEIGHT))
-        .flex()
-        .flex_none()
-        .flex_col()
-        .justify_center()
-        .gap_0p5()
-        .pl(scale.px(14.0))
-        .pr_3()
-        .bg(composite_over(
-            theme.colors.surface.canvas,
-            with_alpha(color, if theme.is_dark { 0.07 } else { 0.05 }),
-        ))
-        .border_b_1()
-        .border_color(theme.colors.stroke.subtle)
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                .w(scale.px(2.0))
-                .bg(color),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_w_0()
-                .child(ui::icon(glyph, color, scale.scale_f32(13.0)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(div().flex_1())
-                .children(location.map(|location| {
-                    div()
-                        .flex_none()
-                        .max_w(scale.px(360.0))
-                        .truncate()
-                        .font_family(UI_MONOSPACE_FONT_FAMILY)
-                        .text_size(theme.ui_text(TypeScale::CAPTION))
-                        .text_color(quiet)
-                        .child(location)
-                })),
-        )
-        .child(
-            div()
-                .pl(scale.px(21.0))
-                .min_w_0()
-                .truncate()
-                .text_size(theme.ui_text(TypeScale::CAPTION))
-                .text_color(quiet)
-                .child(message.clone()),
-        )
-        .when(!message.is_empty(), |row| {
-            row.gitcomet_tooltip(theme, message.into())
-        })
-        .into_any_element()
-}
-
-/// A runner label, as GitHub sets them.
-fn chip(theme: AppTheme, text: String) -> Div {
-    div()
-        .flex_none()
-        .px_1p5()
-        .rounded(px(theme.radii.row))
-        .border_1()
-        .border_color(theme.colors.stroke.subtle)
-        .bg(theme.colors.surface.input)
-        .font_family(UI_MONOSPACE_FONT_FAMILY)
-        .text_size(theme.ui_text(TypeScale::CAPTION))
-        .text_color(theme.colors.foreground.secondary)
-        .child(text)
-}
-
-/// A calm tinted strip: what to know, and what to do about it.
-fn banner(
-    theme: AppTheme,
-    tone: Rgba,
-    glyph: AnyElement,
-    text: SharedString,
-    action: Option<Stateful<Div>>,
-) -> Div {
-    let (fill, edge) = if theme.is_dark {
-        (0.1, 0.35)
-    } else {
-        (0.07, 0.3)
-    };
-    div()
-        .flex()
-        .flex_none()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .mx_3()
-        .mt_2()
-        .mb_1()
-        .px_3()
-        .py_2()
-        .rounded(px(theme.radii.panel))
-        .border_1()
-        .border_color(with_alpha(tone, edge))
-        .bg(composite_over(
-            theme.colors.surface.canvas,
-            with_alpha(tone, fill),
-        ))
-        .child(glyph)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(160.0))
-                .text_color(theme.colors.foreground.primary)
-                .child(text),
-        )
-        .children(action)
 }
 
 fn now_secs() -> i64 {
@@ -2422,8 +2181,6 @@ fn now_secs() -> i64 {
         })
 }
 
-/// Seconds a job or step ran: start to finish, or start to `now` while it
-/// is `live`.
 fn span_secs(started: Option<&str>, completed: Option<&str>, live: bool, now: i64) -> Option<i64> {
     if completed.is_some() {
         return style::duration_between(started, completed);
@@ -2432,7 +2189,6 @@ fn span_secs(started: Option<&str>, completed: Option<&str>, live: bool, now: i6
     live.then(|| (now - started).max(0))
 }
 
-/// The step windows the log parser places lines in.
 fn step_windows(steps: &[WorkflowStep]) -> Vec<StepWindow> {
     steps
         .iter()
@@ -2451,9 +2207,6 @@ fn failed_step(steps: &[WorkflowStep]) -> Option<&WorkflowStep> {
         .find(|step| ActionState::from_api(&step.status, step.conclusion.as_deref()).is_failure())
 }
 
-/// Where a failure shows in the log: the first error in the first failed
-/// step, else that step's last line, where runners print why it stopped;
-/// failing a step with output, the job's first error if the job failed.
 fn failure_line(log: &ParsedJobLog, steps: &[WorkflowStep], job_failed: bool) -> Option<usize> {
     let range = failed_step(steps)
         .and_then(|step| log.line_range_for_step(step.number))
@@ -2470,41 +2223,6 @@ fn failure_line(log: &ParsedJobLog, steps: &[WorkflowStep], job_failed: bool) ->
     }
 }
 
-/// Byte offset of the first match of ASCII `needle` at or after `from`,
-/// ignoring ASCII case. A match always starts and ends on a character
-/// boundary: ASCII bytes never occur inside a multi-byte character.
-fn find_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    (from..=haystack.len() - needle.len())
-        .find(|&start| haystack[start..start + needle.len()].eq_ignore_ascii_case(needle))
-}
-
-/// The match after (`forward`) or before the current one, wrapping round
-/// either end; from no match, the first or the last.
-fn step_match(active: Option<usize>, count: usize, forward: bool) -> Option<usize> {
-    if count == 0 {
-        return None;
-    }
-    Some(match (active, forward) {
-        (None, true) => 0,
-        (None, false) => count - 1,
-        (Some(index), true) => (index + 1) % count,
-        (Some(index), false) => (index % count + count - 1) % count,
-    })
-}
-
-/// The first match at or below line `from`, else the first of all.
-fn first_match_from(matches: &[usize], from: usize) -> Option<usize> {
-    if matches.is_empty() {
-        return None;
-    }
-    let at = matches.partition_point(|&line| line < from);
-    Some(if at == matches.len() { 0 } else { at })
-}
-
-/// Folds or unfolds group `id`; true when it is now folded.
 fn toggle_group(collapsed: &mut HashSet<usize>, id: usize) -> bool {
     if collapsed.remove(&id) {
         false
@@ -2514,109 +2232,22 @@ fn toggle_group(collapsed: &mut HashSet<usize>, id: usize) -> bool {
     }
 }
 
-/// Unfolds every group around `line`; true when one was folded.
 fn reveal_line(collapsed: &mut HashSet<usize>, log: &ParsedJobLog, line_index: usize) -> bool {
     log.enclosing_groups(line_index)
         .into_iter()
         .fold(false, |unfolded, id| collapsed.remove(&id) | unfolded)
 }
 
-/// The width in monospace cells of the widest of the `visible` lines.
-fn widest_cells(visible: &[usize], widths: &[u16]) -> u16 {
-    visible
-        .iter()
-        .filter_map(|&line| widths.get(line).copied())
-        .max()
-        .unwrap_or(0)
-}
-
-/// `lines` as text, one per line, each after its timestamp when asked.
-fn lines_text(log: &ParsedJobLog, lines: &[usize], timestamps: bool) -> String {
-    let mut text = String::new();
-    for (count, line) in lines
-        .iter()
-        .filter_map(|&index| log.lines.get(index))
-        .enumerate()
-    {
-        if count != 0 {
-            text.push('\n');
-        }
-        if timestamps && let Some(timestamp) = &line.timestamp {
-            text.push_str(timestamp);
-            text.push(' ');
-        }
-        text.push_str(&line.plain);
-    }
-    text
-}
-
-/// A line's highlights for [`StyledText`]: its ANSI runs (`resolve` gives
-/// `None` for plain text), split where search matches begin and end, with
-/// `match_style` laid over the matched parts. Only the first `drawn` bytes
-/// count. Ranges come out sorted and disjoint, as `StyledText` needs.
-fn line_highlights(
-    spans: &[StyledSpan],
-    drawn: usize,
-    matches: &[Range<usize>],
-    mut resolve: impl FnMut(&AnsiStyle) -> Option<HighlightStyle>,
-    match_style: HighlightStyle,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut highlights = Vec::new();
-    let mut push = |range: Range<usize>, style: Option<HighlightStyle>| {
-        if let Some(style) = style.filter(|_| !range.is_empty()) {
-            highlights.push((range, style));
-        }
-    };
-    let mut next_match = 0;
-    let mut offset = 0;
-    for span in spans {
-        let start = offset;
-        offset += span.text.len();
-        let end = offset.min(drawn);
-        if start >= end {
-            if start >= drawn {
-                break;
-            }
-            continue;
-        }
-        let base = resolve(&span.style);
-        let matched = HighlightStyle {
-            font_weight: base.and_then(|base| base.font_weight),
-            font_style: base.and_then(|base| base.font_style),
-            underline: base.and_then(|base| base.underline),
-            ..match_style
-        };
-        let mut cursor = start;
-        while cursor < end {
-            while matches
-                .get(next_match)
-                .is_some_and(|range| range.end <= cursor)
-            {
-                next_match += 1;
-            }
-            match matches.get(next_match) {
-                Some(range) if range.start < end => {
-                    let match_start = range.start.max(cursor);
-                    let match_end = range.end.min(end);
-                    push(cursor..match_start, base);
-                    push(match_start..match_end, Some(matched));
-                    cursor = match_end;
-                }
-                _ => {
-                    push(cursor..end, base);
-                    cursor = end;
-                }
-            }
-        }
-    }
-    highlights
-}
-
 #[cfg(test)]
 mod tests {
+    use super::rows::{hsla, line_highlights, slice_highlights};
+    use super::search::{PAGE_ROWS, wrap_line_slices};
     use super::*;
+    use crate::actions::logs::{AnsiColor, AnsiStyle};
+    use gitcomet_ui_kit::ScrollbarMarkerKind;
+    use gitcomet_ui_kit::gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
     use gitcomet_ui_kit::test_support::refresh_and_draw;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use gitcomet_ui_kit::theme::WCAG_AA_TEXT;
 
     fn step(number: u64, conclusion: Option<&str>, times: Option<(&str, &str)>) -> WorkflowStep {
         WorkflowStep {
@@ -2689,7 +2320,6 @@ mod tests {
         assert_eq!(step_match(Some(1), 3, false), Some(0));
         assert_eq!(step_match(Some(0), 1, true), Some(0));
         assert_eq!(step_match(Some(0), 1, false), Some(0));
-        // A stale index past a shrunken match list still lands inside it.
         assert_eq!(step_match(Some(7), 3, false), Some(0));
 
         let matches = [4, 9, 15];
@@ -2725,7 +2355,6 @@ mod tests {
 
     #[test]
     fn unicode_queries_fold_case_and_highlight_every_hit() {
-        // Either case finds the other, and the spans drawn are the hits.
         let line = "Échec: build ÉCHEC échec";
         let hits: Vec<_> = match_ranges(line, "échec")
             .into_iter()
@@ -2734,23 +2363,18 @@ mod tests {
         assert_eq!(hits, ["Échec", "ÉCHEC", "échec"]);
         assert_eq!(match_ranges("échec", "ÉCHEC"), vec![0..6]);
         assert!(contains("Erreur : Échec du test", "échec"));
-        // A final sigma folds like any other, whichever side it is on.
         assert!(contains("ΚΑΛΩΣ ΗΡΘΑΤΕ", "καλως"));
         assert!(contains("καλως ηρθατε", "ΚΑΛΩΣ"));
         assert!(!contains("plain ascii log", "é"));
         assert!(match_ranges("plain ascii log", "é").is_empty());
-        // A character whose lowercase is longer maps back whole: İ (2 bytes)
-        // folds to i + U+0307 (3 bytes).
         assert_eq!(match_ranges("xİy", "İy"), vec![1..4]);
         assert_eq!(match_ranges("İİ", "i\u{307}"), vec![0..2, 2..4]);
-        // ASCII text around the hit keeps its byte offsets.
         let line = "run: Fehler in Schritt «Größe»";
         let ranges = match_ranges(line, "GRÖSSE");
         assert!(ranges.is_empty(), "ß is not folded to ss");
         let ranges = match_ranges(line, "GRÖßE");
         assert_eq!(&line[ranges[0].clone()], "Größe");
 
-        // Highlights cover exactly the matched bytes of a styled line.
         let mut ink = LogInk::new(AppTheme::gitcomet_dark());
         let line = &ParsedJobLog::parse("\x1b[31mÉchec\x1b[0m: échec", &[]).lines[0];
         let ranges = match_ranges(&line.plain, "ÉCHEC");
@@ -2773,6 +2397,124 @@ mod tests {
     }
 
     #[test]
+    fn wrap_mapping_preserves_utf8_boundaries_ansi_and_search_highlights() {
+        let mut ink = LogInk::new(AppTheme::gitcomet_dark());
+        let raw = "\x1b[31merror: very long diagnostic message with\x1b[0m needle inside wrapped output\nshort";
+        let log = ParsedJobLog::parse(raw, &[]);
+        let wrapped = build_wrap_rows(&log, &[0, 1], 32);
+        assert!(
+            wrapped.rows.len() > 2,
+            "long line must split into multiple visual rows"
+        );
+
+        // Rejoining all slices of logical line 0 reproduces its exact plain text.
+        let mut rebuilt = String::new();
+        for (i, row) in wrapped.rows.iter().filter(|r| r.line == 0).enumerate() {
+            assert_eq!(row.continuation, i > 0);
+            rebuilt.push_str(&log.lines[0].plain[row.byte_range()]);
+        }
+        assert_eq!(rebuilt, log.lines[0].plain);
+
+        // O(log N) lookup maps logical lines back to their first visual row.
+        assert_eq!(
+            visual_row_for_line(0, &[0, 1], Some(&wrapped.rows)),
+            Some(0)
+        );
+        let line1_first = wrapped.rows.iter().position(|r| r.line == 1).unwrap();
+        assert_eq!(
+            visual_row_for_line(1, &[0, 1], Some(&wrapped.rows)),
+            Some(line1_first)
+        );
+
+        // ANSI + search highlights slice and rebase cleanly across every wrapped visual row.
+        let base = ink.text;
+        let match_style = ink.match_style(true);
+        let ranges = match_ranges(&log.lines[0].plain, "needle");
+        let full = line_highlights(
+            &log.lines[0].spans,
+            log.lines[0].plain.len(),
+            &ranges,
+            |s| ink.highlight(s, base),
+            match_style,
+        );
+        let mut saw_match_highlight = false;
+        for row in wrapped.rows.iter().filter(|r| r.line == 0) {
+            let sliced = slice_highlights(&full, row.byte_range());
+            let slice_len = row.byte_range().len();
+            for (r, style) in &sliced {
+                assert!(r.start < r.end && r.end <= slice_len);
+                if style.background_color == match_style.background_color {
+                    saw_match_highlight = true;
+                }
+            }
+        }
+        assert!(
+            saw_match_highlight,
+            "search highlight must survive line wrap slicing"
+        );
+
+        // Unbroken multi-byte UTF-8 runs split on valid char boundaries.
+        let unicode_text = "ビルド失敗".repeat(8);
+        let unicode_slices = wrap_line_slices(&unicode_text, 12);
+        assert!(unicode_slices.len() > 2);
+        let joined: String = unicode_slices
+            .iter()
+            .map(|r| &unicode_text[r.clone()])
+            .collect();
+        assert_eq!(joined, unicode_text);
+    }
+
+    #[test]
+    fn scrollbar_markers_map_errors_warnings_and_matches_in_wrapped_and_unwrapped_modes() {
+        let text = format!(
+            "ok\n::warning::warn one\n{}\n::error::boom\nmatch_me",
+            "x".repeat(90)
+        );
+        let log = ParsedJobLog::parse(&text, &[]);
+        let visible = vec![0, 1, 2, 3, 4];
+        let unwrapped_markers = build_scrollbar_markers(
+            visible.len(),
+            &visible,
+            None,
+            &log.error_lines,
+            &log.warning_lines,
+            &[4],
+        );
+        assert!(
+            unwrapped_markers
+                .iter()
+                .any(|m| m.kind == ScrollbarMarkerKind::Remove)
+        );
+        assert!(
+            unwrapped_markers
+                .iter()
+                .any(|m| m.kind == ScrollbarMarkerKind::Modify)
+        );
+        assert!(
+            unwrapped_markers
+                .iter()
+                .any(|m| m.kind == ScrollbarMarkerKind::Add)
+        );
+
+        let wrapped = build_wrap_rows(&log, &visible, 32);
+        let wrapped_markers = build_scrollbar_markers(
+            wrapped.rows.len(),
+            &visible,
+            Some(&wrapped.rows),
+            &log.error_lines,
+            &log.warning_lines,
+            &[4],
+        );
+        let err_marker = wrapped_markers
+            .iter()
+            .find(|m| m.kind == ScrollbarMarkerKind::Remove)
+            .expect("error marker in wrapped mode");
+        let err_row = visual_row_for_line(3, &visible, Some(&wrapped.rows)).unwrap();
+        let expected_start = err_row as f32 / wrapped.rows.len() as f32;
+        assert!((err_marker.start - expected_start).abs() < 0.01);
+    }
+
+    #[test]
     fn scope_search_finds_lines_off_any_fold() {
         let log = ParsedJobLog::parse(
             "one\n::group::G\nÉCHEC inside\n::endgroup::\nlast échec",
@@ -2792,7 +2534,6 @@ mod tests {
             "top\n::group::Outer\n##[group]Inner\nneedle\n##[endgroup]\nouter body\n::endgroup::\nafter",
             &[],
         );
-        // Lines: 0 top, 1 Outer, 2 Inner, 3 needle, 4 outer body, 5 after.
         let mut collapsed: HashSet<usize> = log.groups.iter().map(|group| group.id).collect();
         assert_eq!(log.visible_lines(&collapsed, None, false), vec![0, 1, 5]);
 
@@ -2808,7 +2549,6 @@ mod tests {
         );
         assert!(toggle_group(&mut collapsed, 0));
         assert_eq!(log.visible_lines(&collapsed, None, false), vec![0, 1, 5]);
-        // The inner group stays open under its folded parent.
         assert!(!collapsed.contains(&1));
 
         let mut collapsed = HashSet::from([0, 1]);
@@ -2816,7 +2556,6 @@ mod tests {
         assert!(collapsed.is_empty());
         assert!(!reveal_line(&mut collapsed, &log, 3));
         let mut collapsed = HashSet::from([1]);
-        // A header's own fold is not around it.
         assert!(!reveal_line(&mut collapsed, &log, 2));
         assert_eq!(collapsed, HashSet::from([1]));
     }
@@ -2849,8 +2588,6 @@ mod tests {
         assert_eq!(highlights[0].1.color, Some(hsla(red_ink)));
         assert_eq!(highlights[0].1.font_weight, Some(FontWeight::BOLD));
         assert_eq!(highlights[0].1.background_color, None);
-        // Matched text drops the ANSI hue for the theme's readable ink but
-        // keeps the weight, across the span boundary.
         for (_, style) in &highlights[1..] {
             assert_eq!(style.color, match_style.color);
             assert_eq!(
@@ -2868,7 +2605,6 @@ mod tests {
         assert_ne!(ink.highlight(&red, base), None);
         assert_eq!(ink.highlight(&AnsiStyle::default(), base), None);
 
-        // Plain text outside matches takes the row's colour: no highlight.
         let plain = &ParsedJobLog::parse("plain text here", &[]).lines[0];
         let matches = match_ranges(&plain.plain, "text");
         let passive = ink.match_style(false);
@@ -2886,7 +2622,6 @@ mod tests {
             Some(hsla(ink.palette.log_match_bg))
         );
 
-        // Nothing past the drawn bytes.
         let highlights = line_highlights(
             &line.spans,
             4,
@@ -2981,8 +2716,6 @@ mod tests {
         );
         assert_eq!(lines_text(&log.log, &[0, 2], false), "a\nmid");
         assert_eq!(lines_text(&log.log, &[1], true), "00:00:02 much longer");
-        // "a" and "mid" at depth 0 take two fold cells; the error adds its
-        // "Error:" label and a space.
         assert_eq!(log.widths, [3, 2 + 7 + 11, 5]);
         assert_eq!(widest_cells(&[0, 1, 2], &log.widths), 20);
         assert_eq!(widest_cells(&[0, 2], &log.widths), 5);
@@ -2997,7 +2730,6 @@ mod tests {
         assert_eq!(cells("\tx"), 5);
         assert_eq!(cells("ビルド失敗 ✅"), 13);
         let log = ParsedLog::new(&format!("{}\nshort", "x".repeat(MAX_DRAWN_BYTES + 10)), &[]);
-        // Past the drawn bytes a line counts as its elision note.
         assert_eq!(usize::from(log.widths[0]), MAX_DRAWN_BYTES + 24 + 2);
 
         let scale = UiScale::from_percent(100);
@@ -3007,7 +2739,6 @@ mod tests {
             gutters,
             metrics.accent + metrics.line_numbers + metrics.timestamp + metrics.indent * 1.5
         );
-        // Each cell adds an advance, rounded up so the end is never cut.
         let wide = metrics.row_width(log.widths[0]);
         let advance = f32::from(metrics.font) * MONO_ADVANCE;
         assert!(wide - gutters >= px(advance * f32::from(log.widths[0])));
@@ -3043,7 +2774,6 @@ mod tests {
                     );
                 }
             }
-            // Without a wash, the tool's ink is kept as lifted for the log.
             let red = AnsiStyle {
                 fg: AnsiColor::Named(1),
                 ..AnsiStyle::default()
@@ -3056,7 +2786,7 @@ mod tests {
     }
 
     #[test]
-    fn log_keys_scroll_and_search() {
+    fn log_keys_scroll_search_and_step_errors() {
         let key = |key: &str, key_char: Option<&str>, modifiers: Modifiers| {
             log_key(&Keystroke {
                 modifiers,
@@ -3066,6 +2796,7 @@ mod tests {
         };
         let none = Modifiers::default();
         let shift = Modifiers::shift();
+        let alt = Modifiers::alt();
         let scroll = |step| Some(LogKey::Scroll(step));
         assert_eq!(key("up", None, none), scroll(Step::By(-1)));
         assert_eq!(key("k", Some("k"), none), scroll(Step::By(-1)));
@@ -3077,10 +2808,11 @@ mod tests {
         assert_eq!(key("g", Some("g"), none), scroll(Step::First));
         assert_eq!(key("end", None, none), scroll(Step::Last));
         assert_eq!(key("g", Some("G"), shift), scroll(Step::Last));
-        // Caps Lock types G without Shift.
         assert_eq!(key("g", Some("G"), none), scroll(Step::Last));
         assert_eq!(key("/", Some("/"), none), Some(LogKey::Search));
         assert_eq!(key("7", Some("/"), shift), Some(LogKey::Search));
+        assert_eq!(key("up", None, alt), Some(LogKey::PrevError));
+        assert_eq!(key("down", None, alt), Some(LogKey::NextError));
         assert_eq!(key("j", None, Modifiers::control()), None);
         assert_eq!(key("down", None, shift), None);
         assert_eq!(key("x", Some("x"), none), None);
@@ -3089,7 +2821,6 @@ mod tests {
         assert_eq!(page_rows(px(0.0), row), PAGE_ROWS);
         assert_eq!(page_rows(px(410.0), row), 19);
         assert_eq!(page_rows(px(25.0), row), 1);
-        // Offsets run negative downwards and stop at either end.
         assert_eq!(scrolled(px(0.0), px(20.0), px(100.0)), px(-20.0));
         assert_eq!(scrolled(px(-90.0), px(20.0), px(100.0)), px(-100.0));
         assert_eq!(scrolled(px(-10.0), px(-20.0), px(100.0)), px(0.0));
@@ -3160,7 +2891,6 @@ mod tests {
         })
     }
 
-    /// A finished job's log, parsed.
     fn open_log<'a>(
         cx: &'a mut TestAppContext,
         text: &str,
@@ -3184,12 +2914,10 @@ mod tests {
         assert!(ticking(cx));
         view.update_in(cx, |view, _, cx| view.set_suspended(true, cx));
         assert!(!ticking(cx));
-        // An update while hidden does not restart it.
         view.update_in(cx, |view, _, cx| view.set_job(running.clone(), false, cx));
         assert!(!ticking(cx));
         view.update_in(cx, |view, _, cx| view.set_suspended(false, cx));
         assert!(ticking(cx));
-        // Shown with nothing running, there is nothing to tick.
         view.update_in(cx, |view, _, cx| {
             view.set_job(job("completed", Some("success"), Vec::new()), false, cx);
             view.set_suspended(true, cx);
@@ -3204,20 +2932,17 @@ mod tests {
             cx,
             "start\n::group::Tests\nÉchec: test_a\nok\n::endgroup::\nfinal échec",
         );
-        // Lines: 0 start, 1 Tests, 2 Échec: test_a, 3 ok, 4 final échec.
         view.update_in(cx, |view, _, cx| {
             assert_eq!(view.visible, [0, 1, 4]);
             assert_eq!(*view.scope, [0, 1, 2, 3, 4]);
             view.query = "ÉCHEC".into();
             view.refresh_matches(0, Reveal::Match, cx);
-            // Nothing is searched on the main thread.
             assert!(view.matches.is_empty() && view.matcher.is_none());
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert_eq!(view.matches, [2, 4]);
             assert_eq!(view.active_match, Some(0));
-            // The current match opened the group folding it.
             assert_eq!(view.visible, [0, 1, 2, 3, 4]);
             let LogState::Ready { log, .. } = &view.logs else {
                 panic!("the log is shown");
@@ -3230,7 +2955,6 @@ mod tests {
             assert_eq!(matcher.ranges(&log.log.lines[4].plain), vec![6..12]);
         });
         refresh_and_draw(cx);
-        // Rows drew with the match styling, and moving on restyles them.
         view.update_in(cx, |view, _, cx| {
             assert!(view.rows.peek(&2).is_some_and(|row| row.active));
             assert!(view.rows.peek(&4).is_some_and(|row| !row.active));
@@ -3241,7 +2965,6 @@ mod tests {
             assert!(view.rows.peek(&2).is_some_and(|row| !row.active));
             assert!(view.rows.peek(&4).is_some_and(|row| row.active));
         });
-        // Only the latest of several searches lands.
         view.update_in(cx, |view, _, cx| {
             view.query = "ok".into();
             view.refresh_matches(0, Reveal::Nothing, cx);
@@ -3262,11 +2985,9 @@ mod tests {
             cx,
             "::group::Lint\n::warning::unused import\nchecking\n::group::Inner\n::error::broken\n::endgroup::\n::endgroup::\ndone",
         );
-        // Lines: 0 Lint, 1 unused import, 2 checking, 3 Inner, 4 broken, 5 done.
         view.update_in(cx, |view, _, cx| {
             assert_eq!(view.visible, [0, 5]);
             view.toggle_problems(cx);
-            // Both problems show though every group stays folded.
             assert_eq!(view.visible, [1, 4]);
             assert_eq!(*view.scope, [1, 4]);
             assert_eq!(view.collapsed, HashSet::from([0, 1]));
@@ -3276,6 +2997,78 @@ mod tests {
             view.toggle_problems(cx);
             assert_eq!(view.visible, [0, 5]);
             assert_eq!(*view.scope, [0, 1, 2, 3, 4, 5]);
+        });
+    }
+
+    #[gpui::test]
+    fn annotations_auto_collapse_without_failures_and_steps_collapse_to_sticky_breadcrumb(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(JobLogView::new);
+        let steps = vec![
+            step(
+                1,
+                Some("success"),
+                Some(("1970-01-01T00:00:01Z", "1970-01-01T00:00:02Z")),
+            ),
+            step(
+                2,
+                Some("failure"),
+                Some(("1970-01-01T00:00:03Z", "1970-01-01T00:00:04Z")),
+            ),
+        ];
+        view.update_in(cx, |view, _, cx| {
+            view.set_job(job("completed", Some("failure"), steps), false, cx);
+            view.set_annotations(
+                vec![JobAnnotation {
+                    path: "src/lib.rs".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    annotation_level: "warning".into(),
+                    message: "warn only".into(),
+                    title: None,
+                    raw_details: None,
+                }],
+                cx,
+            );
+            assert!(
+                !view.annotations_open,
+                "warning-only annotations should start collapsed"
+            );
+            view.set_logs(
+                log_result(
+                    "1970-01-01T00:00:01Z ::error::first\n1970-01-01T00:00:03Z ::error::second",
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Collapse steps -> sticky breadcrumb bar renders inside the log pane.
+        view.update_in(cx, |view, _, cx| {
+            view.steps_open = false;
+            cx.notify();
+        });
+        refresh_and_draw(cx);
+        assert!(cx.debug_bounds("gh-job-step-breadcrumb").is_some());
+
+        // Prev / Next error navigation steps through errors and selects the line.
+        view.update_in(cx, |view, _, cx| {
+            view.go_to_error(true, cx);
+            assert_eq!(view.selected_line, Some(0));
+            view.go_to_error(true, cx);
+            assert_eq!(view.selected_line, Some(1));
+            view.go_to_error(false, cx);
+            assert_eq!(view.selected_line, Some(0));
+        });
+
+        // Toggle wrap runs off-thread and renders wrapped rows cleanly.
+        view.update_in(cx, |view, _, cx| view.toggle_wrap(cx));
+        cx.run_until_parked();
+        refresh_and_draw(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.wrap);
+            assert!(view.wrapped.is_some());
         });
     }
 
@@ -3331,7 +3124,6 @@ mod tests {
             view.search.read(cx).focus_handle().is_focused(window)
         });
         assert!(searching, "/ focuses the search field");
-        // Keys typed in the field are its own.
         cx.simulate_keystrokes("j");
         assert_eq!(offset(cx), 0.0);
     }
@@ -3366,13 +3158,204 @@ mod tests {
         let least = view.update_in(cx, |_, _, cx| UiScale::current(cx).px(LOG_MIN_HEIGHT));
         assert!(pane.size.height >= least - px(0.5), "{pane:?}");
         assert!(pane.bottom() <= height + px(0.5), "{pane:?}");
-        // Taller, the panels take their capped heights back and the log the
-        // rest.
         cx.simulate_resize(size(px(1280.0), px(1400.0)));
         refresh_and_draw(cx);
         let tall = cx
             .debug_bounds("gh-job-log-pane")
             .expect("the log pane is drawn");
         assert!(tall.size.height > pane.size.height + px(500.0), "{tall:?}");
+    }
+
+    #[gpui::test]
+    fn deferred_scroll_lands_after_async_wrap_on_reveal_and_toggle(cx: &mut TestAppContext) {
+        let mut lines = Vec::new();
+        for i in 0..120 {
+            lines.push(format!("prefix {i} {}", "a".repeat(160)));
+        }
+        lines.push("##[group]Hidden failures".to_string());
+        for i in 0..10 {
+            lines.push(format!("inside group {i} {}", "b".repeat(160)));
+        }
+        lines.push("::error::hidden boom inside folded group".to_string());
+        lines.push("##[endgroup]".to_string());
+        let error_line = 120 + 1 + 10;
+        let text = lines.join("\n");
+
+        let (view, cx) = open_log(cx, &text);
+        cx.simulate_resize(size(px(560.0), px(400.0)));
+        refresh_and_draw(cx);
+
+        // 1. Scroll down in unwrapped mode, then toggle Wrap ON -> deferred anchor lands after async wrap.
+        view.update_in(cx, |view, _, cx| {
+            view.scroll.scroll_to_item(40, ScrollStrategy::Top);
+            view.toggle_wrap(cx);
+            assert!(view.wrap);
+            assert!(
+                view.pending_scroll.is_some(),
+                "toggle_wrap(ON) must defer scroll target while async wrap is in flight"
+            );
+        });
+        cx.run_until_parked();
+        refresh_and_draw(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.wrapped.is_some());
+            assert!(view.pending_scroll.is_none());
+            assert_eq!(view.top_line(), 40);
+        });
+
+        // 2. While wrap == true, reveal() a line inside a folded group:
+        //    recompute_visible clears stale `wrapped`, records pending_scroll, and lands on the
+        //    wrapped visual row once async wrap completes.
+        view.update_in(cx, |view, _, cx| {
+            view.reveal(error_line, ScrollStrategy::Center, cx);
+            assert!(
+                view.wrapped.is_none(),
+                "recompute_visible must clear stale wrapped rows immediately"
+            );
+            assert_eq!(
+                view.pending_scroll,
+                Some((error_line, ScrollStrategy::Center))
+            );
+        });
+        cx.run_until_parked();
+        refresh_and_draw(cx);
+        let expected_row = view.read_with(cx, |view, _| {
+            assert!(view.pending_scroll.is_none());
+            let wrapped = view.active_wrapped_rows().expect("wrapped rows built");
+            let row = visual_row_for_line(error_line, &view.visible, Some(wrapped))
+                .expect("revealed line present in wrapped rows");
+            let top = view.top_line();
+            assert!(
+                top > 40 && top <= error_line,
+                "expected viewport to scroll near revealed error_line {error_line}, got top_line {top}"
+            );
+            row
+        });
+        assert!(
+            expected_row > error_line,
+            "wrapped lines expand visual row index"
+        );
+    }
+
+    #[gpui::test]
+    fn step_breadcrumb_navigation_skips_empty_skipped_and_out_of_scope_steps(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(JobLogView::new);
+        let s1 = WorkflowStep {
+            name: "Setup".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            number: 1,
+            started_at: Some("1970-01-01T00:00:00Z".into()),
+            completed_at: Some("1970-01-01T00:00:02Z".into()),
+        };
+        let s2_skipped = WorkflowStep {
+            name: "Skipped".into(),
+            status: "completed".into(),
+            conclusion: Some("skipped".into()),
+            number: 2,
+            started_at: None,
+            completed_at: None,
+        };
+        let s3_info_only = WorkflowStep {
+            name: "Build".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            number: 3,
+            started_at: Some("1970-01-01T00:00:03Z".into()),
+            completed_at: Some("1970-01-01T00:00:05Z".into()),
+        };
+        let s4_failed = WorkflowStep {
+            name: "Test".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            number: 4,
+            started_at: Some("1970-01-01T00:00:06Z".into()),
+            completed_at: Some("1970-01-01T00:00:08Z".into()),
+        };
+        let text = "\
+1970-01-01T00:00:01Z ::warning::setup warn
+1970-01-01T00:00:04Z compiling cleanly
+1970-01-01T00:00:07Z ::error::test failed";
+
+        view.update_in(cx, |view, _, cx| {
+            view.set_job(
+                job(
+                    "completed",
+                    Some("failure"),
+                    vec![s1, s2_skipped, s3_info_only, s4_failed],
+                ),
+                false,
+                cx,
+            );
+            view.set_logs(log_result(text), cx);
+        });
+        cx.run_until_parked();
+        refresh_and_draw(cx);
+
+        // Start at step 1; Next skips empty/skipped step 2 and lands on step 3.
+        view.update_in(cx, |view, _, cx| {
+            view.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            assert_eq!(view.active_step().map(|s| s.number), Some(1));
+            view.step_breadcrumb_navigate(1, cx);
+            assert_eq!(view.active_step().map(|s| s.number), Some(3));
+            // Prev skips step 2 again and returns to step 1.
+            view.step_breadcrumb_navigate(-1, cx);
+            assert_eq!(view.active_step().map(|s| s.number), Some(1));
+        });
+
+        // Under problems_only, step 3 has no errors/warnings -> Next skips BOTH step 2 and step 3 to land on step 4!
+        view.update_in(cx, |view, _, cx| {
+            view.toggle_problems(cx);
+            assert_eq!(view.active_step().map(|s| s.number), Some(1));
+            view.step_breadcrumb_navigate(1, cx);
+            assert_eq!(view.active_step().map(|s| s.number), Some(4));
+            view.step_breadcrumb_navigate(-1, cx);
+            assert_eq!(view.active_step().map(|s| s.number), Some(1));
+        });
+    }
+
+    #[test]
+    fn quick_copy_right_inset_stays_pinned_to_visible_viewport_in_unwrapped_mode() {
+        let margin = px(6.0);
+        // Wrapped mode uses margin directly.
+        assert_eq!(
+            quick_copy_right_inset(None, px(800.0), px(0.0), margin),
+            margin
+        );
+        // Unwrapped row wider than viewport: button right edge = 4000 - inset = 794 (inside 800px viewport).
+        let inset_at_zero = quick_copy_right_inset(Some(px(4000.0)), px(800.0), px(0.0), margin);
+        assert_eq!(px(4000.0) - inset_at_zero, px(794.0));
+        // Scrolled right by 500px: button right edge in row coords = 1294 -> screen x = 794.
+        let inset_scrolled =
+            quick_copy_right_inset(Some(px(4000.0)), px(800.0), px(-500.0), margin);
+        assert_eq!(px(4000.0) - inset_scrolled - px(500.0), px(794.0));
+        // Narrow unwrapped row fits in viewport: stays at margin.
+        assert_eq!(
+            quick_copy_right_inset(Some(px(400.0)), px(800.0), px(0.0), margin),
+            margin
+        );
+    }
+
+    #[test]
+    fn scrollbar_markers_filter_visible_before_subsampling_large_error_sets() {
+        // 1,200 total errors across the full log (>= 512), but only 1 error is inside
+        // the filtered `visible` slice (at odd index 1001 which `step_by(2)` over the full
+        // error_lines list would skip).
+        let visible = vec![1000, 1001, 1002];
+        // Make only line 1001 an error in visible:
+        let filtered_errors: Vec<usize> = (0..1200).filter(|&i| i != 1000 && i != 1002).collect();
+        let markers =
+            build_scrollbar_markers(visible.len(), &visible, None, &filtered_errors, &[], &[]);
+        assert_eq!(
+            markers.len(),
+            1,
+            "filtered step error marker must not be dropped by full-log subsampling"
+        );
+        assert_eq!(
+            markers[0].kind,
+            gitcomet_ui_kit::ScrollbarMarkerKind::Remove
+        );
     }
 }

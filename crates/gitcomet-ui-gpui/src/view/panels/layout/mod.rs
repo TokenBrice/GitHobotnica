@@ -51,8 +51,14 @@ impl DetailsPaneView {
         scroll: &UniformListScrollHandle,
         list: gpui::UniformList,
     ) -> Stateful<Div> {
-        let list = restrict_scroll_to_vertical_axis(
-            list.w_full().h_full().min_h(px(0.0)).track_scroll(scroll),
+        let container_id: ElementId = container_id.into();
+        let list = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list(
+            (container_id.clone(), "smooth_scroll"),
+            crate::smooth_scroll::SmoothScrollAxis::Vertical,
+            scroll,
+            restrict_scroll_to_vertical_axis(
+                list.w_full().h_full().min_h(px(0.0)).track_scroll(scroll),
+            ),
         );
         Self::vertical_scroll_frame_content(theme, container_id, scrollbar_id, scroll, None, list)
     }

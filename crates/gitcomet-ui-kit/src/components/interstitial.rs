@@ -117,6 +117,12 @@ pub fn interstitial(
         if theme.is_dark { 0.86 } else { 0.74 },
     );
 
+    let mut card_shadows =
+        crate::elevation::elevation_shadows(theme, crate::elevation::ElevationLevel::Modal);
+    if let Some(specular) = card_shadows.iter_mut().find(|shadow| shadow.inset) {
+        *specular = crate::elevation::specular_top_highlight_inset(theme, 1.0);
+    }
+
     div()
         .id(id)
         .debug_selector(move || debug.clone())
@@ -140,12 +146,9 @@ pub fn interstitial(
                 .backdrop_blur(px(20.0))
                 .border_1()
                 .border_color(border_glow)
-                .rounded(px(theme.radii.panel))
+                .rounded(px(theme.radii.window))
                 .rounded_smoothing_ios()
-                .shadow(crate::elevation::elevation_shadows(
-                    theme,
-                    crate::elevation::ElevationLevel::Modal,
-                ))
+                .shadow(card_shadows)
                 .p_4()
                 .child(content),
         )

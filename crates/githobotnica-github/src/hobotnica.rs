@@ -507,5 +507,41 @@ pub(crate) fn comment_menu(
     );
 }
 
+fn build_log_snippet_draft(
+    context: &RepositoryViewContext,
+    title: String,
+    content: String,
+    branch: Option<&str>,
+    commit_sha: &str,
+    cx: &mut App,
+) -> Draft {
+    let mut draft = Draft::new(
+        context,
+        title,
+        content,
+        DraftKind::Commit {
+            commit_sha: commit_sha.to_owned(),
+        },
+        cx,
+    );
+    draft.untrusted_external = true;
+    if let Some(branch) = branch {
+        draft.branch = Some(branch.to_owned());
+    }
+    draft
+}
+
+pub(crate) fn send_log_snippet(
+    context: &RepositoryViewContext,
+    title: String,
+    content: String,
+    branch: Option<&str>,
+    commit_sha: &str,
+    cx: &mut App,
+) {
+    let draft = build_log_snippet_draft(context, title, content, branch, commit_sha, cx);
+    dispatch(context.window.clone(), draft, cx);
+}
+
 #[cfg(test)]
 mod tests;

@@ -5,26 +5,33 @@
 //! are painted on the GPU; job and matrix cards are real elements laid over
 //! them through the same transform, so every port lands on its card's border.
 
+mod minimap;
+mod paint;
+
+use self::minimap::render_minimap;
+use self::paint::{EdgeRoute, edge_routes, paint_edges, paint_grid, paint_ports};
 use crate::actions::style::{
-    ActionState, FlowMetrics, FlowPalette, duration_between, format_duration_secs,
+    ActionState, FlowMetrics, FlowPalette, duration_between, format_duration_secs, window_theme,
 };
-use crate::actions::workflow_graph::{DagEdge, DagNode, DagNodeKind, RuntimeJobInput, WorkflowDag};
+use crate::actions::workflow_graph::{DagNode, DagNodeKind, RuntimeJobInput, WorkflowDag};
 use crate::ui::{icon, pill};
 use crate::util::parse_timestamp;
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::components::{Button, ButtonStyle};
+use gitcomet_ui_kit::elevation::{ElevationLevel, elevation_shadows};
+use gitcomet_ui_kit::font_preferences::tabular_numerals_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Bounds, Context, Corners, CursorStyle, DispatchPhase, Div, Entity, EventEmitter,
-    FontWeight, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Path, PathBuilder, Pixels, Point, Rgba, ScrollWheelEvent, SharedString, Task,
-    Window, canvas, div, point, px, size, transparent_black,
+    AnyElement, BoxShadow, Context, CursorStyle, DispatchPhase, Div, Entity, EventEmitter,
+    FocusHandle, FontWeight, Hitbox, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, SharedString,
+    Task, Window, canvas, div, point, px, transparent_black,
 };
-use gitcomet_ui_kit::theme::{AppTheme, with_alpha};
+use gitcomet_ui_kit::theme::{AppTheme, composite_over, with_alpha};
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use gitcomet_ui_kit::zoom_wheel::{ZoomStep, ZoomWheel, is_zoom_wheel, on_zoom_wheel};
+use gitcomet_ui_kit::zoom_wheel::{ZoomStep, is_zoom_wheel, on_zoom_wheel};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,47 +40,28 @@ pub const MIN_ZOOM: f32 = 0.4;
 pub const MAX_ZOOM: f32 = 2.0;
 /// A fit never enlarges past 100%: a small graph keeps its natural size.
 const FIT_MAX_ZOOM: f32 = 1.0;
-/// The stops the toolbar and the wheel step through.
+/// The stops the toolbar buttons and keyboard zoom step through.
 const ZOOM_STEPS: [f32; 11] = [0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 /// Zooms closer than this are the same stop.
 const ZOOM_EPSILON: f32 = 1e-3;
 /// Room a fit leaves round the graph, past the layout's own padding.
 const FIT_MARGIN: f32 = 12.0;
-/// The dot grid's pitch in the graph's design pixels.
-const GRID_SPACING: f32 = 20.0;
-/// Dots never crowd closer than this on screen; zoomed far out the grid
-/// skips to every second (fourth, …) dot instead.
-const GRID_MIN_SPACING: f32 = 14.0;
-const GRID_DOT_RADIUS: f32 = 0.9;
 const WELL_MIN_HEIGHT: f32 = 180.0;
 const WELL_MAX_HEIGHT: f32 = 560.0;
-/// Edges leave and enter cards level, bending at least this far out.
-const EDGE_MIN_BEND: f32 = 32.0;
-/// A detour runs this far off the cards it passes: midway into the gap
-/// between two stacked cards.
-const DETOUR_GAP: f32 = FlowMetrics::ROW_GAP / 2.0;
-/// A straight edge passing nearer a card than this detours round it.
-const EDGE_CLEARANCE: f32 = 4.0;
-/// The widest a backward edge's loop bends out past its card, before the
-/// three-quarter bulge of a cubic: about 30 design pixels.
-const LOOP_MAX_BEND: f32 = 40.0;
-/// Points sampled along each cubic piece of an edge to test it against cards.
-const ROUTE_SAMPLES: usize = 24;
-/// A highlighted edge's glow: its colour at a quarter alpha, three strokes wide.
-const GLOW_ALPHA: f32 = 0.25;
-const GLOW_WIDTH: f32 = 3.0;
-/// The halo past a highlighted port's dot.
-const PORT_HALO: f32 = 2.5;
-/// A resting port's ring, as a share of its radius.
-const PORT_RING: f32 = 0.34;
-/// `4/3 (√2 − 1)`: control distance of a cubic quarter circle, per radius.
-const CIRCLE_K: f32 = 0.552_284_7;
 const CARD_PAD_X: f32 = 12.0;
 const CARD_GAP: f32 = 8.0;
 const STATE_ICON: f32 = 14.0;
+/// Width of the status-colored leading accent bar inside DAG cards and matrix legs.
+const CARD_ACCENT_BAR_PX: f32 = 3.0;
+/// Height of the bottom step-progress bar on in-progress jobs.
+const STEP_PROGRESS_HEIGHT_PX: f32 = 2.0;
 /// A matrix leg's inset from its group's sides.
 const MATRIX_ROW_INSET: f32 = 6.0;
 const MATRIX_TAB_PAD_X: f32 = 10.0;
+/// Sensitivity of continuous pixel pinch / Ctrl+wheel zoom.
+const CONTINUOUS_PIXEL_ZOOM_RATE: f32 = 0.0045;
+/// Sensitivity of discrete line Ctrl+wheel zoom.
+const CONTINUOUS_LINE_ZOOM_RATE: f32 = 0.12;
 
 /// A job card or matrix leg was clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,11 +71,11 @@ pub struct JobSelected {
 
 /// A box in the well, in logical pixels from its top-left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(super) struct Rect {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
 }
 
 impl Rect {
@@ -96,7 +84,7 @@ impl Rect {
     }
 
     /// The box grown by `by` on every side.
-    fn grown(self, by: f32) -> Self {
+    pub(super) fn grown(self, by: f32) -> Self {
         Self {
             x: self.x - by,
             y: self.y - by,
@@ -105,7 +93,7 @@ impl Rect {
         }
     }
 
-    fn overlaps(&self, other: &Rect) -> bool {
+    pub(super) fn overlaps(&self, other: &Rect) -> bool {
         self.x <= other.x + other.w
             && other.x <= self.x + self.w
             && self.y <= other.y + other.h
@@ -113,7 +101,7 @@ impl Rect {
     }
 
     /// The box round `points`, grown by `by` on every side.
-    fn around(points: &[(f32, f32)], by: f32) -> Self {
+    pub(super) fn around(points: &[(f32, f32)], by: f32) -> Self {
         let (mut left, mut top) = (f32::INFINITY, f32::INFINITY);
         let (mut right, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for &(x, y) in points {
@@ -133,17 +121,17 @@ impl Rect {
 /// at `pan + p * zoom * ui` from the well's top-left corner, for the edge
 /// painter and the cards alike.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Viewport {
-    zoom: f32,
-    pan: (f32, f32),
+pub(super) struct Viewport {
+    pub(super) zoom: f32,
+    pub(super) pan: (f32, f32),
     /// The well in logical pixels; zero until it is first laid out.
-    size: (f32, f32),
+    pub(super) size: (f32, f32),
     /// The `UiScale` factor the pan was set under.
-    ui: f32,
+    pub(super) ui: f32,
     /// The layout's canvas in design pixels, padding included.
-    content: (f32, f32),
+    pub(super) content: (f32, f32),
     /// Refits on a resize or a new layout until the user pans or zooms.
-    auto_fit: bool,
+    pub(super) auto_fit: bool,
 }
 
 impl Viewport {
@@ -159,7 +147,7 @@ impl Viewport {
     }
 
     /// Logical pixels per design pixel.
-    fn scale(&self) -> f32 {
+    pub(super) fn scale(&self) -> f32 {
         self.zoom * self.ui
     }
 
@@ -167,7 +155,7 @@ impl Viewport {
         self.size.0 > 0.0 && self.size.1 > 0.0
     }
 
-    fn bounds(&self) -> Rect {
+    pub(super) fn bounds(&self) -> Rect {
         Rect {
             x: 0.0,
             y: 0.0,
@@ -180,12 +168,12 @@ impl Viewport {
         (self.size.0 / 2.0, self.size.1 / 2.0)
     }
 
-    fn to_screen(self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub(super) fn to_screen(self, (x, y): (f32, f32)) -> (f32, f32) {
         let k = self.scale();
         (self.pan.0 + x * k, self.pan.1 + y * k)
     }
 
-    fn to_world(self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub(super) fn to_world(self, (x, y): (f32, f32)) -> (f32, f32) {
         let k = self.scale().max(f32::EPSILON);
         ((x - self.pan.0) / k, (y - self.pan.1) / k)
     }
@@ -194,6 +182,15 @@ impl Viewport {
     fn extent(&self) -> (f32, f32) {
         let k = self.scale();
         (self.content.0 * k, self.content.1 * k)
+    }
+
+    /// Whether the scaled graph exceeds the well along either axis.
+    pub(super) fn overflows(&self) -> bool {
+        if !self.is_measured() {
+            return false;
+        }
+        let (width, height) = self.extent();
+        width > self.size.0 + 0.5 || height > self.size.1 + 0.5
     }
 
     /// Shows the whole graph, centred, as large as fits up to 100%. Before
@@ -241,6 +238,20 @@ impl Viewport {
         moved
     }
 
+    /// Centres the viewport on `world` design coordinates, clamped to graph reach.
+    pub(super) fn pan_to_world_center(&mut self, world: (f32, f32)) -> bool {
+        let before = self.pan;
+        let k = self.scale();
+        let center = self.center();
+        self.pan = (center.0 - world.0 * k, center.1 - world.1 * k);
+        self.clamp();
+        let moved = self.pan != before;
+        if moved {
+            self.auto_fit = false;
+        }
+        moved
+    }
+
     /// A wheel pans only along axes the graph overflows, so one over a
     /// fitted graph still scrolls the page. Whether the wheel was taken: once
     /// the graph is at its edge the wheel passes on, and the page scrolls.
@@ -257,6 +268,9 @@ impl Viewport {
     /// Zooms to `zoom`, clamped, keeping the graph point under `anchor`
     /// still. Whether the zoom changed.
     fn zoom_to(&mut self, zoom: f32, anchor: (f32, f32)) -> bool {
+        if !zoom.is_finite() {
+            return false;
+        }
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         if (zoom - self.zoom).abs() < ZOOM_EPSILON {
             return false;
@@ -268,6 +282,14 @@ impl Viewport {
         self.clamp();
         self.auto_fit = false;
         true
+    }
+
+    /// Fluid continuous zoom by multiplicative `factor` around `anchor`.
+    fn zoom_by_factor(&mut self, factor: f32, anchor: (f32, f32)) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        self.zoom_to(self.zoom * factor, anchor)
     }
 
     fn step_zoom(&mut self, step: ZoomStep, anchor: (f32, f32)) -> bool {
@@ -308,6 +330,27 @@ impl Viewport {
             self.clamp();
         }
     }
+}
+
+/// Computes a smooth continuous multiplicative zoom factor from a Ctrl/Cmd+wheel
+/// or trackpad pinch scroll event.
+fn continuous_zoom_factor(event: &ScrollWheelEvent) -> Option<f32> {
+    let exponent = match event.delta {
+        ScrollDelta::Pixels(pixels) => {
+            let dy = f32::from(pixels.y);
+            if dy.abs() < f32::EPSILON {
+                return None;
+            }
+            (dy * CONTINUOUS_PIXEL_ZOOM_RATE).clamp(-0.6, 0.6)
+        }
+        ScrollDelta::Lines(lines) => {
+            if lines.y.abs() < f32::EPSILON {
+                return None;
+            }
+            (lines.y * CONTINUOUS_LINE_ZOOM_RATE).clamp(-0.6, 0.6)
+        }
+    };
+    Some(exponent.exp())
 }
 
 /// The next stop from `zoom` in `step`'s direction, pinned at the ends.
@@ -386,259 +429,95 @@ fn path_highlight(dag: &WorkflowDag, focus: usize) -> Option<PathHighlight> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EdgeTone {
+pub(super) enum EdgeTone {
     Normal,
+    Failure,
+    Running,
     Dimmed,
     Highlight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct EdgeStroke {
+pub(super) struct EdgeStroke {
     /// The edge's index in the layout, and so in its routes.
-    edge: usize,
-    tone: EdgeTone,
+    pub(super) edge: usize,
+    pub(super) tone: EdgeTone,
 }
 
-/// Every edge in paint order, the highlighted path last so it lies on top.
+fn node_has_failure(node: &DagNode) -> bool {
+    node_jobs(node)
+        .iter()
+        .any(|job| job_state(job).is_failure())
+}
+
+fn node_is_in_progress(node: &DagNode) -> bool {
+    node_jobs(node)
+        .iter()
+        .any(|job| job_state(job) == ActionState::InProgress)
+}
+
+/// Dominant status of a node for minimap tinting (failure > in-progress > waiting/queued > success).
+pub(super) fn node_dominant_state(node: &DagNode) -> ActionState {
+    let jobs = node_jobs(node);
+    if jobs.iter().any(|job| job_state(job).is_failure()) {
+        return ActionState::Failure;
+    }
+    if jobs
+        .iter()
+        .any(|job| job_state(job) == ActionState::InProgress)
+    {
+        return ActionState::InProgress;
+    }
+    if jobs
+        .iter()
+        .any(|job| job_state(job) == ActionState::Waiting)
+    {
+        return ActionState::Waiting;
+    }
+    if jobs.iter().any(|job| job_state(job) == ActionState::Queued) {
+        return ActionState::Queued;
+    }
+    jobs.first().map(job_state).unwrap_or(ActionState::Neutral)
+}
+
+/// Every edge in paint order: resting/dimmed first, semantic failure/running
+/// edges next, and the highlighted dependency path last so it lies on top.
 fn edge_strokes(dag: &WorkflowDag, highlight: Option<&PathHighlight>) -> Vec<EdgeStroke> {
     let mut strokes: Vec<_> = dag
         .edges
         .iter()
         .enumerate()
-        .map(|(index, _)| EdgeStroke {
-            edge: index,
-            tone: match highlight {
-                None => EdgeTone::Normal,
+        .map(|(index, edge)| {
+            let tone = match highlight {
                 Some(path) if path.edges.get(index) == Some(&true) => EdgeTone::Highlight,
                 Some(_) => EdgeTone::Dimmed,
-            },
+                None => {
+                    let from_failed = dag.nodes.get(edge.from).is_some_and(node_has_failure);
+                    let to_running = dag.nodes.get(edge.to).is_some_and(node_is_in_progress);
+                    if from_failed {
+                        EdgeTone::Failure
+                    } else if to_running {
+                        EdgeTone::Running
+                    } else {
+                        EdgeTone::Normal
+                    }
+                }
+            };
+            EdgeStroke { edge: index, tone }
         })
         .collect();
-    strokes.sort_by_key(|stroke| stroke.tone == EdgeTone::Highlight);
+    strokes.sort_by_key(|stroke| match stroke.tone {
+        EdgeTone::Dimmed | EdgeTone::Normal => 0_u8,
+        EdgeTone::Failure | EdgeTone::Running => 1_u8,
+        EdgeTone::Highlight => 2_u8,
+    });
     strokes
 }
 
-/// The two control points of a level-tangent cubic from `from` to `to`; `k`
-/// is the scale the points are drawn at (1 in design pixels).
-fn edge_controls(from: (f32, f32), to: (f32, f32), k: f32) -> [(f32, f32); 2] {
-    let dx = ((to.0 - from.0).abs() * 0.5).max(EDGE_MIN_BEND * k);
-    [(from.0 + dx, from.1), (to.0 - dx, to.1)]
-}
-
-/// A level-tangent cubic piece from `from` to `to`, in design pixels.
-fn level_piece(from: (f32, f32), to: (f32, f32)) -> [(f32, f32); 3] {
-    let [a, b] = edge_controls(from, to, 1.0);
-    [a, b, to]
-}
-
-/// A straight piece, as a cubic so a route is one kind of piece.
-fn line_piece(from: (f32, f32), to: (f32, f32)) -> [(f32, f32); 3] {
-    let lerp = |t: f32| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-    [lerp(1.0 / 3.0), lerp(2.0 / 3.0), to]
-}
-
-fn cubic_at(
-    start: (f32, f32),
-    a: (f32, f32),
-    b: (f32, f32),
-    end: (f32, f32),
-    t: f32,
-) -> (f32, f32) {
-    let u = 1.0 - t;
-    let mix = |p: f32, q: f32, r: f32, s: f32| {
-        u * u * u * p + 3.0 * u * u * t * q + 3.0 * u * t * t * r + t * t * t * s
-    };
-    (mix(start.0, a.0, b.0, end.0), mix(start.1, a.1, b.1, end.1))
-}
-
-/// Whether the segment from `a` to `b` meets `rect` (Liang–Barsky).
-fn segment_hits(a: (f32, f32), b: (f32, f32), rect: &Rect) -> bool {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let (mut enter, mut leave) = (0.0_f32, 1.0_f32);
-    for (p, q) in [
-        (-dx, a.0 - rect.x),
-        (dx, rect.x + rect.w - a.0),
-        (-dy, a.1 - rect.y),
-        (dy, rect.y + rect.h - a.1),
-    ] {
-        if p == 0.0 {
-            if q < 0.0 {
-                return false;
-            }
-        } else if p < 0.0 {
-            enter = enter.max(q / p);
-        } else {
-            leave = leave.min(q / p);
-        }
-        if enter > leave {
-            return false;
-        }
-    }
-    true
-}
-
-/// A card's box in design pixels.
-fn design_rect(node: &DagNode) -> Rect {
-    Rect {
-        x: node.x,
-        y: node.y,
-        w: node.width,
-        h: node.height,
-    }
-}
-
-/// One edge's course in design pixels: where it starts, then cubic pieces,
-/// each `[control_a, control_b, to]`, level wherever two pieces meet.
-#[derive(Clone, Debug, PartialEq)]
-struct EdgeRoute {
-    from: (f32, f32),
-    pieces: Vec<[(f32, f32); 3]>,
-    /// The box round every point and control, for culling.
-    bounds: Rect,
-}
-
-impl EdgeRoute {
-    fn new(from: (f32, f32), pieces: Vec<[(f32, f32); 3]>) -> Self {
-        let points: Vec<_> = std::iter::once(from)
-            .chain(pieces.iter().flatten().copied())
-            .collect();
-        Self {
-            from,
-            bounds: Rect::around(&points, 0.0),
-            pieces,
-        }
-    }
-
-    /// Points along the route, its ends included.
-    fn samples(&self) -> Vec<(f32, f32)> {
-        let mut points = vec![self.from];
-        let mut start = self.from;
-        for &[a, b, end] in &self.pieces {
-            points.extend(
-                (1..=ROUTE_SAMPLES)
-                    .map(|step| cubic_at(start, a, b, end, step as f32 / ROUTE_SAMPLES as f32)),
-            );
-            start = end;
-        }
-        points
-    }
-
-    fn crosses(&self, rects: &[Rect]) -> bool {
-        self.samples().windows(2).any(|pair| {
-            rects
-                .iter()
-                .any(|rect| segment_hits(pair[0], pair[1], rect))
-        })
-    }
-}
-
-/// Lanes a detour can run level along past `cards`: midway into a gap
-/// between two stacked cards, or clear above or below them all, never nearer
-/// any card than [`DETOUR_GAP`].
-fn free_lanes(cards: &[Rect]) -> impl Iterator<Item = f32> + '_ {
-    let clear = DETOUR_GAP - 0.5;
-    cards
-        .iter()
-        .flat_map(|card| [card.y - DETOUR_GAP, card.y + card.h + DETOUR_GAP])
-        .filter(move |&lane| {
-            cards
-                .iter()
-                .all(|card| lane <= card.y - clear || lane >= card.y + card.h + clear)
-        })
-}
-
-/// How every edge of the layout runs, in its order.
-fn edge_routes(dag: &WorkflowDag) -> Vec<EdgeRoute> {
-    dag.edges.iter().map(|edge| route_edge(dag, edge)).collect()
-}
-
-/// Most edges run straight from port to port. One that would cut through a
-/// card in a column it skips detours above or below the cards there, and
-/// one that runs backward (a `needs` cycle) loops out of its source and
-/// back into its target below both cards.
-fn route_edge(dag: &WorkflowDag, edge: &DagEdge) -> EdgeRoute {
-    let (from, to) = (edge.from_port, edge.to_port);
-    let direct = || EdgeRoute::new(from, vec![level_piece(from, to)]);
-    let (Some(source), Some(target)) = (dag.nodes.get(edge.from), dag.nodes.get(edge.to)) else {
-        return direct();
-    };
-    if to.0 < from.0 {
-        return loop_route(dag, source, target, from, to);
-    }
-    let skipped: Vec<_> = dag
-        .nodes
-        .iter()
-        .filter(|node| source.column < node.column && node.column < target.column)
-        .map(design_rect)
-        .collect();
-    let route = direct();
-    let near: Vec<_> = skipped
-        .iter()
-        .map(|card| card.grown(EDGE_CLEARANCE))
-        .collect();
-    if !route.crosses(&near) {
-        return route;
-    }
-    let cost = |lane: f32| (lane - from.1).abs() + (lane - to.1).abs();
-    let Some(lane) =
-        free_lanes(&skipped).min_by(|a, b| cost(*a).total_cmp(&cost(*b)).then(a.total_cmp(b)))
-    else {
-        return route;
-    };
-    let left = skipped
-        .iter()
-        .map(|card| card.x)
-        .fold(f32::INFINITY, f32::min);
-    let right = skipped
-        .iter()
-        .map(|card| card.x + card.w)
-        .fold(f32::NEG_INFINITY, f32::max);
-    EdgeRoute::new(
-        from,
-        vec![
-            level_piece(from, (left, lane)),
-            line_piece((left, lane), (right, lane)),
-            level_piece((right, lane), to),
-        ],
-    )
-}
-
-/// A backward edge: out of its source to the right, down and back under the
-/// cards it spans, then up into its target from the left.
-fn loop_route(
-    dag: &WorkflowDag,
-    source: &DagNode,
-    target: &DagNode,
-    from: (f32, f32),
-    to: (f32, f32),
-) -> EdgeRoute {
-    let spanned: Vec<_> = dag
-        .nodes
-        .iter()
-        .filter(|node| node.x <= from.0 && node.x + node.width >= to.0)
-        .map(design_rect)
-        .collect();
-    let floor = (source.y + source.height).max(target.y + target.height) + DETOUR_GAP;
-    let lane = free_lanes(&spanned)
-        .filter(|&lane| lane >= floor - 0.5)
-        .min_by(f32::total_cmp)
-        .unwrap_or(floor);
-    let bend = |y: f32| ((lane - y) * 2.0 / 3.0).clamp(EDGE_MIN_BEND, LOOP_MAX_BEND);
-    let (out, back) = (bend(from.1), bend(to.1));
-    EdgeRoute::new(
-        from,
-        vec![
-            [(from.0 + out, from.1), (from.0 + out, lane), (from.0, lane)],
-            line_piece((from.0, lane), (to.0, lane)),
-            [(to.0 - back, lane), (to.0 - back, to.1), to],
-        ],
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Port {
-    at: (f32, f32),
-    lit: bool,
+pub(super) struct Port {
+    pub(super) at: (f32, f32),
+    pub(super) lit: bool,
 }
 
 /// The dots where edges meet cards: a node's input when something feeds it,
@@ -674,53 +553,6 @@ fn ports(dag: &WorkflowDag, highlight: Option<&PathHighlight>) -> Vec<Port> {
         .collect()
 }
 
-/// The dot grid's pitch on screen: the layout's own, doubled until the dots
-/// sit at least [`GRID_MIN_SPACING`] apart.
-fn grid_spacing(k: f32, ui: f32) -> f32 {
-    let least = GRID_MIN_SPACING * ui;
-    let mut spacing = GRID_SPACING * k;
-    if !spacing.is_finite() || spacing <= 0.0 {
-        return least;
-    }
-    while spacing < least {
-        spacing *= 2.0;
-    }
-    spacing
-}
-
-/// A circle as four cubic quarter arcs, starting and ending at its
-/// rightmost point: each `(to, control_a, control_b)`.
-fn circle_segments((x, y): (f32, f32), r: f32) -> [[(f32, f32); 3]; 4] {
-    let c = r * CIRCLE_K;
-    [
-        [(x, y + r), (x + r, y + c), (x + c, y + r)],
-        [(x - r, y), (x - c, y + r), (x - r, y + c)],
-        [(x, y - r), (x - r, y - c), (x - c, y - r)],
-        [(x + r, y), (x + c, y - r), (x + r, y - c)],
-    ]
-}
-
-fn circle_path(center: Point<Pixels>, r: f32) -> Option<Path<Pixels>> {
-    if !r.is_finite() || r <= 0.0 {
-        return None;
-    }
-    let at = |(x, y): (f32, f32)| point(px(x), px(y));
-    let center = (f32::from(center.x), f32::from(center.y));
-    let mut path = PathBuilder::fill();
-    path.move_to(at((center.0 + r, center.1)));
-    for [to, a, b] in circle_segments(center, r) {
-        path.cubic_bezier_to(at(to), at(a), at(b));
-    }
-    path.close();
-    path.build().ok()
-}
-
-fn fill_circle(window: &mut Window, center: Point<Pixels>, r: f32, color: Rgba) {
-    if let Some(path) = circle_path(center, r) {
-        window.paint_path(path, color);
-    }
-}
-
 fn job_state(job: &RuntimeJobInput) -> ActionState {
     ActionState::from_api(&job.status, job.conclusion.as_deref())
 }
@@ -745,9 +577,18 @@ fn job_duration(job: &RuntimeJobInput, now: i64) -> Option<i64> {
 
 fn job_tooltip(job: &RuntimeJobInput, now: i64) -> SharedString {
     let state = job_state(job).label();
+    let step_suffix = if job_state(job) == ActionState::InProgress && job.steps_total > 0 {
+        format!(" · {}/{} steps", job.steps_done, job.steps_total)
+    } else {
+        String::new()
+    };
     match job_duration(job, now) {
-        Some(secs) => format!("{}\n{state} · {}", job.name, format_duration_secs(secs)),
-        None => format!("{}\n{state}", job.name),
+        Some(secs) => format!(
+            "{}\n{state} · {}{step_suffix}",
+            job.name,
+            format_duration_secs(secs)
+        ),
+        None => format!("{}\n{state}{step_suffix}", job.name),
     }
     .into()
 }
@@ -765,14 +606,18 @@ fn group_tooltip(group_label: &str, count: usize) -> SharedString {
 struct JobText {
     name: SharedString,
     duration: Option<SharedString>,
+    steps: Option<SharedString>,
     tooltip: SharedString,
 }
 
 impl JobText {
     fn new(job: &RuntimeJobInput, now: i64) -> Self {
+        let steps = (job_state(job) == ActionState::InProgress && job.steps_total > 0)
+            .then(|| format!("{}/{}", job.steps_done, job.steps_total).into());
         Self {
             name: job.name.clone().into(),
             duration: job_duration(job, now).map(|secs| format_duration_secs(secs).into()),
+            steps,
             tooltip: job_tooltip(job, now),
         }
     }
@@ -866,6 +711,17 @@ fn node_of_job(dag: &WorkflowDag, job_id: u64) -> Option<usize> {
         .map(|node| node.index)
 }
 
+/// Ordered list of all job IDs in visual layout order (column, then y, then leg).
+fn ordered_job_ids(dag: &WorkflowDag) -> Vec<u64> {
+    let mut nodes: Vec<&DagNode> = dag.nodes.iter().collect();
+    nodes.sort_by(|a, b| a.column.cmp(&b.column).then(a.y.total_cmp(&b.y)));
+    nodes
+        .into_iter()
+        .flat_map(node_jobs)
+        .map(|job| job.id)
+        .collect()
+}
+
 /// Whether a duration on the canvas is still counting up.
 fn runs_live(dag: &WorkflowDag) -> bool {
     dag.nodes
@@ -890,6 +746,35 @@ fn card_colors(palette: FlowPalette, selected: bool, hovered: bool, on_path: boo
         palette.card_border
     };
     (bg, border)
+}
+
+/// Builds the DAG card shadow stack: subtle elevation at rest, lifted
+/// `ElevationLevel::Floating` on hover/selection, plus a zero-animation static
+/// outer status halo while `state == ActionState::InProgress`.
+fn card_shadows(
+    theme: AppTheme,
+    state: ActionState,
+    state_color: Rgba,
+    elevated: bool,
+) -> Vec<BoxShadow> {
+    let mut shadows = elevation_shadows(
+        theme,
+        if elevated {
+            ElevationLevel::Popover
+        } else {
+            ElevationLevel::Floating
+        },
+    );
+    if state == ActionState::InProgress {
+        shadows.push(BoxShadow {
+            color: with_alpha(state_color, if theme.is_dark { 0.34 } else { 0.22 }).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(1.5),
+            inset: false,
+        });
+    }
+    shadows
 }
 
 fn local(position: Point<Pixels>, origin: Point<Pixels>) -> (f32, f32) {
@@ -934,20 +819,31 @@ impl Frame<'_> {
             .unwrap_or_else(|| JobText::new(job, self.now))
     }
 
-    fn duration(&self, duration: Option<SharedString>) -> Option<Div> {
-        let duration = duration?;
-        Some(
-            div()
-                .flex_none()
-                .font_family(UI_MONOSPACE_FONT_FAMILY)
-                .text_size(self.text(TypeScale::CAPTION))
-                .text_color(self.palette.duration_text)
-                .child(duration),
-        )
+    fn meta_readout(&self, text: &JobText) -> Option<Div> {
+        if text.duration.is_none() && text.steps.is_none() {
+            return None;
+        }
+        let mut row = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(self.length(5.0))
+            .font_family(UI_MONOSPACE_FONT_FAMILY)
+            .font_features(tabular_numerals_features(false))
+            .text_size(self.text(TypeScale::CAPTION))
+            .text_color(self.palette.duration_text);
+        if let Some(steps) = &text.steps {
+            row = row.child(steps.clone());
+        }
+        if let Some(duration) = &text.duration {
+            row = row.child(duration.clone());
+        }
+        Some(row)
     }
 
-    /// A state glyph, a truncating name and a right-aligned duration.
+    /// A state glyph, a truncating name and right-aligned tabular step/duration readouts.
     fn job_content(&self, job: &RuntimeJobInput, text: JobText) -> [Option<AnyElement>; 3] {
+        let meta = self.meta_readout(&text).map(IntoElement::into_any_element);
         [
             Some(job_state(job).indicator(
                 ("flow-job-state", job.id),
@@ -964,9 +860,51 @@ impl Frame<'_> {
                     .child(text.name)
                     .into_any_element(),
             ),
-            self.duration(text.duration)
-                .map(IntoElement::into_any_element),
+            meta,
         ]
+    }
+
+    /// Thin `2px` bottom step-progress bar for in-progress jobs, inset inside
+    /// `corner_radius` so it never protrudes past GPUI's squircle corners.
+    fn step_progress_bar(
+        &self,
+        job: &RuntimeJobInput,
+        accent: Rgba,
+        corner_radius: f32,
+    ) -> Option<Div> {
+        if job_state(job) != ActionState::InProgress || job.steps_total == 0 {
+            return None;
+        }
+        let fraction = (f32::from(job.steps_done) / f32::from(job.steps_total)).clamp(0.0, 1.0);
+        let inset = self.length(corner_radius.max(6.0));
+        let mut filled = div()
+            .h_full()
+            .rounded_full()
+            .bg(accent)
+            .when(fraction > 0.0, |bar| bar.min_w(px(2.0)));
+        filled.style().flex_grow = Some(fraction);
+        filled.style().flex_shrink = Some(0.0);
+        filled.style().flex_basis = Some(gitcomet_ui_kit::gpui::relative(0.0).into());
+        let mut rest = div().h_full();
+        rest.style().flex_grow = Some(1.0 - fraction);
+        rest.style().flex_shrink = Some(0.0);
+        rest.style().flex_basis = Some(gitcomet_ui_kit::gpui::relative(0.0).into());
+        Some(
+            div()
+                .absolute()
+                .left(inset)
+                .right(inset)
+                .bottom(self.length(2.0))
+                .h(self.length(STEP_PROGRESS_HEIGHT_PX).max(px(1.5)))
+                .rounded_full()
+                .flex()
+                .bg(with_alpha(
+                    accent,
+                    if self.theme.is_dark { 0.22 } else { 0.16 },
+                ))
+                .child(filled)
+                .child(rest),
+        )
     }
 }
 
@@ -981,10 +919,15 @@ pub struct FlowCanvas {
     live: bool,
     selected_job_id: Option<u64>,
     hovered_node: Option<usize>,
-    viewport: Viewport,
-    zoom_wheel: ZoomWheel,
+    pub(super) viewport: Viewport,
     /// The pointer's window position while the canvas is dragged.
-    drag: Option<Point<Pixels>>,
+    pub(super) drag: Option<Point<Pixels>>,
+    /// Whether the user is currently dragging inside the bottom-left minimap.
+    pub(super) minimap_dragging: bool,
+    /// User-toggled minimap collapse state (auto-shows when overflowing unless collapsed).
+    minimap_collapsed: bool,
+    /// Focus handle enabling keyboard zoom and job stepping when canvas is focused.
+    focus_handle: FocusHandle,
     /// The well's window position at its last layout.
     origin: Point<Pixels>,
     /// Repaints once a second while a running job's duration counts up.
@@ -1006,8 +949,10 @@ impl FlowCanvas {
             dag,
             selected_job_id: None,
             hovered_node: None,
-            zoom_wheel: ZoomWheel::default(),
             drag: None,
+            minimap_dragging: false,
+            minimap_collapsed: false,
+            focus_handle: cx.focus_handle(),
             origin: Point::default(),
             ticker: None,
             suspended: false,
@@ -1021,6 +966,7 @@ impl FlowCanvas {
     /// view stays where the user left it, or keeps following the graph if
     /// they never moved it.
     pub fn set_dag(&mut self, dag: WorkflowDag, reset_viewport: bool, cx: &mut Context<Self>) {
+        self.minimap_dragging = false;
         self.viewport
             .set_content((dag.canvas_width, dag.canvas_height), reset_viewport);
         if self
@@ -1060,6 +1006,7 @@ impl FlowCanvas {
     }
 
     pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        self.minimap_dragging = false;
         let center = self.viewport.center();
         if self.viewport.step_zoom(ZoomStep::In, center) {
             cx.notify();
@@ -1067,6 +1014,7 @@ impl FlowCanvas {
     }
 
     pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        self.minimap_dragging = false;
         let center = self.viewport.center();
         if self.viewport.step_zoom(ZoomStep::Out, center) {
             cx.notify();
@@ -1074,21 +1022,102 @@ impl FlowCanvas {
     }
 
     pub fn fit_to_viewport(&mut self, cx: &mut Context<Self>) {
+        self.minimap_dragging = false;
         self.viewport.fit();
         cx.notify();
     }
 
     fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.minimap_dragging = false;
         let center = self.viewport.center();
         if self.viewport.zoom_to(1.0, center) {
             cx.notify();
         }
     }
 
+    fn toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        self.minimap_dragging = false;
+        self.minimap_collapsed = !self.minimap_collapsed;
+        cx.notify();
+    }
+
     fn on_select_job(&mut self, job_id: u64, _window: &mut Window, cx: &mut Context<Self>) {
         self.selected_job_id = Some(job_id);
         cx.emit(JobSelected { job_id });
         cx.notify();
+    }
+
+    fn step_selected_job(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let ids = ordered_job_ids(&self.dag);
+        if ids.is_empty() {
+            return false;
+        }
+        let next_idx = match self
+            .selected_job_id
+            .and_then(|current| ids.iter().position(|&id| id == current))
+        {
+            Some(idx) => {
+                let len = ids.len() as isize;
+                ((idx as isize + delta).rem_euclid(len)) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    ids.len() - 1
+                }
+            }
+        };
+        let next_id = ids[next_idx];
+        self.selected_job_id = Some(next_id);
+        if self.viewport.is_measured()
+            && let Some(node) = self.dag.nodes.iter().find(|node| match &node.kind {
+                DagNodeKind::Single(job) => job.id == next_id,
+                DagNodeKind::Matrix { jobs, .. } => jobs.iter().any(|j| j.id == next_id),
+            })
+        {
+            let rect = node_rect(&self.viewport, node);
+            if !rect.overlaps(&self.viewport.bounds()) {
+                self.viewport
+                    .pan_to_world_center((node.x + node.width * 0.5, node.y + node.height * 0.5));
+            }
+        }
+        cx.emit(JobSelected { job_id: next_id });
+        cx.notify();
+        true
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
+        let handled = match event.keystroke.key.as_str() {
+            "+" | "=" => {
+                self.zoom_in(cx);
+                true
+            }
+            "-" | "_" => {
+                self.zoom_out(cx);
+                true
+            }
+            "0" => {
+                self.reset_zoom(cx);
+                true
+            }
+            "f" | "F" => {
+                self.fit_to_viewport(cx);
+                true
+            }
+            "right" | "down" => self.step_selected_job(1, cx),
+            "left" | "up" => self.step_selected_job(-1, cx),
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
     }
 
     fn set_hovered(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
@@ -1129,7 +1158,7 @@ impl FlowCanvas {
         })
     }
 
-    fn render_header(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> Div {
+    fn render_header(&self, theme: AppTheme, scale: UiScale) -> Div {
         let colors = theme.colors;
         let file = if self.dag.workflow_file_name.is_empty() {
             self.dag
@@ -1145,9 +1174,6 @@ impl FlowCanvas {
                 .truncate()
                 .child(format!("on: {}", self.dag.triggers.join(", ")))
         });
-        // Under the file name, where triggers would be (a YAML-less graph has
-        // none), and a block rather than a flex row so its words truncate:
-        // on a narrow pane it shrinks instead of running under the toolbar.
         let note = (!self.dag.yaml_loaded).then(|| {
             const NOTE: &str = "Showing job list (workflow YAML unavailable)";
             pill(theme, scale, NOTE, colors.foreground.secondary)
@@ -1187,24 +1213,21 @@ impl FlowCanvas {
         div()
             .flex()
             .flex_none()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .flex_col()
+            .gap_0p5()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .flex_1()
-                    .min_w_0()
-                    .child(title)
-                    .children(subtitle),
-            )
-            .child(self.render_toolbar(theme, scale, cx))
+            .child(title)
+            .children(subtitle)
     }
 
-    fn render_toolbar(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> Div {
+    /// Floating bottom-right HUD pill overlaid on the canvas well.
+    fn render_floating_hud(
+        &self,
+        theme: AppTheme,
+        scale: UiScale,
+        palette: FlowPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let glyph = |path: &'static str| {
             icon(
                 path,
@@ -1213,33 +1236,79 @@ impl FlowCanvas {
             )
         };
         let zoom = self.viewport.zoom;
-        // Until the well is first laid out its fit is unknown; a blank label
-        // keeps the toolbar's width without flashing 100% for one frame.
         let percent = if self.viewport.is_measured() {
             format!("{}%", (zoom * 100.0).round() as u32)
         } else {
             String::new()
         };
+        let hud_bg = composite_over(
+            palette.canvas_bg,
+            with_alpha(
+                theme.colors.surface.raised,
+                if theme.is_dark { 0.94 } else { 0.96 },
+            ),
+        );
+        let overflows = self.viewport.overflows();
+        let minimap_icon = if self.minimap_collapsed {
+            "icons/eye.svg"
+        } else {
+            "icons/eye_off.svg"
+        };
+        let minimap_tip = if self.minimap_collapsed {
+            "Show minimap"
+        } else {
+            "Hide minimap"
+        };
+
         div()
+            .id("flow-toolbar")
             .debug_selector(|| "flow-toolbar".into())
+            .absolute()
+            .right(scale.px(12.0))
+            .bottom(scale.px(12.0))
             .flex()
             .flex_none()
             .items_center()
             .gap_0p5()
+            .p(scale.px(3.0))
+            .rounded(scale.px(theme.radii.popover))
+            .rounded_smoothing_ios()
+            .border_1()
+            .border_color(theme.colors.stroke.hairline)
+            .bg(hud_bg)
+            .shadow(elevation_shadows(theme, ElevationLevel::Popover))
+            .cursor(CursorStyle::Arrow)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .when(overflows, |hud| {
+                hud.child(
+                    Button::new("flow-minimap-toggle", "")
+                        .start_slot(glyph(minimap_icon))
+                        .style(ButtonStyle::Subtle)
+                        .on_click(theme, cx, |this, _, _, cx| this.toggle_minimap(cx))
+                        .gitcomet_tooltip(theme, minimap_tip.into()),
+                )
+            })
             .child(
                 Button::new("flow-zoom-out", "")
                     .start_slot(glyph("icons/minus.svg"))
                     .style(ButtonStyle::Subtle)
                     .disabled(zoom <= MIN_ZOOM + ZOOM_EPSILON)
                     .on_click(theme, cx, |this, _, _, cx| this.zoom_out(cx))
-                    .gitcomet_tooltip(theme, "Zoom out".into()),
+                    .gitcomet_tooltip(theme, "Zoom out (-)".into()),
             )
             .child(
                 Button::new("flow-zoom-reset", percent)
                     .style(ButtonStyle::Subtle)
                     .on_click(theme, cx, |this, _, _, cx| this.reset_zoom(cx))
                     .min_w(scale.px(52.0))
-                    .gitcomet_tooltip(theme, "Reset to 100%".into()),
+                    .font_features(tabular_numerals_features(false))
+                    .gitcomet_tooltip(theme, "Reset to 100% (0)".into()),
             )
             .child(
                 Button::new("flow-zoom-in", "")
@@ -1247,7 +1316,7 @@ impl FlowCanvas {
                     .style(ButtonStyle::Subtle)
                     .disabled(zoom >= MAX_ZOOM - ZOOM_EPSILON)
                     .on_click(theme, cx, |this, _, _, cx| this.zoom_in(cx))
-                    .gitcomet_tooltip(theme, "Zoom in".into()),
+                    .gitcomet_tooltip(theme, "Zoom in (+)".into()),
             )
             .child(
                 Button::new("flow-zoom-fit", "Fit")
@@ -1255,9 +1324,10 @@ impl FlowCanvas {
                     .on_click(theme, cx, |this, _, _, cx| this.fit_to_viewport(cx))
                     .gitcomet_tooltip(
                         theme,
-                        "Fit the graph to the view (or double-click the canvas)".into(),
+                        "Fit the graph to the view (F, or double-click the canvas)".into(),
                     ),
             )
+            .into_any_element()
     }
 
     /// Draws from the render cache, which [`Render::render`] has just
@@ -1347,10 +1417,16 @@ impl FlowCanvas {
                 .text_color(theme.colors.foreground.secondary)
                 .child("No jobs in this run yet")
         });
+        let show_minimap =
+            viewport.is_measured() && viewport.overflows() && !self.minimap_collapsed;
+        let minimap =
+            show_minimap.then(|| render_minimap(&self.dag, viewport, theme, scale, palette, cx));
+        let hud = self.render_floating_hud(theme, scale, palette, cx);
 
         div()
             .id("flow-canvas-well")
             .debug_selector(|| "flow-canvas-well".into())
+            .track_focus(&self.focus_handle)
             .relative()
             .w_full()
             .min_w_0()
@@ -1359,15 +1435,20 @@ impl FlowCanvas {
             .min_h(px(WELL_MIN_HEIGHT * ui))
             .overflow_hidden()
             .rounded(px(radius))
+            .rounded_smoothing_ios()
             .bg(palette.canvas_bg)
             .cursor(if self.drag.is_some() {
                 CursorStyle::ClosedHand
             } else {
                 CursorStyle::OpenHand
             })
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.on_key_down(event, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
                     let at = local(event.position, this.origin);
                     if node_at(&this.viewport, &this.dag, at).is_some() {
                         return;
@@ -1421,7 +1502,7 @@ impl FlowCanvas {
                 )
             })
             .children(empty)
-            // The rim goes on top so cards panned under it never cover it.
+            // The rim goes under the floating overlays and above panned cards.
             .child(
                 div()
                     .absolute()
@@ -1429,9 +1510,12 @@ impl FlowCanvas {
                     .left_0()
                     .size_full()
                     .rounded(px(radius))
+                    .rounded_smoothing_ios()
                     .border_1()
                     .border_color(theme.colors.stroke.default),
             )
+            .children(minimap)
+            .child(hud)
             .into_any_element()
     }
 
@@ -1454,14 +1538,24 @@ impl FlowCanvas {
         let rect = node_rect(&frame.viewport, node);
         let index = node.index;
         let job_id = job.id;
-        let (bg, border) = card_colors(
-            frame.palette,
-            self.selected_job_id == Some(job_id),
-            self.hovered_node == Some(index),
-            frame.on_path(index),
-        );
+        let selected = self.selected_job_id == Some(job_id);
+        let hovered = self.hovered_node == Some(index);
+        let state = job_state(job);
+        let (_, state_color, _) = state.look(frame.theme);
+        let (bg, border) = card_colors(frame.palette, selected, hovered, frame.on_path(index));
         let text = frame.job_text(job);
         let tooltip = text.tooltip.clone();
+        let shadows = card_shadows(frame.theme, state, state_color, selected || hovered);
+        let accent_bar = div()
+            .absolute()
+            .left(frame.length(3.0))
+            .top(frame.length(6.0))
+            .bottom(frame.length(6.0))
+            .w(frame.length(CARD_ACCENT_BAR_PX).max(px(2.0)))
+            .rounded_full()
+            .bg(state_color);
+        let progress = frame.step_progress_bar(job, state_color, frame.theme.radii.panel);
+
         div()
             .id(("flow-node", index))
             .debug_selector(|| format!("flow-node-{index}"))
@@ -1470,17 +1564,23 @@ impl FlowCanvas {
             .top(px(rect.y))
             .w(px(rect.w))
             .h(px(rect.h))
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(frame.length(CARD_GAP))
-            .px(frame.length(CARD_PAD_X))
+            .pl(frame.length(CARD_PAD_X + 2.0))
+            .pr(frame.length(CARD_PAD_X))
             .rounded(frame.length(frame.theme.radii.panel))
+            .rounded_smoothing_ios()
             .border_1()
             .border_color(border)
             .bg(bg)
+            .shadow(shadows)
             .cursor_pointer()
             .text_size(frame.text(TypeScale::BODY_SM))
+            .child(accent_bar)
             .children(frame.job_content(job, text).into_iter().flatten())
+            .children(progress)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.set_hovered(index, *hovered, cx);
             }))
@@ -1515,11 +1615,15 @@ impl FlowCanvas {
         // centre lands on the node's ports.
         let pad = (FlowMetrics::MATRIX_PAD_V * k - 1.0).max(0.0);
         let radius = frame.length(theme.radii.panel);
-        let border = if self.hovered_node == Some(index) || frame.on_path(index) {
+        let hovered = self.hovered_node == Some(index);
+        let border = if hovered || frame.on_path(index) {
             palette.card_hover_border
         } else {
             palette.matrix_border
         };
+        let dominant = node_dominant_state(node);
+        let (_, dominant_color, _) = dominant.look(theme);
+        let tray_shadows = card_shadows(theme, dominant, dominant_color, hovered);
         let rows: Vec<_> = jobs
             .iter()
             .map(|job| self.render_matrix_row(job, frame, cx))
@@ -1536,9 +1640,11 @@ impl FlowCanvas {
             .pb(px(pad))
             .rounded(radius)
             .rounded_tl(px(0.0))
+            .rounded_smoothing_ios()
             .border_1()
             .border_color(border)
             .bg(palette.matrix_bg)
+            .shadow(tray_shadows)
             .children(rows);
         // One pixel taller than the header, the tab covers the tray's rim
         // beneath it, so the two read as one shape.
@@ -1553,6 +1659,7 @@ impl FlowCanvas {
             .items_center()
             .px(frame.length(MATRIX_TAB_PAD_X))
             .rounded_t(radius)
+            .rounded_smoothing_ios()
             .border_t_1()
             .border_l_1()
             .border_r_1()
@@ -1598,19 +1705,35 @@ impl FlowCanvas {
         let job_id = job.id;
         let selected = self.selected_job_id == Some(job_id);
         let palette = frame.palette;
+        let state = job_state(job);
+        let (_, state_color, _) = state.look(frame.theme);
         let text = frame.job_text(job);
         let tooltip = text.tooltip.clone();
+        let accent_bar = div()
+            .absolute()
+            .left(frame.length(3.0))
+            .top(frame.length(4.0))
+            .bottom(frame.length(4.0))
+            .w(frame.length(CARD_ACCENT_BAR_PX).max(px(2.0)))
+            .rounded_full()
+            .bg(state_color);
+        let progress = frame.step_progress_bar(job, state_color, frame.theme.radii.row);
+
         div()
             .id(("flow-job", job_id))
             .debug_selector(|| format!("flow-job-{job_id}"))
+            .relative()
+            .overflow_hidden()
             .flex_none()
             .h(frame.length(FlowMetrics::MATRIX_ROW_HEIGHT))
             .mx(frame.length(MATRIX_ROW_INSET))
             .flex()
             .items_center()
             .gap(frame.length(CARD_GAP))
-            .px(frame.length(CARD_PAD_X - MATRIX_ROW_INSET))
+            .pl(frame.length(CARD_PAD_X - MATRIX_ROW_INSET + 5.0))
+            .pr(frame.length(CARD_PAD_X - MATRIX_ROW_INSET))
             .rounded(frame.length(frame.theme.radii.row))
+            .rounded_smoothing_ios()
             .border_1()
             .map(|row| {
                 if selected {
@@ -1623,7 +1746,9 @@ impl FlowCanvas {
             })
             .cursor_pointer()
             .text_size(frame.text(TypeScale::BODY_SM))
+            .child(accent_bar)
             .children(frame.job_content(job, text).into_iter().flatten())
+            .children(progress)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.on_select_job(job_id, window, cx);
             }))
@@ -1633,9 +1758,8 @@ impl FlowCanvas {
 }
 
 impl Render for FlowCanvas {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The window's own theme, as every other view in it draws with.
-        let theme = AppTheme::current(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = window_theme(window, cx);
         let scale = UiScale::current(cx);
         let palette = FlowPalette::for_theme(theme);
         let now = now_secs();
@@ -1651,25 +1775,27 @@ impl Render for FlowCanvas {
             .gap(scale.px(10.0))
             .p(scale.px(12.0))
             .rounded(px(theme.radii.panel))
+            .rounded_smoothing_ios()
             .border_1()
             .border_color(theme.colors.stroke.default)
             .bg(palette.card_bg)
-            .child(self.render_header(theme, scale, cx))
+            .child(self.render_header(theme, scale))
             .child(self.render_well(theme, scale, palette, now, cx))
     }
 }
 
-/// Wheel zoom round the pointer, and a drag that holds on outside the well
-/// until the button comes up.
+/// Smooth continuous wheel/pinch zoom round the pointer, and a drag that holds
+/// on outside the well until the button comes up.
 fn listen_to_pointer(entity: Entity<FlowCanvas>, hitbox: Hitbox, window: &mut Window) {
     let zoom = entity.clone();
     on_zoom_wheel(window, hitbox, move |event, _, cx| {
+        let Some(factor) = continuous_zoom_factor(event) else {
+            return;
+        };
         zoom.update(cx, |this, cx| {
-            let Some(step) = this.zoom_wheel.step(event) else {
-                return;
-            };
+            this.minimap_dragging = false;
             let anchor = local(event.position, this.origin);
-            if this.viewport.step_zoom(step, anchor) {
+            if this.viewport.zoom_by_factor(factor, anchor) {
                 cx.notify();
             }
         });
@@ -1697,9 +1823,11 @@ fn listen_to_pointer(entity: Entity<FlowCanvas>, hitbox: Hitbox, window: &mut Wi
         });
     });
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
             entity.update(cx, |this, cx| {
-                if this.drag.take().is_some() {
+                let cleared_drag = this.drag.take().is_some();
+                this.minimap_dragging = false;
+                if cleared_drag {
                     cx.notify();
                 }
             });
@@ -1707,130 +1835,17 @@ fn listen_to_pointer(entity: Entity<FlowCanvas>, hitbox: Hitbox, window: &mut Wi
     });
 }
 
-/// Dots that pan and scale with the graph, thinned out zoomed far out, and
-/// kept off the well's rounded corners.
-fn paint_grid(
-    bounds: Bounds<Pixels>,
-    viewport: Viewport,
-    color: Rgba,
-    corner: f32,
-    window: &mut Window,
-) {
-    let spacing = grid_spacing(viewport.scale(), viewport.ui);
-    let r = GRID_DOT_RADIUS * viewport.ui;
-    let corner = corner * viewport.ui;
-    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let mut y = viewport.pan.1.rem_euclid(spacing);
-    while y < height {
-        let mut x = viewport.pan.0.rem_euclid(spacing);
-        while x < width {
-            let in_corner =
-                (x < corner || x > width - corner) && (y < corner || y > height - corner);
-            if !in_corner {
-                let center = window.pixel_snap_point(bounds.origin + point(px(x), px(y)));
-                let dot = Bounds::new(center - point(px(r), px(r)), size(px(2.0 * r), px(2.0 * r)));
-                window.paint_quad(
-                    PaintQuad::new(dot)
-                        .background(color)
-                        .corner_radii(Corners::all(px(r))),
-                );
-            }
-            x += spacing;
-        }
-        y += spacing;
-    }
-}
-
-fn paint_edges(
-    bounds: Bounds<Pixels>,
-    viewport: Viewport,
-    routes: &[EdgeRoute],
-    strokes: &[EdgeStroke],
-    palette: FlowPalette,
-    window: &mut Window,
-) {
-    let k = viewport.scale();
-    let hairline = 1.0 / window.scale_factor().max(1.0);
-    let base = (FlowMetrics::EDGE_STROKE * k).max(hairline);
-    let lit = (FlowMetrics::EDGE_HIGHLIGHT_STROKE * k).max(hairline);
-    let view = viewport.bounds();
-    let at = |design: (f32, f32)| {
-        let (x, y) = viewport.to_screen(design);
-        bounds.origin + point(px(x), px(y))
-    };
-    for stroke in strokes {
-        let Some(route) = routes.get(stroke.edge) else {
-            continue;
-        };
-        let (x, y) = viewport.to_screen((route.bounds.x, route.bounds.y));
-        let reach = Rect {
-            x,
-            y,
-            w: route.bounds.w * k,
-            h: route.bounds.h * k,
-        };
-        if !reach.grown(lit * GLOW_WIDTH).overlaps(&view) {
-            continue;
-        }
-        let mut paint = |width: f32, color: Rgba| {
-            let mut path = PathBuilder::stroke(px(width));
-            path.move_to(at(route.from));
-            for &[a, b, end] in &route.pieces {
-                path.cubic_bezier_to(at(end), at(a), at(b));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        };
-        match stroke.tone {
-            EdgeTone::Normal => paint(base, palette.edge_default),
-            EdgeTone::Dimmed => paint(base, palette.edge_dimmed),
-            EdgeTone::Highlight => {
-                paint(
-                    lit * GLOW_WIDTH,
-                    with_alpha(palette.edge_highlight, GLOW_ALPHA),
-                );
-                paint(lit, palette.edge_highlight);
-            }
-        }
-    }
-}
-
-fn paint_ports(
-    bounds: Bounds<Pixels>,
-    viewport: Viewport,
-    ports: &[Port],
-    palette: FlowPalette,
-    window: &mut Window,
-) {
-    let k = viewport.scale();
-    let hairline = 1.0 / window.scale_factor().max(1.0);
-    let r = (FlowMetrics::PORT_RADIUS * k).max(3.0 * hairline);
-    let ring = (r * PORT_RING).max(hairline);
-    let halo = r + PORT_HALO * k;
-    let view = viewport.bounds();
-    for port in ports {
-        let (x, y) = viewport.to_screen(port.at);
-        if !Rect::around(&[(x, y)], halo).overlaps(&view) {
-            continue;
-        }
-        let center = window.pixel_snap_point(bounds.origin + point(px(x), px(y)));
-        if port.lit {
-            fill_circle(window, center, halo, palette.port_highlight_ring);
-            fill_circle(window, center, r, palette.port_highlight_fill);
-        } else {
-            fill_circle(window, center, r, palette.port_ring);
-            fill_circle(window, center, r - ring, palette.port_fill);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::minimap::MinimapProjection;
+    use super::paint::{
+        DETOUR_GAP, GRID_MIN_SPACING, GRID_SPACING, LOOP_MAX_BEND, circle_path, circle_segments,
+        design_rect, edge_controls, free_lanes, grid_spacing, route_edge,
+    };
     use super::*;
     use crate::actions::workflow_graph::{LayoutConfig, build_workflow_dag};
+    use gitcomet_ui_kit::gpui::{Modifiers, TestAppContext, VisualTestContext, size};
     use gitcomet_ui_kit::test_support::refresh_and_draw;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1860,6 +1875,8 @@ jobs:
             started_at: Some("2026-11-28T22:11:27Z".into()),
             completed_at: Some("2026-11-28T22:12:31Z".into()),
             html_url: format!("https://github.com/owner/repo/actions/runs/1/job/{id}"),
+            steps_done: 0,
+            steps_total: 0,
         }
     }
 
@@ -1923,9 +1940,11 @@ jobs:
         let small = measured((300.0, 116.0), (1200.0, 400.0), 1.0);
         assert_eq!(small.zoom, FIT_MAX_ZOOM);
         assert!(close(small.pan.0, (1200.0 - 300.0) / 2.0));
+        assert!(!small.overflows());
 
         let huge = measured((20_000.0, 9_000.0), (800.0, 300.0), 1.0);
         assert_eq!(huge.zoom, MIN_ZOOM);
+        assert!(huge.overflows());
         // Centred even though it overflows, and still in reach.
         let (width, _) = huge.extent();
         assert!(close(huge.pan.0, (800.0 - width) / 2.0));
@@ -1961,6 +1980,12 @@ jobs:
         assert!(close(after.0, anchor.0) && close(after.1, anchor.1));
         assert!(!viewport.auto_fit);
 
+        // Continuous pinch zoom keeps anchor pinned too.
+        let world2 = viewport.to_world(anchor);
+        assert!(viewport.zoom_by_factor(1.13, anchor));
+        let after2 = viewport.to_screen(world2);
+        assert!(close(after2.0, anchor.0) && close(after2.1, anchor.1));
+
         assert!(viewport.zoom_to(9.0, anchor));
         assert_eq!(viewport.zoom, MAX_ZOOM);
         assert!(!viewport.step_zoom(ZoomStep::In, anchor));
@@ -1981,15 +2006,12 @@ jobs:
 
     #[test]
     fn panning_stays_in_reach_and_the_wheel_only_pans_overflowing_axes() {
-        // Fitted: the graph may slide around inside the well, never out.
         let mut viewport = measured((300.0, 116.0), (1200.0, 400.0), 1.0);
         assert!(viewport.pan_by(-10_000.0, 10_000.0));
         assert_eq!(viewport.pan, (0.0, 400.0 - 116.0));
         assert!(!viewport.auto_fit);
-        // A wheel over a graph that fits is the page's.
         assert!(!viewport.wheel_pan(0.0, -40.0));
 
-        // Zoomed in, it covers the well and the wheel pans it.
         let mut viewport = measured((1608.0, 400.0), (600.0, 200.0), 1.0);
         assert!(viewport.zoom_to(2.0, viewport.center()));
         let (width, height) = viewport.extent();
@@ -2006,18 +2028,33 @@ jobs:
     fn the_wheel_lets_go_at_the_graphs_edge() {
         let mut viewport = measured((1608.0, 400.0), (600.0, 200.0), 1.0);
         assert!(viewport.zoom_to(2.0, viewport.center()));
-        // Pinned at the top-left, wheeling further up or left moves nothing,
-        // so the page beneath scrolls instead.
         viewport.pan_by(1e6, 1e6);
         assert_eq!(viewport.pan, (0.0, 0.0));
         assert!(!viewport.wheel_pan(0.0, 40.0));
         assert!(!viewport.wheel_pan(40.0, 40.0));
         assert!(viewport.wheel_pan(0.0, -40.0));
-        // And at the bottom-right, wheeling on down passes through too.
         viewport.pan_by(-1e6, -1e6);
         assert!(!viewport.wheel_pan(0.0, -40.0));
         assert!(!viewport.wheel_pan(-40.0, -40.0));
         assert!(viewport.wheel_pan(0.0, 40.0));
+    }
+
+    #[test]
+    fn minimap_projection_round_trips_and_pans_viewport_to_target() {
+        let mut viewport = measured((2000.0, 800.0), (500.0, 250.0), 1.0);
+        assert!(viewport.zoom_to(1.5, viewport.center()));
+        assert!(viewport.overflows());
+        let proj = MinimapProjection::compute(viewport.content, (152.0, 92.0), 8.0);
+        let world = (1400.0, 600.0);
+        let local = proj.to_local(world);
+        let round = proj.to_world(local);
+        assert!(close(round.0, world.0) && close(round.1, world.1));
+
+        let lens = proj.lens_rect(viewport);
+        assert!(lens.w >= 8.0 && lens.h >= 8.0);
+        assert!(viewport.pan_to_world_center(world));
+        let centered = viewport.to_world(viewport.center());
+        assert!((centered.0 - world.0).abs() < 2.0);
     }
 
     #[test]
@@ -2035,7 +2072,6 @@ jobs:
         assert!(close(center.0, kept.0) && close(center.1, kept.1));
         assert_eq!(viewport.zoom, 1.5);
 
-        // A new layout keeps the user's view unless asked to reset it.
         viewport.set_content((1800.0, 400.0), false);
         assert_eq!(viewport.zoom, 1.5);
         viewport.set_content((1800.0, 400.0), true);
@@ -2069,7 +2105,6 @@ jobs:
                 assert!(close(in_y, out_y));
                 let expected = match node.kind {
                     DagNodeKind::Single(_) => rect.y + rect.h / 2.0,
-                    // The first leg's centre, under the tab and the tray's padding.
                     DagNodeKind::Matrix { .. } => {
                         rect.y
                             + (FlowMetrics::MATRIX_HEADER_HEIGHT
@@ -2092,14 +2127,11 @@ jobs:
     #[test]
     fn hovering_lights_the_paths_through_a_node_and_dims_the_rest() {
         let dag = sample_dag();
-        // lint: setup → lint → deploy; setup → deploy bypasses it.
         let path = path_highlight(&dag, 1).unwrap();
         assert_eq!(path.edges, [true, false, false, true, false]);
         assert_eq!(path.nodes, [true, true, false, true]);
-        // The matrix: setup → test → deploy.
         let path = path_highlight(&dag, 2).unwrap();
         assert_eq!(path.edges, [false, true, false, false, true]);
-        // setup reaches everything.
         assert!(
             path_highlight(&dag, 0)
                 .unwrap()
@@ -2119,10 +2151,42 @@ jobs:
                 .all(|stroke| stroke.tone == Normal)
         );
 
-        // A selected leg focuses its matrix.
         assert_eq!(node_of_job(&dag, 4), Some(2));
         assert_eq!(node_of_job(&dag, 6), Some(3));
         assert_eq!(node_of_job(&dag, 99), None);
+    }
+
+    #[test]
+    fn semantic_edges_tint_failure_sources_and_running_targets_while_highlight_stays_on_top() {
+        let mut dag = sample_dag();
+        // Node 1 (lint) fails -> edge 1->3 (index 3) is Failure.
+        if let DagNodeKind::Single(ref mut j) = dag.nodes[1].kind {
+            j.conclusion = Some("failure".into());
+        }
+        // Node 3 (deploy) is in progress -> incoming edges from non-failed sources (0->3, 2->3) are Running.
+        if let DagNodeKind::Single(ref mut j) = dag.nodes[3].kind {
+            j.status = "in_progress".into();
+            j.conclusion = None;
+            j.steps_done = 3;
+            j.steps_total = 8;
+        }
+        let strokes = edge_strokes(&dag, None);
+        let tone_of = |edge_idx: usize| {
+            strokes
+                .iter()
+                .find(|s| s.edge == edge_idx)
+                .expect("edge stroke")
+                .tone
+        };
+        assert_eq!(tone_of(0), EdgeTone::Normal); // setup -> lint
+        assert_eq!(tone_of(1), EdgeTone::Normal); // setup -> test
+        assert_eq!(tone_of(2), EdgeTone::Running); // setup -> deploy
+        assert_eq!(tone_of(3), EdgeTone::Failure); // lint (failed) -> deploy
+        assert_eq!(tone_of(4), EdgeTone::Running); // test -> deploy
+
+        // With focus on lint (node 1), highlighted path paints last on top.
+        let lit = edge_strokes(&dag, path_highlight(&dag, 1).as_ref());
+        assert_eq!(lit.last().unwrap().tone, EdgeTone::Highlight);
     }
 
     #[test]
@@ -2144,7 +2208,6 @@ jobs:
             .iter()
             .map(|port| port.lit)
             .collect();
-        // setup's output and deploy's input carry lint's path; the matrix's do not.
         assert_eq!(lit, [true, true, true, false, false, true]);
     }
 
@@ -2153,7 +2216,6 @@ jobs:
         let [a, b] = edge_controls((100.0, 40.0), (400.0, 160.0), 1.0);
         assert_eq!(a, (250.0, 40.0));
         assert_eq!(b, (250.0, 160.0));
-        // Short or backward hops still bend out of and into their ports.
         let [a, b] = edge_controls((100.0, 40.0), (110.0, 90.0), 0.5);
         assert_eq!(a, (116.0, 40.0));
         assert_eq!(b, (94.0, 90.0));
@@ -2177,13 +2239,10 @@ jobs:
         route_edge(dag, edge)
     }
 
-    /// Whether `point` lies strictly inside `rect`.
     fn inside(rect: &Rect, (x, y): (f32, f32)) -> bool {
         rect.x < x && x < rect.x + rect.w && rect.y < y && y < rect.y + rect.h
     }
 
-    /// Routes are smooth: every piece leaves level with where the last one
-    /// arrived.
     fn assert_smooth(route: &EdgeRoute) {
         let mut start = route.from;
         let mut heading: Option<(f32, f32)> = None;
@@ -2217,11 +2276,9 @@ jobs:
         let columns: Vec<_> = dag.nodes.iter().map(|node| node.column).collect();
         assert_eq!(columns, [0, 1, 2]);
         let b = &dag.nodes[1];
-        // All three cards sit level, so a straight a → c would run through b.
         assert!(close(dag.nodes[0].out_port.1, b.in_port.1));
         assert!(close(dag.nodes[2].in_port.1, b.in_port.1));
 
-        // Adjacent hops stay one straight piece.
         for (from, to) in [(0, 1), (1, 2)] {
             let route = route_of(&dag, from, to);
             assert_eq!(route.pieces.len(), 1, "{from} → {to}");
@@ -2235,7 +2292,6 @@ jobs:
         assert_smooth(&skip);
         let card = design_rect(b);
         assert!(!skip.crosses(&[card.grown(DETOUR_GAP - 1.0)]));
-        // Wherever it passes over b's column it keeps clear of b's port row.
         let over_b: Vec<_> = skip
             .samples()
             .into_iter()
@@ -2249,7 +2305,6 @@ jobs:
                 b.in_port.1
             );
         }
-        // No cards, no lanes: a detour is only sought round a card.
         assert_eq!(free_lanes(&[]).count(), 0);
     }
 
@@ -2263,7 +2318,6 @@ jobs:
             .filter(|node| node.column == 1)
             .map(design_rect)
             .collect();
-        // setup → deploy (edge 2) skips lint and the matrix.
         assert!(routes[2].pieces.len() > 1);
         assert!(!routes[2].crosses(&middle));
         assert_smooth(&routes[2]);
@@ -2275,7 +2329,6 @@ jobs:
 
     #[test]
     fn a_backward_edge_loops_below_both_cards() {
-        // A malformed cycle: a waits on b and b on a.
         let dag = dag_of(
             r#"
 on: push
@@ -2297,12 +2350,10 @@ jobs:
         assert_eq!(route.from, backward.from_port);
         assert_eq!(route.pieces.last().unwrap()[2], backward.to_port);
         assert_smooth(&route);
-        // It leaves heading right and arrives heading right, as every edge does.
         let [first_a, _, _] = route.pieces[0];
         assert!(first_a.0 > route.from.0 && close(first_a.1, route.from.1));
         let [_, last_b, last_end] = *route.pieces.last().unwrap();
         assert!(last_b.0 < last_end.0 && close(last_b.1, last_end.1));
-        // It never runs through either card, and dips below the lower one.
         let cards = [design_rect(source), design_rect(target)];
         let samples = route.samples();
         for point in &samples[1..samples.len() - 1] {
@@ -2314,7 +2365,6 @@ jobs:
             .map(|card| card.y + card.h)
             .fold(f32::MIN, f32::max);
         assert!(lowest >= bottom + DETOUR_GAP - 0.5);
-        // Its loops stay in the gutters beside the cards.
         assert!(route.bounds.x + route.bounds.w <= backward.from_port.0 + LOOP_MAX_BEND);
         assert!(route.bounds.x >= backward.to_port.0 - LOOP_MAX_BEND);
     }
@@ -2327,7 +2377,6 @@ jobs:
         cache.refresh(&dag, 0, None, start, false);
         let strokes = cache.geometry.strokes.clone();
         let setup = cache.text.jobs[&1].clone();
-        // A redraw with nothing changed reuses everything, even a second on.
         cache.refresh(&dag, 0, None, start + 1, false);
         assert!(Rc::ptr_eq(&strokes, &cache.geometry.strokes));
         assert_eq!(cache.text.jobs[&1], setup);
@@ -2336,7 +2385,6 @@ jobs:
             cache.text.groups[2].as_deref(),
             Some("Matrix: test · 3 jobs")
         );
-        // A new focus or a new layout recomputes the geometry.
         cache.refresh(&dag, 0, Some(1), start, false);
         assert!(!Rc::ptr_eq(&strokes, &cache.geometry.strokes));
         assert!(cache.geometry.highlight.is_some());
@@ -2344,18 +2392,23 @@ jobs:
         cache.refresh(&dag, 1, Some(1), start, false);
         assert!(!Rc::ptr_eq(&lit, &cache.geometry.strokes));
 
-        // While a job runs, its words follow the clock second by second.
         let mut running = job(1, "setup");
         running.status = "in_progress".into();
         running.conclusion = None;
         running.completed_at = None;
+        running.steps_done = 2;
+        running.steps_total = 5;
         dag.nodes[0].kind = DagNodeKind::Single(running);
         cache.refresh(&dag, 2, None, start + 75, true);
         assert_eq!(cache.text.jobs[&1].duration.as_deref(), Some("1m 15s"));
+        assert_eq!(cache.text.jobs[&1].steps.as_deref(), Some("2/5"));
         let strokes = cache.geometry.strokes.clone();
         cache.refresh(&dag, 2, None, start + 76, true);
         assert_eq!(cache.text.jobs[&1].duration.as_deref(), Some("1m 16s"));
-        assert_eq!(&*cache.text.jobs[&1].tooltip, "setup\nIn progress · 1m 16s");
+        assert_eq!(
+            &*cache.text.jobs[&1].tooltip,
+            "setup\nIn progress · 1m 16s · 2/5 steps"
+        );
         assert!(Rc::ptr_eq(&strokes, &cache.geometry.strokes));
     }
 
@@ -2439,7 +2492,6 @@ jobs:
         assert!(edge_strokes(&dag, None).is_empty());
         assert!(ports(&dag, None).is_empty());
         assert!(!runs_live(&dag));
-        // No layout at all, and a well with no size yet.
         viewport.set_content((0.0, 0.0), true);
         assert!(viewport.zoom.is_finite() && viewport.pan.0.is_finite());
         let mut unmeasured = Viewport::new((0.0, 0.0));
@@ -2507,7 +2559,6 @@ jobs:
                 );
             }
         }
-        // The matrix's ports meet its first leg's centre.
         let first_leg = cx.debug_bounds("flow-job-3").unwrap();
         let (_, port_y) = to_well(dag.nodes[2].in_port);
         assert!((f32::from(first_leg.center().y) - port_y).abs() <= 1.0);
@@ -2530,7 +2581,6 @@ jobs:
         cx.update(|_, app| {
             let canvas = view.read(app);
             assert_eq!(canvas.selected_job_id, Some(4));
-            // Clicking a card never pans the canvas.
             assert_eq!(canvas.viewport, viewport);
         });
     }
@@ -2566,6 +2616,28 @@ jobs:
     }
 
     #[gpui::test]
+    fn keyboard_shortcuts_zoom_and_step_jobs_when_focused(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| FlowCanvas::new(sample_dag(), cx));
+        draw(cx);
+        let well = cx.debug_bounds("flow-canvas-well").unwrap();
+        let fitted = cx.update(|_, app| view.read(app).viewport);
+        // Click empty corner to focus the canvas well.
+        cx.simulate_click(well.origin + point(px(6.0), px(6.0)), Modifiers::default());
+        draw(cx);
+
+        cx.simulate_keystrokes("+");
+        assert!(cx.update(|_, app| view.read(app).viewport.zoom > fitted.zoom));
+        cx.simulate_keystrokes("f");
+        assert!(cx.update(|_, app| close(view.read(app).viewport.zoom, fitted.zoom)));
+        cx.simulate_keystrokes("right");
+        assert_eq!(cx.update(|_, app| view.read(app).selected_job_id), Some(1));
+        cx.simulate_keystrokes("right");
+        assert_eq!(cx.update(|_, app| view.read(app).selected_job_id), Some(2));
+        cx.simulate_keystrokes("left");
+        assert_eq!(cx.update(|_, app| view.read(app).selected_job_id), Some(1));
+    }
+
+    #[gpui::test]
     fn suspending_stops_the_live_ticker_until_shown_again(cx: &mut TestAppContext) {
         let mut live = sample_dag();
         let mut running = job(1, "setup");
@@ -2582,12 +2654,10 @@ jobs:
         assert!(ticking(cx));
         view.update_in(cx, |canvas, _, cx| canvas.set_suspended(true, cx));
         assert!(!ticking(cx));
-        // A fresh layout while hidden does not restart it.
         view.update_in(cx, |canvas, _, cx| canvas.set_dag(live.clone(), false, cx));
         assert!(!ticking(cx));
         view.update_in(cx, |canvas, _, cx| canvas.set_suspended(false, cx));
         assert!(ticking(cx));
-        // Shown with nothing running, there is nothing to tick.
         view.update_in(cx, |canvas, _, cx| {
             canvas.set_dag(sample_dag(), false, cx);
             canvas.set_suspended(true, cx);
@@ -2613,7 +2683,9 @@ jobs:
     }
 
     #[gpui::test]
-    fn the_yaml_note_truncates_beside_the_toolbar_on_a_narrow_pane(cx: &mut TestAppContext) {
+    fn floating_hud_stays_inside_well_and_yaml_note_truncates_on_narrow_pane(
+        cx: &mut TestAppContext,
+    ) {
         let jobs = [job(1, "build"), job(2, "test")];
         let listed = build_workflow_dag(
             None,
@@ -2621,17 +2693,103 @@ jobs:
             &jobs,
             LayoutConfig::default(),
         );
-        let (_view, cx) = cx.add_window_view(move |_, cx| FlowCanvas::new(listed, cx));
+        let (view, cx) = cx.add_window_view(move |_, cx| FlowCanvas::new(listed, cx));
         for width in [400.0, 320.0] {
             cx.simulate_resize(size(px(width), px(600.0)));
             draw(cx);
+            let well = cx.debug_bounds("flow-canvas-well").unwrap();
             let note = cx.debug_bounds("flow-yaml-note").unwrap();
             let toolbar = cx.debug_bounds("flow-toolbar").unwrap();
             assert!(note.size.width > px(0.0), "{width}");
-            assert!(
-                note.right() <= toolbar.left(),
-                "{width}: {note:?} runs under {toolbar:?}"
-            );
+            assert!(note.right() <= well.right() + px(1.0), "{width}");
+            assert!(toolbar.right() <= well.right(), "{width}");
+            assert!(toolbar.bottom() <= well.bottom(), "{width}");
         }
+
+        // Zooming in past the well reveals the collapsible bottom-left minimap.
+        view.update_in(cx, |canvas, _, cx| {
+            canvas.zoom_in(cx);
+            canvas.zoom_in(cx);
+            canvas.zoom_in(cx);
+        });
+        draw(cx);
+        if cx.update(|_, app| view.read(app).viewport.overflows()) {
+            assert!(cx.debug_bounds("flow-minimap").is_some());
+            view.update_in(cx, |canvas, _, cx| canvas.toggle_minimap(cx));
+            draw(cx);
+            assert!(cx.debug_bounds("flow-minimap").is_none());
+        }
+    }
+
+    #[test]
+    fn viewport_zoom_to_rejects_non_finite_values() {
+        let mut vp = Viewport::new((800.0, 400.0));
+        vp.measure((400.0, 300.0), 1.0);
+        let before = vp;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!vp.zoom_to(bad, (200.0, 150.0)));
+            assert_eq!(vp, before);
+        }
+    }
+
+    #[gpui::test]
+    fn minimap_drag_flag_clears_on_state_changes_and_keyboard_stepping_pans_offscreen_jobs(
+        cx: &mut TestAppContext,
+    ) {
+        let jobs = [
+            job(1, "stage-1"),
+            job(2, "stage-2"),
+            job(3, "stage-3"),
+            job(4, "stage-4"),
+        ];
+        let yaml = "jobs:\n  stage-1:\n    runs-on: ubuntu-latest\n  stage-2:\n    needs: stage-1\n    runs-on: ubuntu-latest\n  stage-3:\n    needs: stage-2\n    runs-on: ubuntu-latest\n  stage-4:\n    needs: stage-3\n    runs-on: ubuntu-latest\n";
+        let dag = build_workflow_dag(Some(yaml), "ci.yml", &jobs, LayoutConfig::default());
+        let (view, cx) = cx.add_window_view({
+            let dag = dag.clone();
+            move |_, cx| FlowCanvas::new(dag, cx)
+        });
+        cx.simulate_resize(size(px(360.0), px(360.0)));
+        draw(cx);
+
+        // State changes must always clear minimap_dragging so unmounting/zooming cannot strand it.
+        view.update_in(cx, |canvas, _, cx| {
+            canvas.minimap_dragging = true;
+            canvas.toggle_minimap(cx);
+            assert!(!canvas.minimap_dragging);
+
+            canvas.minimap_dragging = true;
+            canvas.zoom_in(cx);
+            assert!(!canvas.minimap_dragging);
+
+            canvas.minimap_dragging = true;
+            canvas.fit_to_viewport(cx);
+            assert!(!canvas.minimap_dragging);
+
+            canvas.minimap_dragging = true;
+            canvas.set_dag(dag.clone(), false, cx);
+            assert!(!canvas.minimap_dragging);
+        });
+
+        // Zoom in on the first job so the last job is off-screen right, then step backwards to it.
+        view.update_in(cx, |canvas, _, cx| {
+            canvas.viewport.zoom_to(1.5, (0.0, 0.0));
+            canvas
+                .viewport
+                .pan_to_world_center((canvas.dag.nodes[0].x, canvas.dag.nodes[0].y));
+            let last_node = canvas.dag.nodes.last().unwrap();
+            let last_rect = node_rect(&canvas.viewport, last_node);
+            assert!(
+                !last_rect.overlaps(&canvas.viewport.bounds()),
+                "last node should start off-screen when zoomed in on first node"
+            );
+            canvas.set_selected_job(Some(1), cx);
+            assert!(canvas.step_selected_job(-1, cx));
+            assert_eq!(canvas.selected_job_id, Some(4));
+            let after_rect = node_rect(&canvas.viewport, canvas.dag.nodes.last().unwrap());
+            assert!(
+                after_rect.overlaps(&canvas.viewport.bounds()),
+                "keyboard stepping to an off-screen job must pan it into view"
+            );
+        });
     }
 }

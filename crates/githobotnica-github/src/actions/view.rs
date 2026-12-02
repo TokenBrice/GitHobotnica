@@ -4,7 +4,7 @@ use super::OpenActions;
 use super::api::{Workflow, WorkflowRun, WorkflowRunFilter, WorkflowRunsPage};
 use super::dispatch::open_dispatch_dialog;
 use super::run_detail::{RunDetailEvent, RunDetailView};
-use super::style::{ActionState, branch_chip, format_duration_secs};
+use super::style::{ActionState, branch_chip, duration_between, format_duration_secs};
 use crate::api::{self, Client};
 use crate::github::{Account, CancellableTask, GitHub, github, spawn_work_cancellable};
 use crate::remotes::{GitHubRemote, RepoRef, github_remotes};
@@ -18,16 +18,17 @@ use gitcomet_extension_api::{
 };
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
-    Button, ButtonStyle, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle,
-    ROW_HIGHLIGHT_INSET_PX, ResizeGripAxis, Segment, SegmentedControl, TextInput, TextInputOptions,
-    resize_grip,
+    Button, InteractiveRowExt, InteractiveRowState, InteractiveRowStyle, ROW_HIGHLIGHT_INSET_PX,
+    ResizeGripAxis, Segment, SegmentedControl, TextInput, TextInputOptions, resize_grip,
 };
+use gitcomet_ui_kit::font_preferences::tabular_numerals_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
     AnyElement, App, Context, CursorStyle, DragMoveEvent, DragMoveRefresh, Entity, FocusHandle,
     Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window, div, point, uniform_list,
 };
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
@@ -1349,14 +1350,6 @@ impl ActionsView {
                                     this.event_menu(point(bounds.left(), bounds.bottom()), cx);
                                 }),
                         ),
-                    )
-                    .child(
-                        div().flex_none().child(
-                            Button::new("gh-actions-dispatch", Self::NEW_LABEL)
-                                .style(ButtonStyle::Filled)
-                                .disabled(!self.status().can_create)
-                                .on_click(theme, cx, |this, _, _, cx| this.open_dispatch(cx)),
-                        ),
                     ),
             )
             .children(match &self.workflows {
@@ -1420,7 +1413,13 @@ impl ActionsView {
             .into_any_element()
     }
 
-    fn list(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> AnyElement {
+    fn list(
+        &self,
+        theme: AppTheme,
+        scale: UiScale,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match self.github.read(cx).account.clone() {
             Account::Checking => {
                 return ui::empty(theme, "Connecting to GitHub…").into_any_element();
@@ -1436,7 +1435,7 @@ impl ActionsView {
         }
         let page = match &self.runs {
             Load::Idle | Load::Loading => {
-                return ui::empty(theme, "Loading workflow runs…").into_any_element();
+                return search_list::placeholder_rows(theme, scale, row_height(scale), window, cx);
             }
             Load::Failed(error) => {
                 return ui::error_state(
@@ -1476,10 +1475,16 @@ impl ActionsView {
             .pt(scale.px(2.0))
             .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
             .track_scroll(&self.scroll);
+            let list = SmoothScrollElement::wrap_uniform_list(
+                "gh-actions-runs-smooth",
+                SmoothScrollAxis::Vertical,
+                &self.scroll,
+                restrict_scroll_to_vertical_axis(list),
+            );
             div()
                 .relative()
                 .size_full()
-                .child(restrict_scroll_to_vertical_axis(list))
+                .child(list)
                 .child(Scrollbar::new("gh-actions-scrollbar", self.scroll.clone()).render(theme))
                 .into_any_element()
         };
@@ -1582,6 +1587,19 @@ impl ActionsView {
             .actor
             .as_ref()
             .map_or("ghost", |actor| actor.login.as_str());
+        let avatar_url = run
+            .actor
+            .as_ref()
+            .map(|actor| actor.avatar_url.as_str())
+            .filter(|url| !url.is_empty());
+        let avatar = ui::avatar_for_login(
+            &self.context.window,
+            theme,
+            scale.px(16.0),
+            actor,
+            avatar_url,
+            cx,
+        );
         let age = ago(&run.created_at);
         let duration = run_duration(run).map(format_duration_secs);
         let metadata = [
@@ -1661,10 +1679,16 @@ impl ActionsView {
                 .when(!branch.is_empty(), |line| {
                     line.child(branch_chip(theme, branch.to_owned()))
                 })
+                .child(avatar)
                 .child(div().min_w_0().truncate().child(actor.to_owned()))
                 .child(div().flex_none().child(age))
                 .when_some(duration, |line, duration| {
-                    line.child(div().flex_none().child(duration))
+                    line.child(
+                        div()
+                            .flex_none()
+                            .font_features(tabular_numerals_features(false))
+                            .child(duration),
+                    )
                 })
                 .gitcomet_tooltip(theme, metadata.into()),
         );
@@ -1828,7 +1852,7 @@ fn row_height(scale: UiScale) -> Pixels {
 
 fn run_duration(run: &WorkflowRun) -> Option<i64> {
     if !state_of(run).is_active() {
-        return None;
+        return duration_between(run.run_started_at.as_deref(), Some(run.updated_at.as_str()));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let started = parse_timestamp(run.run_started_at.as_deref()?)?;
@@ -1940,7 +1964,12 @@ impl Render for ActionsView {
                 .w(scale.px(self.pane_width))
                 .max_w_full()
                 .child(self.header(theme, scale, cx))
-                .child(div().flex_1().min_h_0().child(self.list(theme, scale, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.list(theme, scale, window, cx)),
+                )
                 .into_any_element()
         };
         let detail = self.detail.as_ref().map_or_else(
@@ -2233,14 +2262,16 @@ mod tests {
     }
 
     #[test]
-    fn duration_is_live_only() {
+    fn duration_covers_live_and_completed_runs() {
         let mut run = run(SHA);
-        run.run_started_at = Some("2000-01-01T00:00:00Z".into());
-        run.updated_at = "2026-01-01T00:00:00Z".into();
+        run.run_started_at = Some("2026-01-01T00:00:00Z".into());
+        run.updated_at = "2026-01-01T00:03:25Z".into();
         run.status = Some("in_progress".into());
         assert!(run_duration(&run).is_some_and(|seconds| seconds > 0));
         run.status = Some("completed".into());
         run.conclusion = Some("success".into());
+        assert_eq!(run_duration(&run), Some(205));
+        run.run_started_at = None;
         assert_eq!(run_duration(&run), None);
     }
 

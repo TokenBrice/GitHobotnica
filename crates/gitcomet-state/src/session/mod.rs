@@ -46,6 +46,7 @@ pub struct UiSession {
     pub browser_open_target: Option<String>,
     pub ui_density: Option<String>,
     pub motion_mode: Option<String>,
+    pub smooth_wheel_scrolling: Option<bool>,
     pub ui_font_size_px: Option<u32>,
     pub editor_font_size_px: Option<u32>,
     pub markdown_preview_font_size_px: Option<u32>,
@@ -205,6 +206,8 @@ pub(crate) struct UiSessionFile {
     ui_density: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     motion_mode: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    smooth_wheel_scrolling: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     ui_font_size_px: Option<u32>,
     #[serde(default, deserialize_with = "lenient")]
@@ -524,6 +527,7 @@ pub fn load_from_path(path: &Path) -> UiSession {
         browser_open_target: file.browser_open_target,
         ui_density: file.ui_density,
         motion_mode: file.motion_mode,
+        smooth_wheel_scrolling: file.smooth_wheel_scrolling,
         ui_font_size_px: file.ui_font_size_px,
         editor_font_size_px: file.editor_font_size_px,
         markdown_preview_font_size_px: file.markdown_preview_font_size_px,

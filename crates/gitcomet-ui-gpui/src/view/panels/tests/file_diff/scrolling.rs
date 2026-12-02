@@ -3303,3 +3303,249 @@ fn split_annotate_widens_the_horizontal_range(cx: &mut gpui::TestAppContext) {
         DiffViewMode::Split,
     );
 }
+
+#[gpui::test]
+fn split_diff_smooth_wheel_left_to_right_mid_glide_handoff_preserves_right_gesture(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (store, events) = AppStore::new_test(Arc::new(TestBackend));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        super::super::GitCometView::new(store, events, None, window, cx)
+    });
+
+    let repo_id = gitcomet_state::model::RepoId(981);
+    let (unified, old_text, new_text) = build_collapsed_diff_horizontal_scroll_fixture_texts();
+    activate_collapsed_diff_fixture(
+        cx,
+        &view,
+        repo_id,
+        "split_smooth_handoff",
+        DiffViewMode::Split,
+        unified,
+        old_text,
+        new_text,
+    );
+    set_diff_content_mode_for_test(cx, &view, DiffContentMode::Full);
+    cx.update(|_window, app| {
+        let diff_renderer = view.read(app).diff_renderer.clone();
+        diff_renderer.update(app, |pane, cx| {
+            pane.diff_scroll_sync = DiffScrollSync::Both;
+            cx.notify();
+        });
+    });
+    draw_and_drain_test_window(cx);
+
+    wait_for_main_pane_condition(
+        cx,
+        &view,
+        "split diff vertical overflow becomes available",
+        |pane| {
+            pane.is_file_diff_view_active()
+                && pane.diff_scroll.0.borrow().base_handle.max_offset().y > px(300.0)
+                && pane
+                    .diff_split_right_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .max_offset()
+                    .y
+                    > px(300.0)
+        },
+        |pane| {
+            format!(
+                "left_max={:?} right_max={:?}",
+                pane.diff_scroll.0.borrow().base_handle.max_offset(),
+                pane.diff_split_right_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .max_offset(),
+            )
+        },
+    );
+
+    crate::ui_runtime::with_override(crate::ui_runtime::UiRuntime::live(), || {
+        cx.update(|_window, app| {
+            gitcomet_ui_kit::motion::set_motion_mode(
+                gitcomet_ui_kit::motion::MotionMode::Full,
+                app,
+            );
+            crate::smooth_scroll::set_smooth_wheel_scrolling(true, app);
+            let pane = view.read(app).diff_renderer.read(app);
+            pane.diff_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            pane.diff_split_right_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (left_center, right_center, line_height) = cx.update(|window, app| {
+            let pane = view.read(app).diff_renderer.read(app);
+            let left_bounds = pane.diff_scroll.0.borrow().base_handle.bounds();
+            let right_bounds = pane.diff_split_right_scroll.0.borrow().base_handle.bounds();
+            (
+                left_bounds.center(),
+                right_bounds.center(),
+                window.line_height(),
+            )
+        });
+
+        // Start a vertical smooth wheel glide on the Left split pane.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: left_center,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -4.0)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        let immediate_left_y = cx.update(|_window, app| {
+            view.read(app)
+                .diff_renderer
+                .read(app)
+                .diff_scroll
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y
+        });
+        assert_eq!(
+            immediate_left_y,
+            px(0.0),
+            "left split pane smooth wheel must not jump synchronously"
+        );
+        for _ in 0..2 {
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+                let _ = window.draw(cx);
+            });
+        }
+
+        let (mid_left_y, mid_right_y, left_active_before) = cx.update(|_window, app| {
+            let pane = view.read(app).diff_renderer.read(app);
+            (
+                pane.diff_scroll.0.borrow().base_handle.offset().y,
+                pane.diff_split_right_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y,
+                pane.diff_smooth_scroll.is_animating(),
+            )
+        });
+        assert!(
+            left_active_before,
+            "left smooth scroll controller must still be mid-glide before handoff"
+        );
+        assert!(
+            mid_left_y < px(0.0)
+                && mid_left_y > -(line_height * 4.0)
+                && (f32::from(mid_left_y) - f32::from(mid_right_y)).abs() < 0.5,
+            "left and right panes should be vertically synced mid-glide (left={mid_left_y:?}, right={mid_right_y:?})"
+        );
+
+        // Immediately switch to the Right split pane mid-glide and wheel further down.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: right_center,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -4.0)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+
+        let (left_active_after, right_active_after, right_y_after_wheel) =
+            cx.update(|_window, app| {
+                let pane = view.read(app).diff_renderer.read(app);
+                (
+                    pane.diff_smooth_scroll.is_animating(),
+                    pane.diff_split_right_smooth_scroll.is_animating(),
+                    pane.diff_split_right_scroll
+                        .0
+                        .borrow()
+                        .base_handle
+                        .offset()
+                        .y,
+                )
+            });
+        assert!(
+            !left_active_after,
+            "intercepting on synced right pane must immediately cancel left peer glide"
+        );
+        assert!(
+            right_active_after,
+            "right pane smooth scroll controller must become active"
+        );
+        assert_eq!(
+            right_y_after_wheel, mid_right_y,
+            "right split pane smooth wheel must not jump synchronously"
+        );
+
+        // Settle the Right pane glide.
+        let mut settle_steps = 0usize;
+        for _ in 0..120 {
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+                let _ = window.draw(cx);
+            });
+            settle_steps += 1;
+            let animating = cx.update(|_window, app| {
+                let pane = view.read(app).diff_renderer.read(app);
+                pane.diff_smooth_scroll.is_animating()
+                    || pane.diff_split_right_smooth_scroll.is_animating()
+            });
+            if !animating {
+                break;
+            }
+        }
+        assert!(
+            settle_steps > 1 && settle_steps < 120,
+            "expected multi-frame smooth settle, took {settle_steps} frames"
+        );
+        let trailing = cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(
+            trailing, 0,
+            "settled split-diff smooth scroll must leave 0 trailing frame callbacks"
+        );
+
+        let (final_left_y, final_right_y, left_animating, right_animating) =
+            cx.update(|_window, app| {
+                let pane = view.read(app).diff_renderer.read(app);
+                (
+                    pane.diff_scroll.0.borrow().base_handle.offset().y,
+                    pane.diff_split_right_scroll
+                        .0
+                        .borrow()
+                        .base_handle
+                        .offset()
+                        .y,
+                    pane.diff_smooth_scroll.is_animating(),
+                    pane.diff_split_right_smooth_scroll.is_animating(),
+                )
+            });
+
+        let expected_y = mid_right_y - line_height * 4.0;
+        assert!(
+            (f32::from(final_right_y) - f32::from(expected_y)).abs() < 1.0,
+            "right pane must complete its full 4-line gesture from mid-glide ({expected_y:?}), got {final_right_y:?}"
+        );
+        assert!(
+            (f32::from(final_left_y) - f32::from(final_right_y)).abs() < 1.0,
+            "left pane must remain synced to right pane after settling (left={final_left_y:?}, right={final_right_y:?})"
+        );
+        assert!(
+            !left_animating && !right_animating,
+            "both smooth scroll controllers must settle cleanly with zero trailing frames"
+        );
+    });
+}

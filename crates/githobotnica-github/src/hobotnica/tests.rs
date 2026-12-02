@@ -336,3 +336,52 @@ fn surfaces_http_errors_without_following_redirects() {
     );
     assert_eq!(result, Err("Hobotnica rejected the draft.".into()));
 }
+
+#[gpui::test]
+fn log_snippet_draft_marks_untrusted_external_and_keeps_branch_fallback(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gitcomet_extension_api::{ShellEvent, WindowExtension, fake_host::FakeWindowHost};
+
+    let fake = FakeWindowHost::new(WindowId::from(9));
+    let repository = fake.open_repository(std::env::temp_dir().join("log-snippet-worktree"));
+    let window = fake.host();
+    cx.update(|app| {
+        crate::GitHubWindow.on_event(
+            &ShellEvent::RepositoryHandoff(
+                repository.clone(),
+                RepositoryHandoff {
+                    branch: Some("main".into()),
+                    ..Default::default()
+                },
+            ),
+            &window,
+            app,
+        );
+        let context = RepositoryViewContext {
+            window: window.clone(),
+            repository,
+        };
+        let fallback = build_log_snippet_draft(
+            &context,
+            "CI log".into(),
+            "error: boom".into(),
+            None,
+            "deadbeef",
+            app,
+        );
+        assert!(fallback.untrusted_external);
+        assert_eq!(fallback.branch.as_deref(), Some("main"));
+
+        let explicit = build_log_snippet_draft(
+            &context,
+            "CI log".into(),
+            "error: boom".into(),
+            Some("feature/ci"),
+            "deadbeef",
+            app,
+        );
+        assert!(explicit.untrusted_external);
+        assert_eq!(explicit.branch.as_deref(), Some("feature/ci"));
+    });
+}

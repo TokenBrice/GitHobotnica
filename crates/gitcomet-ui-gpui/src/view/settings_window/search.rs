@@ -74,6 +74,12 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         category: SettingsCategory::Appearance,
+        title: "Smooth mouse-wheel scrolling",
+        description: "Add critically-damped inertia to notched mouse wheels without affecting trackpads",
+        keywords: "smooth scroll wheel inertia trackpad scrolling",
+    },
+    SettingsSearchEntry {
+        category: SettingsCategory::Appearance,
         title: "Default UI scale",
         description: "Set the default zoom level for new windows",
         keywords: "zoom scale dpi hidpi",

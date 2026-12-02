@@ -2464,6 +2464,17 @@ impl DiffRenderer {
                                 gpui::ListHorizontalSizingBehavior::Unconstrained,
                             );
 
+                            let list = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list(
+                                "worktree_preview_smooth_scroll",
+                                if wrapped {
+                                    crate::smooth_scroll::SmoothScrollAxis::Vertical
+                                } else {
+                                    crate::smooth_scroll::SmoothScrollAxis::Both
+                                },
+                                &self.worktree_preview_scroll,
+                                list,
+                            );
+
                             let scroll_handle =
                                 self.worktree_preview_scroll.0.borrow().base_handle.clone();
                             let scrollbar_gutter = components::Scrollbar::visible_gutter(
@@ -2594,6 +2605,14 @@ impl DiffRenderer {
                                 .track_scroll(&self.diff_scroll)
                                 .with_horizontal_sizing_behavior(
                                     gpui::ListHorizontalSizingBehavior::Unconstrained,
+                                );
+
+                                let list = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list_with_controller(
+                                    "conflict_compare_diff_smooth_scroll",
+                                    crate::smooth_scroll::SmoothScrollAxis::Both,
+                                    &self.diff_scroll,
+                                    self.diff_smooth_scroll.clone(),
+                                    list,
                                 );
 
                                 div()

@@ -296,6 +296,7 @@ impl ScrollContainer {
     }
 
     pub fn render(self, theme: AppTheme, child: impl IntoElement) -> AnyElement {
+        let smooth_id = (self.surface_id.clone(), "smooth_scroll");
         let mut surface = div()
             .id(self.surface_id)
             .relative()
@@ -312,11 +313,18 @@ impl ScrollContainer {
             surface = surface.debug_selector(move || selector.to_string());
         }
 
+        let smooth_child = crate::smooth_scroll::SmoothScrollElement::new(
+            smooth_id,
+            crate::smooth_scroll::SmoothScrollAxis::Vertical,
+            self.scroll.clone(),
+            child,
+        );
+
         let container = div()
             .relative()
             .w_full()
             .min_w(px(0.0))
-            .child(crate::restrict_scroll_to_vertical_axis(surface).child(child))
+            .child(crate::restrict_scroll_to_vertical_axis(surface).child(smooth_child))
             .child(
                 super::Scrollbar::new(self.scrollbar_id, self.scroll)
                     .auto_hide()

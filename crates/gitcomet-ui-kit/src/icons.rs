@@ -252,4 +252,85 @@ mod tests {
             "icon sizes must go through the UI scale (`scaled_px`, `ui_scale.px`): {unscaled:#?}"
         );
     }
+
+    /// Graph-node icons intentionally keep a heavier `stroke-width="2.75"` so
+    /// they stay legible inside 16px commit-graph circles.
+    const GRAPH_NODE_HEAVY_STROKE_ICONS: &[&str] = &["code.svg", "git_merge.svg", "git_stash.svg"];
+
+    /// Fill-based brand glyphs do not use stroke geometry.
+    const FILLED_BRAND_ICONS: &[&str] = &["discord.svg"];
+
+    #[test]
+    fn bundled_ui_icons_use_canonical_24px_viewbox_and_2px_stroke() {
+        let icons_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        let mut entries: Vec<_> = std::fs::read_dir(&icons_dir)
+            .expect("assets/icons directory should exist")
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("svg"))
+            .collect();
+        entries.sort();
+        assert!(!entries.is_empty(), "expected bundled SVG icons");
+
+        let mut violations = Vec::new();
+        for path in entries {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let content = std::fs::read_to_string(&path).expect("read SVG icon");
+
+            if !content.contains(r#"viewBox="0 0 24 24""#) {
+                violations.push(format!("{name}: missing canonical viewBox=\"0 0 24 24\""));
+                continue;
+            }
+            if FILLED_BRAND_ICONS.contains(&name.as_str()) {
+                if !content.contains(r#"fill="currentColor""#) {
+                    violations.push(format!(
+                        "{name}: filled brand icon missing fill=\"currentColor\""
+                    ));
+                }
+                continue;
+            }
+            let stroke_widths: Vec<&str> = content
+                .match_indices(r#"stroke-width=""#)
+                .filter_map(|(idx, prefix)| {
+                    let rest = &content[idx + prefix.len()..];
+                    rest.find('"').map(|end| &rest[..end])
+                })
+                .collect();
+
+            if GRAPH_NODE_HEAVY_STROKE_ICONS.contains(&name.as_str()) {
+                if stroke_widths.is_empty() || stroke_widths.iter().any(|&w| w != "2.75") {
+                    violations.push(format!(
+                        "{name}: exempt graph-node icon expected only stroke-width=\"2.75\", found {stroke_widths:?}"
+                    ));
+                }
+                continue;
+            }
+
+            if !content.contains(r#"stroke="currentColor""#) {
+                violations.push(format!("{name}: missing stroke=\"currentColor\""));
+            }
+            if stroke_widths.is_empty() {
+                violations.push(format!("{name}: missing canonical stroke-width=\"2\""));
+            } else if let Some(bad) = stroke_widths.iter().find(|&&w| w != "2") {
+                violations.push(format!(
+                    "{name}: every stroke-width must equal \"2\", found \"{bad}\""
+                ));
+            }
+            if !content.contains(r#"stroke-linecap="round""#) {
+                violations.push(format!("{name}: missing stroke-linecap=\"round\""));
+            }
+            if !content.contains(r#"stroke-linejoin="round""#) {
+                violations.push(format!("{name}: missing stroke-linejoin=\"round\""));
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "non-canonical UI icons detected:\n{}",
+            violations.join("\n")
+        );
+    }
 }

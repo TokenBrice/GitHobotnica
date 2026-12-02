@@ -34,6 +34,7 @@ use gitcomet_ui_kit::gpui::{
     SharedString, Subscription, WeakEntity, Window, div, rgb_to_hsla,
 };
 use gitcomet_ui_kit::restrict_scroll_to_vertical_axis;
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
@@ -1467,15 +1468,20 @@ impl FilesView {
                 .border_b_1()
                 .border_color(theme.colors.stroke.hairline)
                 .bg(theme.colors.surface.panel)
-                .child(restrict_scroll_to_vertical_axis(
-                    div()
-                        .id("gh-files-outdated-threads")
-                        .max_h(scale.px(OUTDATED_MAX_HEIGHT))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.outdated_scroll)
-                        .py_1()
-                        .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                        .children(views),
+                .child(SmoothScrollElement::wrap(
+                    "gh-files-outdated-smooth",
+                    SmoothScrollAxis::Vertical,
+                    self.outdated_scroll.clone(),
+                    restrict_scroll_to_vertical_axis(
+                        div()
+                            .id("gh-files-outdated-threads")
+                            .max_h(scale.px(OUTDATED_MAX_HEIGHT))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.outdated_scroll)
+                            .py_1()
+                            .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
+                            .children(views),
+                    ),
                 ))
                 .child(
                     Scrollbar::new("gh-files-outdated-scrollbar", self.outdated_scroll.clone())

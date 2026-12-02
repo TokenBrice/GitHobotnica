@@ -29,6 +29,7 @@ pub(crate) fn initialize_appearance(session: &UiSession, cx: &mut App) {
 
 pub(crate) fn initialize_motion(session: &UiSession, cx: &mut App) {
     crate::motion::initialize(session.motion_mode.as_deref(), cx);
+    crate::smooth_scroll::initialize(session.smooth_wheel_scrolling, cx);
 }
 
 /// The default UI scale new windows open at, seeded from the session once.

@@ -12,6 +12,7 @@ use gitcomet_ui_kit::gpui::{
     div, px,
 };
 use gitcomet_ui_kit::restrict_scroll_to_vertical_axis;
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::ui_scale::UiScale;
 
@@ -528,7 +529,12 @@ impl PullDetailView {
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
                         .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                        .child(div().p_3().pb_6().child(column)),
+                        .child(SmoothScrollElement::new(
+                            "gh-pull-conversation-smooth",
+                            SmoothScrollAxis::Vertical,
+                            scroll.clone(),
+                            div().p_3().pb_6().child(column),
+                        )),
                 ))
                 .child(
                     Scrollbar::new("gh-pull-conversation-scrollbar", scroll)
@@ -552,7 +558,12 @@ impl PullDetailView {
                                 .overflow_y_scroll()
                                 .track_scroll(&rail_scroll)
                                 .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                                .child(div().flex().flex_col().gap_4().p_3().children(rail)),
+                                .child(SmoothScrollElement::new(
+                                    "gh-pull-rail-smooth",
+                                    SmoothScrollAxis::Vertical,
+                                    rail_scroll.clone(),
+                                    div().flex().flex_col().gap_4().p_3().children(rail),
+                                )),
                         ))
                         .child(
                             Scrollbar::new("gh-pull-rail-scrollbar", rail_scroll)

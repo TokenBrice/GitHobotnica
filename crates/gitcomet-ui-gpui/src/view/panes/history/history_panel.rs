@@ -136,6 +136,19 @@ impl HistoryView {
             .track_scroll(&self.history_scroll)
             .on_scroll_wheel(cx.listener(Self::history_wheel));
             let list = restrict_scroll_to_vertical_axis(list);
+            let uses_logical_scroll = self.scroll_interaction.borrow().logical.is_some();
+            let list: AnyElement = if uses_logical_scroll {
+                list.into_any_element()
+            } else {
+                crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list(
+                    "history_main_smooth_scroll",
+                    crate::smooth_scroll::SmoothScrollAxis::Vertical,
+                    &self.history_scroll,
+                    list,
+                )
+                .on_intercept(cx.listener(Self::history_wheel))
+                .into_any_element()
+            };
             div()
                 .id("history_main_scroll_container")
                 .relative()

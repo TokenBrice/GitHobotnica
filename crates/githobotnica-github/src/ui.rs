@@ -13,6 +13,7 @@ use gitcomet_ui_kit::gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Pixels, Rgba, ScrollHandle,
     SharedString, Svg, Window, div, px, rgb, svg,
 };
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, composite_over, readable_on, with_alpha};
 use gitcomet_ui_kit::ui_scale::UiScale;
 use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, restrict_scroll_to_vertical_axis};
@@ -408,6 +409,12 @@ pub fn scrollable(
     content: impl IntoElement,
 ) -> Div {
     let id: SharedString = id.into();
+    let smooth_content = SmoothScrollElement::new(
+        ElementId::from(SharedString::from(format!("{id}-smooth"))),
+        SmoothScrollAxis::Vertical,
+        scroll.clone(),
+        content,
+    );
     let surface = div()
         .id(ElementId::from(id.clone()))
         .size_full()
@@ -415,7 +422,7 @@ pub fn scrollable(
         .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .child(content);
+        .child(smooth_content);
     div()
         .relative()
         .size_full()

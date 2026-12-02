@@ -3624,6 +3624,26 @@ fn motion_mode_round_trips_through_ui_settings() {
 }
 
 #[test]
+fn smooth_wheel_scrolling_round_trips_through_ui_settings() {
+    let dir_guard = tempfile::tempdir().expect("create tempdir");
+    let path = dir_guard.path().join("session.json");
+    assert_eq!(load_from_path(&path).smooth_wheel_scrolling, None);
+
+    for enabled in [false, true] {
+        persist_ui_settings_to_path(
+            UiSettings {
+                smooth_wheel_scrolling: Some(enabled),
+                ..UiSettings::default()
+            },
+            &path,
+        )
+        .unwrap();
+
+        assert_eq!(load_from_path(&path).smooth_wheel_scrolling, Some(enabled));
+    }
+}
+
+#[test]
 fn appearance_settings_round_trip_and_partial_writes_preserve_independent_sizes() {
     let dir_guard = tempfile::tempdir().expect("create tempdir");
     let path = dir_guard.path().join("session.json");

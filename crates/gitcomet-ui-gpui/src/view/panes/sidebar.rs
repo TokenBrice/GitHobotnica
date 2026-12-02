@@ -2057,7 +2057,17 @@ impl SidebarPaneView {
         .when(self.collapsed_popover_section.is_none(), |list| {
             list.with_decoration(sticky::StickyRows { view: cx.entity() })
         });
-        let list = restrict_scroll_to_vertical_axis(list);
+        let list = crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list(
+            "branch_sidebar_smooth_scroll",
+            crate::smooth_scroll::SmoothScrollAxis::Vertical,
+            &self.branches_scroll,
+            restrict_scroll_to_vertical_axis(list),
+        )
+        .on_intercept(cx.listener(|this, _: &gpui::ScrollWheelEvent, _, cx| {
+            if this.sidebar_scroll_animation.take().is_some() {
+                cx.notify();
+            }
+        }));
         let view = cx.entity();
         let row_height = sidebar_list_row_height(theme, ui_scale_percent);
         let list = div()

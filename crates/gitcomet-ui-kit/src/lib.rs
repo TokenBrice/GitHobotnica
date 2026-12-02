@@ -42,6 +42,7 @@ pub mod motion;
 pub mod press_gesture;
 mod scrollbar;
 pub mod search_keys;
+pub mod smooth_scroll;
 pub mod syntax_style;
 mod text_input;
 pub mod text_layout;

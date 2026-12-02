@@ -18,6 +18,7 @@ pub struct UiSettings {
     pub browser_open_target: Option<String>,
     pub ui_density: Option<String>,
     pub motion_mode: Option<String>,
+    pub smooth_wheel_scrolling: Option<bool>,
     pub ui_font_size_px: Option<u32>,
     pub editor_font_size_px: Option<u32>,
     pub markdown_preview_font_size_px: Option<u32>,
@@ -161,6 +162,7 @@ pub fn persist_ui_settings_to_path(settings: UiSettings, path: &Path) -> io::Res
         apply_setting!(settings, file, browser_open_target);
         apply_setting!(settings, file, ui_density);
         apply_setting!(settings, file, motion_mode);
+        apply_setting!(settings, file, smooth_wheel_scrolling);
         apply_setting!(settings, file, ui_font_size_px);
         apply_setting!(settings, file, editor_font_size_px);
         apply_setting!(settings, file, markdown_preview_font_size_px);

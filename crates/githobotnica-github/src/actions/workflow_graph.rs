@@ -411,6 +411,8 @@ pub struct RuntimeJobInput {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub html_url: String,
+    pub steps_done: u16,
+    pub steps_total: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1064,6 +1066,8 @@ jobs:
                     "https://github.com/owner/repo/actions/runs/1/job/{}",
                     index + 1
                 ),
+                steps_done: 0,
+                steps_total: 0,
             })
             .collect()
     }

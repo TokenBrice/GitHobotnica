@@ -155,8 +155,24 @@ impl SettingsWindowView {
             );
         }
 
+        let smooth_wheel_row = self
+            .toggle_row(
+                "settings_window_smooth_wheel_scrolling",
+                "Smooth mouse-wheel scrolling",
+                self.smooth_wheel_scrolling,
+                theme,
+            )
+            .on_activate(
+                false,
+                controls::ControlActivation::Action,
+                cx.listener(|this, _e: &ClickEvent, _window, cx| {
+                    this.set_smooth_wheel_scrolling(!this.smooth_wheel_scrolling, cx);
+                }),
+            );
+
         card = card.child(self.density_control(cx));
         card = card.child(self.motion_control(cx));
+        card = card.child(smooth_wheel_row);
         card = card.child(window_controls_row);
         if self.expanded_section == Some(SettingsSection::WindowControls) {
             let mut detail =

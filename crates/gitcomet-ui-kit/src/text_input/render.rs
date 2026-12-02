@@ -213,7 +213,12 @@ impl Render for TextInput {
                 .overflow_hidden()
                 .overflow_y_scroll()
                 .track_scroll(scroll)
-                .child(text_surface);
+                .child(crate::smooth_scroll::SmoothScrollElement::new(
+                    ElementId::from(("text_input_smooth_scroll", entity_id)),
+                    crate::smooth_scroll::SmoothScrollAxis::Vertical,
+                    scroll.clone(),
+                    text_surface,
+                ));
             div()
                 .relative()
                 .w_full()

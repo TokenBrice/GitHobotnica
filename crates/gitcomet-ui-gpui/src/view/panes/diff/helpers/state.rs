@@ -1140,6 +1140,9 @@ pub(crate) struct DiffRenderer {
     // History view, scroll handles, and gutter geometry.
     pub(in crate::view) diff_scroll: UniformListScrollHandle,
     pub(in crate::view) diff_split_right_scroll: UniformListScrollHandle,
+    pub(in crate::view) diff_smooth_scroll: crate::smooth_scroll::SmoothScrollController,
+    pub(in crate::view) diff_split_right_smooth_scroll:
+        crate::smooth_scroll::SmoothScrollController,
     /// How the list on `diff_scroll` was last built, which its handle's
     /// measured contents are of.
     pub(in crate::view) diff_list_built: DiffListBuilt,

@@ -540,6 +540,7 @@ pub(crate) struct SettingsWindowView {
     pub(super) browser_open_target: crate::app::BrowserOpenTarget,
     appearance_metrics: Appearance,
     motion_mode: crate::motion::MotionMode,
+    smooth_wheel_scrolling: bool,
     font_size_inputs: [Entity<components::TextInput>; 3],
     _font_size_subscriptions: Vec<gpui::Subscription>,
     ui_font_family: String,
@@ -1042,6 +1043,7 @@ impl SettingsWindowView {
         crate::session_ui::initialize_appearance(&ui_session, cx);
         crate::session_ui::initialize_motion(&ui_session, cx);
         let motion_mode = crate::motion::motion_mode(cx);
+        let smooth_wheel_scrolling = crate::smooth_scroll::smooth_wheel_scrolling_enabled(cx);
         let ui_scale = crate::session_ui::ui_scale(&ui_session, cx);
         let window_controls = crate::session_ui::window_controls(&ui_session, cx);
         let browser_open_target = ui_session
@@ -1485,6 +1487,7 @@ impl SettingsWindowView {
             theme_mode,
             appearance_metrics,
             motion_mode,
+            smooth_wheel_scrolling,
             font_size_inputs,
             _font_size_subscriptions: font_size_subscriptions,
             theme: theme.with_appearance(appearance_metrics),

@@ -11,12 +11,18 @@ use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::bundled_fonts::UI_MONOSPACE_FONT_FAMILY;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Div, ElementId, FontWeight, Rgba, SharedString, div, px, rgb, svg,
+    AnyElement, App, Div, ElementId, FontWeight, Rgba, SharedString, Window, div, px, rgb, svg,
 };
 use gitcomet_ui_kit::theme::{AppTheme, WCAG_AA_TEXT, composite_over, readable_on, with_alpha};
 use gitcomet_ui_kit::ui_scale::UiScale;
 use std::cell::RefCell;
 use std::collections::HashMap;
+
+/// Resolves the per-window theme when registered, falling back to `AppTheme::current(cx)`.
+pub fn window_theme(window: &Window, cx: &App) -> AppTheme {
+    AppTheme::for_window(cx, window.window_handle().window_id())
+        .unwrap_or_else(|| AppTheme::current(cx))
+}
 
 /// The Actions emblem: a play mark in a circle.
 pub const ICON_ACTIONS: &str = "extensions/dev.githobotnica.github/icons/actions.svg";
@@ -223,6 +229,10 @@ pub struct FlowPalette {
     pub matrix_tab_text: Rgba,
     /// 3:1 on the canvas and on cards.
     pub edge_default: Rgba,
+    /// Edges leaving a failed job, tinted in danger hue at 3:1 on canvas and cards.
+    pub edge_failure: Rgba,
+    /// Edges entering an in-progress job, tinted in warning/info hue at 3:1 on canvas and cards.
+    pub edge_running: Rgba,
     /// The selected job's dependency path, 3:1 on the canvas and on cards.
     /// Its glow is this colour at about a quarter alpha, three strokes wide.
     pub edge_highlight: Rgba,
@@ -297,6 +307,16 @@ impl FlowPalette {
         let log = LogSurfaces::for_theme(theme);
         let danger = colors.status.danger.foreground;
         let warning = colors.status.warning.foreground;
+        let edge_failure = readable_over(
+            over(edge_default, danger, if dark { 0.78 } else { 0.82 }),
+            &[canvas_bg, card_bg],
+            WCAG_AA_GRAPHICS,
+        );
+        let edge_running = readable_over(
+            over(edge_default, warning, if dark { 0.78 } else { 0.82 }),
+            &[canvas_bg, card_bg],
+            WCAG_AA_GRAPHICS,
+        );
 
         Self {
             canvas_bg,
@@ -316,6 +336,8 @@ impl FlowPalette {
             matrix_border: composite_over(matrix_bg, colors.stroke.default),
             matrix_tab_text: readable_over(quiet, &[matrix_tab_bg], WCAG_AA_TEXT),
             edge_default,
+            edge_failure,
+            edge_running,
             edge_highlight,
             edge_dimmed: over(canvas_bg, edge_default, 0.35),
             port_fill: card_bg,
@@ -930,6 +952,18 @@ mod tests {
                     surface,
                     WCAG_AA_GRAPHICS,
                     &format!("{key} edge"),
+                );
+                assert_reads(
+                    p.edge_failure,
+                    surface,
+                    WCAG_AA_GRAPHICS,
+                    &format!("{key} failure edge"),
+                );
+                assert_reads(
+                    p.edge_running,
+                    surface,
+                    WCAG_AA_GRAPHICS,
+                    &format!("{key} running edge"),
                 );
                 assert_reads(
                     p.edge_highlight,

@@ -22,6 +22,7 @@ use gitcomet_ui_kit::gpui::{
     UniformListScrollHandle, WeakEntity, Window, div, px, relative, uniform_list,
 };
 use gitcomet_ui_kit::interaction::focus_outline;
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
@@ -864,10 +865,16 @@ impl<T: Listed + Send + 'static> SearchList<T> {
             .pt(scale.px(2.0))
             .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
             .track_scroll(&self.scroll);
+            let list = SmoothScrollElement::wrap_uniform_list(
+                SharedString::from(format!("{id}-smooth")),
+                SmoothScrollAxis::Vertical,
+                &self.scroll,
+                restrict_scroll_to_vertical_axis(list),
+            );
             div()
                 .relative()
                 .size_full()
-                .child(restrict_scroll_to_vertical_axis(list))
+                .child(list)
                 .child(
                     Scrollbar::new(
                         SharedString::from(format!("{id}-scrollbar")),

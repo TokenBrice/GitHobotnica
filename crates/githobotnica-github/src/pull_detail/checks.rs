@@ -10,6 +10,7 @@ use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{AnyElement, Context, SharedString, div, uniform_list};
 use gitcomet_ui_kit::icons::svg_spinner;
 use gitcomet_ui_kit::restrict_scroll_to_vertical_axis;
+use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
@@ -406,17 +407,22 @@ impl PullDetailView {
         let body = if self.check_visible.is_empty() {
             ui::empty(theme, "No checks match this filter.").into_any_element()
         } else {
-            let list = restrict_scroll_to_vertical_axis(
-                uniform_list(
-                    "gh-pull-checks",
-                    self.check_visible.len(),
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        this.check_row_elements(range, theme, scale, can_write, cx)
-                    }),
-                )
-                .size_full()
-                .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
-                .track_scroll(&self.checks_scroll),
+            let list = SmoothScrollElement::wrap_uniform_list(
+                "gh-pull-checks-smooth",
+                SmoothScrollAxis::Vertical,
+                &self.checks_scroll,
+                restrict_scroll_to_vertical_axis(
+                    uniform_list(
+                        "gh-pull-checks",
+                        self.check_visible.len(),
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            this.check_row_elements(range, theme, scale, can_write, cx)
+                        }),
+                    )
+                    .size_full()
+                    .pr(Scrollbar::gutter(ScrollbarAxis::Vertical))
+                    .track_scroll(&self.checks_scroll),
+                ),
             );
             div()
                 .relative()

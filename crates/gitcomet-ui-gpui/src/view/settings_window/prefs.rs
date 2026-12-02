@@ -31,6 +31,7 @@ impl SettingsWindowView {
             browser_open_target: Some(self.browser_open_target.key().to_string()),
             ui_density: Some(self.appearance_metrics.density.key().to_string()),
             motion_mode: Some(self.motion_mode.key().to_string()),
+            smooth_wheel_scrolling: Some(self.smooth_wheel_scrolling),
             ui_font_size_px: Some(self.appearance_metrics.ui_font_size_px),
             editor_font_size_px: Some(self.appearance_metrics.editor_font_size_px),
             markdown_preview_font_size_px: Some(
@@ -1331,6 +1332,20 @@ impl SettingsWindowView {
         }
         self.motion_mode = mode;
         crate::motion::set_motion_mode(mode, cx);
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_smooth_wheel_scrolling(
+        &mut self,
+        enabled: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.smooth_wheel_scrolling == enabled {
+            return;
+        }
+        self.smooth_wheel_scrolling = enabled;
+        crate::smooth_scroll::set_smooth_wheel_scrolling(enabled, cx);
         self.persist_preferences(cx);
         cx.notify();
     }

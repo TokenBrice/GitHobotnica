@@ -65,10 +65,16 @@ impl Render for ChangedFileListView {
         .flex_1()
         .min_h(px(0.0))
         .track_scroll(&self.scroll);
-        restrict_scroll_to_vertical_axis(match &self.decorate {
+        let list = restrict_scroll_to_vertical_axis(match &self.decorate {
             Some(decorate) => decorate(list),
             None => list,
-        })
+        });
+        crate::smooth_scroll::SmoothScrollElement::wrap_uniform_list(
+            "changed_file_list_smooth_scroll",
+            crate::smooth_scroll::SmoothScrollAxis::Vertical,
+            &self.scroll,
+            list,
+        )
     }
 }
 

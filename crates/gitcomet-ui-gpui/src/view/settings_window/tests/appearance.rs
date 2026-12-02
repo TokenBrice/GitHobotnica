@@ -905,3 +905,31 @@ fn theme_pages_read_the_themes_folder_once_per_draw(cx: &mut gpui::TestAppContex
         "(Appearance, Workspaces) theme-folder reads per draw"
     );
 }
+
+#[gpui::test]
+fn smooth_wheel_scrolling_defaults_to_opt_in_false_and_toggles_live(cx: &mut gpui::TestAppContext) {
+    let (store, events) = AppStore::new_test(Arc::new(TestBackend));
+    let (_view, cx) =
+        cx.add_window_view(|window, cx| GitCometView::new(store, events, None, window, cx));
+    cx.update(|_window, app| {
+        assert!(!crate::smooth_scroll::smooth_wheel_scrolling_enabled(app));
+        open_settings_window(app);
+    });
+    cx.run_until_parked();
+    let settings_window = cx.update(|_window, app| {
+        app.windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<SettingsWindowView>())
+            .expect("settings window should be open")
+    });
+    let mut settings_cx = gpui::VisualTestContext::from_window(*settings_window.deref(), cx);
+    let _ = settings_window.update(&mut settings_cx, |settings, _window, cx| {
+        assert!(!settings.smooth_wheel_scrolling);
+        settings.set_smooth_wheel_scrolling(true, cx);
+        assert!(settings.smooth_wheel_scrolling);
+        assert!(crate::smooth_scroll::smooth_wheel_scrolling_enabled(cx));
+        settings.set_smooth_wheel_scrolling(false, cx);
+        assert!(!settings.smooth_wheel_scrolling);
+        assert!(!crate::smooth_scroll::smooth_wheel_scrolling_enabled(cx));
+    });
+}

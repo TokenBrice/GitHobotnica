@@ -790,7 +790,7 @@ impl RunDetailView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme = AppTheme::current(cx);
+        let theme = self.context.window.theme(cx);
         let scale = UiScale::current(cx);
         let Some(file) = self.workflow_file.ready().cloned() else {
             return Vec::new();
