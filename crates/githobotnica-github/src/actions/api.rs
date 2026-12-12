@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use ureq::Body;
 use ureq::http::Response;
@@ -195,7 +196,11 @@ pub struct JobAnnotation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobLogResult {
-    Available { text: String, truncated: bool },
+    /// The run cache, viewer and parser share one allocation.
+    Available {
+        text: Arc<str>,
+        truncated: bool,
+    },
     UnavailableWhileRunning,
     Expired,
 }
@@ -591,7 +596,10 @@ impl Client {
             read_download(body.into_reader(), MAX_LOG_BYTES, || self.cancelled())?;
         let text = String::from_utf8(bytes)
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        Ok(JobLogResult::Available { text, truncated })
+        Ok(JobLogResult::Available {
+            text: text.into(),
+            truncated,
+        })
     }
 
     pub fn download_artifact_zip(

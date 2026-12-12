@@ -1,5 +1,8 @@
 //! Repository workflow runs and the selected run workspace.
 
+mod refresh;
+
+use self::refresh::{Refresh, Targets, at_least_as_new, matches_filter};
 use super::OpenActions;
 use super::api::{Workflow, WorkflowRun, WorkflowRunFilter, WorkflowRunsPage};
 use super::dispatch::open_dispatch_dialog;
@@ -35,17 +38,15 @@ use gitcomet_ui_kit::ui_scale::UiScale;
 use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
 use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, restrict_scroll_to_vertical_axis};
 use lru::LruCache;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const SAVED: &str = "actions";
 const RECENT: NonZeroUsize = NonZeroUsize::new(6).expect("six is not zero");
 const HISTORY: usize = 50;
 const WIDE_VIEWPORT: f32 = 1500.0;
-const POLL_INTERVAL: Duration = Duration::from_secs(15);
-const DISPATCH_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const EVENTS: [Option<&str>; 6] = [
     None,
     Some("pull_request"),
@@ -199,6 +200,9 @@ pub struct ActionsView {
     runs_error: Option<String>,
     runs_read: Option<CancellableTask>,
     workflows_read: Option<CancellableTask>,
+    runs_generation: u64,
+    refresh: Refresh,
+    active: bool,
     poll: Option<Task<()>>,
     extra_polls: u8,
     reload_runs: bool,
@@ -224,6 +228,7 @@ pub struct ActionsView {
     pane_override: Option<bool>,
     pane_width: f32,
     resize: Option<(Pixels, f32)>,
+    _activation: Subscription,
     _account: Subscription,
     _remotes: Option<StateSubscription>,
     _input: Subscription,
@@ -238,6 +243,17 @@ impl ActionsView {
         let github = github(cx);
         let session = auth_session(github.read(cx));
         let account = cx.observe(&github, |this, _, cx| this.account_changed(cx));
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.active = window.is_window_active();
+            if this.active {
+                this.resume_poll(cx);
+            } else {
+                this.poll = None;
+            }
+            if this.visible {
+                cx.notify();
+            }
+        });
         let repo_id = context.repository.repo_id();
         let remotes = context
             .window
@@ -302,6 +318,9 @@ impl ActionsView {
             runs_error: None,
             runs_read: None,
             workflows_read: None,
+            runs_generation: 0,
+            refresh: Refresh::default(),
+            active: window.is_window_active(),
             poll: None,
             extra_polls: 0,
             reload_runs: true,
@@ -328,6 +347,7 @@ impl ActionsView {
             pane_override: None,
             pane_width: saved.width.unwrap_or(340.0).clamp(300.0, 640.0),
             resize: None,
+            _activation: activation,
             _account: account,
             _remotes: watch,
             _input: search,
@@ -428,10 +448,10 @@ impl ActionsView {
     }
 
     fn reset_remote_data(&mut self, cx: &mut Context<Self>) {
-        self.runs_read = None;
+        self.cancel_runs();
+        self.refresh = Refresh::default();
         self.workflows_read = None;
         self.scope_read = None;
-        self.poll = None;
         self.extra_polls = 0;
         self.runs = Load::Idle;
         self.workflows = Load::Idle;
@@ -506,6 +526,12 @@ impl ActionsView {
         }
     }
 
+    fn cancel_runs(&mut self) {
+        self.runs_generation += 1;
+        self.runs_read = None;
+        self.poll = None;
+    }
+
     fn read_runs(
         &mut self,
         first_page: u32,
@@ -520,32 +546,67 @@ impl ActionsView {
         let session = client.session();
         let filter = self.filter();
         let status = self.status;
+        let targets = (first_page == 1).then(|| {
+            Targets::new(
+                self.runs.ready(),
+                self.detail
+                    .as_ref()
+                    .map(|detail| detail.view.read(cx).run_id()),
+                self.refresh.after,
+                if background {
+                    filter.head_sha.as_deref()
+                } else {
+                    None
+                },
+            )
+        });
+        self.cancel_runs();
+        let generation = self.runs_generation;
         self.reload_runs = false;
-        self.runs_error = None;
-        if self.runs.ready().is_none() {
+        if !background {
+            self.runs_error = None;
+        }
+        if self.runs.ready().is_none() && !background {
             self.runs = Load::Loading;
         }
         self.runs_read = Some(spawn_work_cancellable(
             cx,
             move |cancel| {
-                read_run_pages(
-                    &client.with_cancel(cancel),
+                let client = client.with_cancel(cancel);
+                let mut page = read_run_pages(
+                    &client,
                     &repo,
                     &filter,
                     status,
                     first_page..=last_page,
                     background,
-                )
+                )?;
+                let after = targets.and_then(|targets| {
+                    targets.update(&client, &repo, &filter, &mut page, background)
+                });
+                Ok::<_, api::ApiError>((page, after))
             },
             move |this, result, cx| {
-                this.runs_read = None;
-                if auth_session(this.github.read(cx)) != Some(session) {
+                if this.runs_generation != generation
+                    || auth_session(this.github.read(cx)) != Some(session)
+                {
                     return;
                 }
+                this.runs_read = None;
+                if first_page == 1 {
+                    this.refresh.finished(result.is_ok());
+                }
                 match (result, &mut this.runs) {
-                    (Ok(more), Load::Ready(page)) if first_page > 1 => append_page(page, more),
-                    (Ok(fresh), Load::Ready(page)) => refresh_pages(page, fresh),
-                    (Ok(page), runs) => *runs = Load::Ready(page),
+                    (Ok((more, _)), Load::Ready(page)) if first_page > 1 => append_page(page, more),
+                    (Ok((fresh, after)), runs) => {
+                        this.refresh.after = after;
+                        this.runs_error = None;
+                        if let Load::Ready(page) = runs {
+                            refresh_pages(page, fresh);
+                        } else {
+                            *runs = Load::Ready(fresh);
+                        }
+                    }
                     (Err(error), Load::Ready(_)) => this.runs_error = Some(error.to_string()),
                     (Err(error), runs) => *runs = Load::Failed(error.to_string().into()),
                 }
@@ -582,39 +643,60 @@ impl ActionsView {
         cx.notify();
     }
 
-    fn schedule_poll(&mut self, cx: &mut Context<Self>) {
-        let active = self.items().iter().any(|run| state_of(run).is_active());
-        let interval = if self.extra_polls > 0 {
-            DISPATCH_POLL_INTERVAL
+    fn can_poll(&self) -> bool {
+        self.visible
+            && self.active
+            && self.remote().is_some()
+            && self.session.is_some()
+            && self.runs_read.is_none()
+    }
+
+    fn resume_poll(&mut self, cx: &mut Context<Self>) {
+        if self.can_poll() && !self.reload_runs && self.refresh.due_on_resume() {
+            self.poll_tick(cx);
         } else {
-            POLL_INTERVAL
-        };
-        if !self.visible || (self.extra_polls == 0 && !active) {
-            self.poll = None;
-        } else if self.poll.is_none() {
-            self.poll = Some(cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(interval).await;
-                let _ = view.update(cx, Self::poll_tick);
-            }));
+            self.schedule_poll(cx);
         }
+    }
+
+    fn schedule_poll(&mut self, cx: &mut Context<Self>) {
+        if !self.can_poll() || self.poll.is_some() {
+            return;
+        }
+        let Some(client) = self.github.read(cx).client() else {
+            return;
+        };
+        let live = self.items().iter().any(|run| state_of(run).is_active());
+        let interval =
+            self.refresh
+                .interval(self.extra_polls > 0, live, client.background_paused());
+        self.poll = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(interval).await;
+            let _ = view.update(cx, Self::poll_tick);
+        }));
     }
 
     fn poll_tick(&mut self, cx: &mut Context<Self>) {
         self.poll = None;
-        if self.runs_read.is_none()
-            && self.remote().is_some()
-            && let Some(client) = self.github.read(cx).client()
-            && !client.background_paused()
-        {
-            self.extra_polls = self.extra_polls.saturating_sub(1);
-            self.read_runs(1, 1, true, cx);
+        if !self.can_poll() {
+            return;
         }
-        self.schedule_poll(cx);
+        let Some(client) = self.github.read(cx).client() else {
+            return;
+        };
+        if client.background_paused() {
+            self.schedule_poll(cx);
+            cx.notify();
+            return;
+        }
+        self.extra_polls = self.extra_polls.saturating_sub(1);
+        self.read_runs(1, 1, true, cx);
     }
 
     fn reload(&mut self, keep_rows: bool, cx: &mut Context<Self>) {
-        self.runs_read = None;
+        self.cancel_runs();
         if !keep_rows {
+            self.refresh = Refresh::default();
             self.runs = Load::Idle;
             self.runs_error = None;
             self.cursor = None;
@@ -641,10 +723,10 @@ impl ActionsView {
 
     pub fn suspend_reads(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
-        self.reload_runs |= self.runs_read.take().is_some();
+        self.reload_runs |= self.runs_read.is_some() && self.runs.ready().is_none();
+        self.cancel_runs();
         self.reload_workflows |= self.workflows_read.take().is_some();
         self.scope_read = None;
-        self.poll = None;
         for detail in self
             .detail
             .iter()
@@ -657,7 +739,8 @@ impl ActionsView {
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.runs_read.is_none()
+        if self.visible
+            && self.runs_read.is_none()
             && let Some(page) = self.runs.ready().filter(|page| page.has_more)
         {
             self.read_runs(page.next_page, page.next_page, false, cx);
@@ -766,7 +849,6 @@ impl ActionsView {
             self.show(run_id, None, true, cx);
         }
         self.extra_polls = 3;
-        self.poll = None;
         self.reload(true, cx);
     }
 
@@ -881,14 +963,17 @@ impl ActionsView {
             RunDetailEvent::RunUpdated(run) => {
                 let run: &WorkflowRun = run;
                 if self
-                    .remote()
-                    .is_none_or(|remote| remote.remote != detail.read(cx).remote_name())
+                    .detail
+                    .as_ref()
+                    .is_none_or(|active| active.view != *detail)
+                    || self.session != auth_session(self.github.read(cx))
+                    || detail.read(cx).run_id() != run.id
                 {
                     return;
                 }
                 if let Load::Ready(page) = &mut self.runs
                     && let Some(row) = page.runs.iter_mut().find(|row| row.id == run.id)
-                    && (run.run_attempt, &run.updated_at) >= (row.run_attempt, &row.updated_at)
+                    && at_least_as_new(run, row)
                     && row != run
                 {
                     *row = run.clone();
@@ -1413,6 +1498,27 @@ impl ActionsView {
             .into_any_element()
     }
 
+    fn refresh_status(&self, page: &WorkflowRunsPage, cx: &App) -> String {
+        if self.runs_read.is_some() {
+            "Refreshing runs…".into()
+        } else if !self.active {
+            "Auto-refresh paused".into()
+        } else if self
+            .github
+            .read(cx)
+            .client()
+            .is_some_and(|client| client.background_paused())
+        {
+            "Auto-refresh paused · rate limit".into()
+        } else if page.has_more && (page.runs.len() as u64) < page.total_count {
+            format!("{} of {} runs", page.runs.len(), page.total_count)
+        } else if page.runs.len() == 1 {
+            "1 run".into()
+        } else {
+            format!("{} runs", page.runs.len())
+        }
+    }
+
     fn list(
         &self,
         theme: AppTheme,
@@ -1493,29 +1599,53 @@ impl ActionsView {
             .flex_col()
             .size_full()
             .child(div().flex_1().min_h_0().child(list))
-            .when(page.has_more || self.runs_error.is_some(), |pane| {
-                pane.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .p_2()
-                        .border_t_1()
-                        .border_color(theme.colors.stroke.default)
-                        .child(
-                            ui::muted(
-                                theme,
-                                format!("{} of {} runs", page.runs.len(), page.total_count),
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(theme.colors.stroke.default)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .children(
+                                        self.refresh
+                                            .label()
+                                            .map(|label| ui::muted(theme, label).truncate()),
+                                    )
+                                    .child(
+                                        ui::muted(theme, self.refresh_status(page, cx)).truncate(),
+                                    ),
                             )
-                            .truncate(),
-                        )
-                        .when_some(self.runs_error.as_ref(), |footer, error| {
-                            footer
+                            .when(page.has_more, |footer| {
+                                footer.child(
+                                    Button::new("gh-actions-more", "Load more")
+                                        .disabled(self.runs_read.is_some())
+                                        .on_click(theme, cx, |this, _, _, cx| this.load_more(cx)),
+                                )
+                            }),
+                    )
+                    .when_some(self.runs_error.as_ref(), |footer, error| {
+                        footer.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .child(
                                     ui::error_text(theme, error.clone())
                                         .id("gh-actions-runs-error")
+                                        .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .gitcomet_tooltip(theme, error.clone().into()),
@@ -1524,17 +1654,10 @@ impl ActionsView {
                                     theme,
                                     cx,
                                     |this, _, _, cx| this.reload(true, cx),
-                                ))
-                        })
-                        .when(page.has_more, |footer| {
-                            footer.child(
-                                Button::new("gh-actions-more", "Load more")
-                                    .disabled(self.runs_read.is_some())
-                                    .on_click(theme, cx, |this, _, _, cx| this.load_more(cx)),
-                            )
-                        }),
-                )
-            })
+                                )),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1766,12 +1889,11 @@ fn read_run_page(
     status: StatusFilter,
     page: u32,
 ) -> api::Result<WorkflowRunsPage> {
-    let direct = client.list_workflow_runs(repo, filter, page);
+    let mut result = client.list_workflow_runs(repo, filter, page)?;
     let Some(oid) = filter.head_sha.as_deref().filter(|_| page == 1) else {
-        return direct;
+        return Ok(result);
     };
     let ids = client.commit_workflow_run_ids(repo, oid);
-    let mut result = direct?;
     // Older servers or tokens without check access can still return direct matches.
     if let Ok(ids) = ids {
         let mut seen: HashSet<_> = result.runs.iter().map(|run| run.id).collect();
@@ -1779,15 +1901,13 @@ fn read_run_page(
             ids.into_iter()
                 .filter(|id| seen.insert(*id))
                 .take(15)
-                .filter_map(|id| client.workflow_run(repo, id).ok())
-                .filter(|run| {
-                    filter.workflow_id.is_none_or(|id| run.workflow_id == id)
-                        && filter
-                            .event
-                            .as_ref()
-                            .is_none_or(|event| run.event == *event)
-                        && status.matches(run)
-                }),
+                .filter_map(|id| {
+                    client
+                        .workflow_run(repo, id)
+                        .ok()
+                        .filter(|run| run.id == id)
+                })
+                .filter(|run| matches_filter(run, filter) && status.matches(run)),
         );
         sort_runs(&mut result.runs);
     }
@@ -1802,9 +1922,12 @@ fn read_run_pages(
     pages: std::ops::RangeInclusive<u32>,
     background: bool,
 ) -> api::Result<WorkflowRunsPage> {
+    if background {
+        // The bounded target pass handles commit links without refetching all of them.
+        return client.list_workflow_runs(repo, filter, 1);
+    }
     let mut page = read_run_page(client, repo, filter, status, *pages.start())?;
-    let last_page = if !background
-        && pages == (1..=1)
+    let last_page = if pages == (1..=1)
         && matches!(status, StatusFilter::Running | StatusFilter::Failed)
         && !page.runs.iter().any(|run| status.matches(run))
     {
@@ -1823,25 +1946,46 @@ fn sort_runs(runs: &mut [WorkflowRun]) {
     runs.sort_unstable_by(|a, b| (&b.created_at, b.id).cmp(&(&a.created_at, a.id)));
 }
 
-fn append_page(page: &mut WorkflowRunsPage, more: WorkflowRunsPage) {
-    let mut seen: HashSet<_> = page.runs.iter().map(|run| run.id).collect();
-    page.runs
-        .extend(more.runs.into_iter().filter(|run| seen.insert(run.id)));
+fn merge_runs(
+    page: &mut WorkflowRunsPage,
+    rows: impl IntoIterator<Item = WorkflowRun>,
+    retain: bool,
+) {
+    let mut positions: HashMap<_, _> = page
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(i, run)| (run.id, i))
+        .collect();
+    for row in rows {
+        if let Some(&index) = positions.get(&row.id) {
+            if !at_least_as_new(&page.runs[index], &row) {
+                page.runs[index] = row;
+            }
+        } else if retain {
+            positions.insert(row.id, page.runs.len());
+            page.runs.push(row);
+        }
+    }
     sort_runs(&mut page.runs);
+}
+
+fn append_page(page: &mut WorkflowRunsPage, more: WorkflowRunsPage) {
+    merge_runs(page, more.runs, true);
     page.total_count = more.total_count;
     page.has_more = more.has_more;
     page.next_page = more.next_page;
 }
 
 fn refresh_pages(page: &mut WorkflowRunsPage, mut fresh: WorkflowRunsPage) {
-    if fresh.has_more && page.next_page > fresh.next_page {
-        let seen: HashSet<_> = fresh.runs.iter().map(|run| run.id).collect();
-        fresh
-            .runs
-            .extend(page.runs.drain(..).filter(|run| !seen.contains(&run.id)));
-        sort_runs(&mut fresh.runs);
+    let deeper = fresh.has_more && page.next_page > fresh.next_page;
+    // A detail event may have superseded a list row while the request was in flight.
+    merge_runs(&mut fresh, page.runs.drain(..), deeper);
+    if deeper {
         fresh.next_page = page.next_page;
-        fresh.has_more = page.has_more || fresh.total_count > page.total_count;
+        fresh.has_more = page.has_more
+            || (fresh.total_count > page.total_count
+                && fresh.total_count > fresh.runs.len() as u64);
     }
     *page = fresh;
 }
@@ -1906,6 +2050,7 @@ impl Render for ActionsView {
             self.visible = true;
             cx.defer_in(window, |this, _, cx| {
                 this.start_reads(cx);
+                this.resume_poll(cx);
                 if this.visible
                     && std::mem::take(&mut this.refresh_detail)
                     && let Some(detail) = &this.detail
@@ -2261,6 +2406,221 @@ mod tests {
         assert_eq!(page.runs[1].id, 41);
     }
 
+    fn run_page(ids: &[u64], next_page: u32) -> WorkflowRunsPage {
+        WorkflowRunsPage {
+            runs: ids
+                .iter()
+                .map(|id| {
+                    let mut row = run(SHA);
+                    row.id = *id;
+                    row.status = Some("in_progress".into());
+                    row
+                })
+                .collect(),
+            next_page,
+            has_more: true,
+            total_count: 100,
+        }
+    }
+
+    #[test]
+    fn refresh_rotates_bounded_reads_past_failures_and_skips_detail_and_fresh_ids() {
+        use std::sync::{Arc, Mutex};
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let requests = requested.clone();
+        let client = mock_client(move |request| {
+            let id: u64 = request
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            requests.lock().unwrap().push(id);
+            if id == 1 {
+                return response(404, Value::Null);
+            }
+            let mut row = run_json(id, SHA);
+            if id == 3 {
+                row["status"] = json!("completed");
+                row["conclusion"] = json!("success");
+            } else {
+                row["status"] = json!("in_progress");
+            }
+            response(200, row)
+        });
+        let repo = RepoRef::new("octo", "repo");
+        let filter = WorkflowRunFilter::default();
+        let mut page = run_page(&[8, 7, 6, 5, 4, 3, 2, 1], 5);
+        page.runs[1].status = Some("completed".into());
+        let mut after = None;
+        for _ in 0..2 {
+            let mut fresh = run_page(&[9, 8], 2);
+            let targets = Targets::new(Some(&page), Some(6), after, None);
+            after = targets.update(&client, &repo, &filter, &mut fresh, true);
+            refresh_pages(&mut page, fresh);
+        }
+        assert_eq!(*requested.lock().unwrap(), [1, 2, 3, 4, 5, 1]);
+        assert_eq!(page.next_page, 5);
+        assert_eq!(page.runs.len(), 9);
+        assert_eq!(page.runs[0].id, 9);
+        assert_eq!(state_of(&page.runs[6]), ActionState::Success);
+        assert!(state_of(&page.runs[8]).is_active());
+    }
+
+    #[test]
+    fn commit_poll_reuses_finished_merge_runs_and_discovers_new_links() {
+        let client = mock_client(|request| match request.uri().path() {
+            "/graphql" => response(
+                200,
+                json!({"data": {"repository": {"object": {"checkSuites": {"nodes": [
+                    {"workflowRun": {"databaseId": 1}},
+                    {"workflowRun": {"databaseId": 2}},
+                    {"workflowRun": {"databaseId": 3}}
+                ]}}}}}),
+            ),
+            "/repos/octo/repo/actions/runs/3" => response(200, run_json(3, &"e".repeat(40))),
+            path => panic!("unneeded request {path}"),
+        });
+        let filter = WorkflowRunFilter {
+            head_sha: Some(SHA.into()),
+            ..Default::default()
+        };
+        let mut page = run_page(&[2, 1], 2);
+        page.runs[0].status = Some("completed".into());
+        page.runs[0].head_sha = "f".repeat(40);
+        let mut fresh = run_page(&[1], 2);
+        fresh.has_more = false;
+        let targets = Targets::new(Some(&page), None, None, Some(SHA));
+        targets.update(
+            &client,
+            &RepoRef::new("octo", "repo"),
+            &filter,
+            &mut fresh,
+            true,
+        );
+        refresh_pages(&mut page, fresh);
+        assert_eq!(
+            page.runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn new_arrivals_do_not_reopen_pagination_when_all_rows_are_loaded() {
+        let mut page = run_page(&[2, 1], 3);
+        page.has_more = false;
+        page.total_count = 2;
+        let mut fresh = run_page(&[3, 2], 2);
+        fresh.total_count = 3;
+        refresh_pages(&mut page, fresh);
+        assert_eq!(page.runs.len(), 3);
+        assert_eq!(page.next_page, 3);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn delayed_page_and_load_more_cannot_reopen_completed_runs_or_lose_attempts() {
+        let mut page = run_page(&[3, 2, 1], 3);
+        page.runs[0].run_attempt = 2;
+        page.runs[1].status = Some("completed".into());
+        page.runs[2].updated_at = "2026-12-01T10:00:01Z".into();
+        page.has_more = false;
+        let expected = page.runs.clone();
+        let fresh = run_page(&[3, 2, 1], 2);
+        refresh_pages(&mut page, fresh);
+        assert_eq!(page.runs, expected);
+        assert_eq!(page.next_page, 3);
+        assert!(!page.has_more);
+        let mut more = run_page(&[3, 2, 1, 0], 4);
+        more.runs[1].run_attempt = 2;
+        append_page(&mut page, more);
+        assert_eq!(page.runs.len(), 4);
+        assert_eq!(page.runs[0], expected[0]);
+        assert_eq!(page.runs[1].run_attempt, 2);
+        assert_eq!(page.runs[2], expected[2]);
+        assert_eq!(page.next_page, 4);
+        let mut exhaustive = run_page(&[4], 2);
+        exhaustive.has_more = false;
+        refresh_pages(&mut page, exhaustive.clone());
+        assert_eq!(page, exhaustive);
+    }
+
+    #[gpui::test]
+    fn quiet_list_resumes_without_overlapping_reads_or_changing_a_deep_link(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = FakeWindowHost::new(gpui::WindowId::from(7));
+        let context = RepositoryViewContext {
+            repository: fake.open_repository("/fixture/project"),
+            window: fake.host(),
+        };
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            let client =
+                mock_client(|_| response(200, json!({"total_count":0, "workflow_runs":[]})));
+            GitHub::seed_account(
+                Account::SignedIn {
+                    client,
+                    login: "octo".into(),
+                    avatar_url: None,
+                    source: TokenSource::GitHubCli,
+                },
+                cx,
+            );
+            let view = cx.new(|cx| ActionsView::new(context, window, cx));
+            view.update(cx, |view, cx| {
+                view.remotes.push(GitHubRemote {
+                    remote: "origin".into(),
+                    repo: RepoRef::new("octo", "repo"),
+                    default_branch: None,
+                });
+                view.open(
+                    OpenActions::Run {
+                        remote: None,
+                        run_id: 42,
+                        job_id: Some(99),
+                    },
+                    cx,
+                );
+                view.visible = true;
+                view.active = true;
+                view.reload_runs = false;
+                view.runs = Load::Ready(run_page(&[], 2));
+                view.runs_loaded(cx);
+                assert!(view.poll.is_some());
+                view.suspend_reads(cx);
+                assert!(view.poll.is_none());
+                view.resume_poll(cx);
+                assert!(view.runs_read.is_none());
+                view.visible = true;
+                view.active = false;
+                view.resume_poll(cx);
+                assert!(view.runs_read.is_none());
+                view.active = true;
+                view.resume_poll(cx);
+                assert!(view.runs_read.is_some());
+                let generation = view.runs_generation;
+                view.resume_poll(cx);
+                view.load_more(cx);
+                assert_eq!(view.runs_generation, generation);
+                view.suspend_reads(cx);
+                assert_ne!(view.runs_generation, generation);
+                assert!(view.runs_read.is_none());
+                view.visible = true;
+                view.refresh.finished(true);
+                view.resume_poll(cx);
+                assert!(view.runs_read.is_none());
+                assert!(view.poll.is_some());
+                let selected = view.selected.as_ref().unwrap();
+                assert_eq!((selected.run_id, selected.job_id), (42, Some(99)));
+                view.suspend_reads(cx);
+            });
+        });
+    }
+
     #[test]
     fn duration_covers_live_and_completed_runs() {
         let mut run = run(SHA);
@@ -2305,6 +2665,20 @@ mod tests {
             .list_workflow_runs(&repo, &WorkflowRunFilter::default(), 1)
             .unwrap();
         assert!(client.background_paused());
+        let loaded = run_page(&[2, 1], 3);
+        let mut fresh = run_page(&[2], 2);
+        let targets = Targets::new(Some(&loaded), None, None, None);
+        assert_eq!(
+            targets.update(
+                &client,
+                &repo,
+                &WorkflowRunFilter::default(),
+                &mut fresh,
+                true
+            ),
+            None
+        );
+        assert_eq!(fresh.runs.len(), 1);
         let window = cx.add_empty_window();
         window.update(|window, cx| {
             GitHub::seed_account(
@@ -2324,6 +2698,7 @@ mod tests {
                     default_branch: None,
                 });
                 view.visible = true;
+                view.active = true;
                 view.extra_polls = 3;
                 view.poll_tick(cx);
                 assert!(view.runs_read.is_none());
@@ -2404,7 +2779,7 @@ mod tests {
                 view.workflow_dispatched(Some(99), cx);
                 assert_eq!(view.selected.as_ref().unwrap().run_id, 99);
                 assert_eq!(view.extra_polls, 3);
-                assert!(view.poll.is_some());
+                assert!(view.poll.is_none(), "signed out");
                 view.workflow_dispatched(None, cx);
                 assert_eq!(view.selected.as_ref().unwrap().run_id, 99);
                 assert!(view.runs.ready().is_some());

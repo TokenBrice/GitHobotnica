@@ -17,8 +17,8 @@ use gitcomet_ui_kit::components::{
 use gitcomet_ui_kit::font_preferences::ui_tabular_font_features;
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, App, Context, Div, DragMoveEvent, DragMoveRefresh, Entity, Keystroke, MouseButton,
-    MouseDownEvent, Pixels, ScrollStrategy, SharedString, Stateful, Subscription,
+    AnyElement, App, Context, Div, DragMoveEvent, DragMoveRefresh, Entity, FocusHandle, Keystroke,
+    MouseButton, MouseDownEvent, Pixels, ScrollStrategy, SharedString, Stateful, Subscription,
     UniformListScrollHandle, WeakEntity, Window, div, px, relative, uniform_list,
 };
 use gitcomet_ui_kit::interaction::focus_outline;
@@ -26,6 +26,7 @@ use gitcomet_ui_kit::smooth_scroll::{SmoothScrollAxis, SmoothScrollElement};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
+use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
 use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, restrict_scroll_to_vertical_axis};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -312,6 +313,9 @@ impl<T: Listed + Send + 'static> SearchList<T> {
                     Err(error) => list.list = Load::Failed(error.to_string().into()),
                 }
                 list.refilter();
+                if list.query.is_some() || list.cursor.is_some() {
+                    list.cursor = list.cursor_or_first();
+                }
                 done(view, cx);
                 cx.notify();
             },
@@ -605,6 +609,12 @@ impl<T: Listed + Send + 'static> SearchList<T> {
         let had_query = self.query.take().is_some();
         self.sync_needle();
         had_query
+    }
+
+    /// Arrow keys in the search field move the same cursor as list keys.
+    pub fn cursor_visible(&self, list: &FocusHandle, window: &Window, cx: &App) -> bool {
+        keyboard_focus_shown()
+            && (list.is_focused(window) || self.search.read(cx).focus_handle().is_focused(window))
     }
 
     pub fn focus_search_now(&self, window: &mut Window, cx: &mut App) {
@@ -1396,6 +1406,7 @@ mod tests {
             list_key(&key("up", plain)),
             Some(ListKey::Step(Step::By(-1)))
         );
+        assert_eq!(list_key(&key("r", plain)), Some(ListKey::Refresh));
         assert_eq!(list_key(&key("f5", plain)), Some(ListKey::Refresh));
         assert_eq!(list_key(&key("[", plain)), Some(ListKey::TogglePane));
         assert_eq!(list_key(&key("/", plain)), Some(ListKey::Search));
@@ -1413,17 +1424,36 @@ mod tests {
         assert!(!matches_any(1234, "zzz", ["Title"]));
     }
 
+    struct Dummy(u64);
+    impl Listed for Dummy {
+        fn number(&self) -> u64 {
+            self.0
+        }
+        fn matches(&self, needle: &str) -> bool {
+            self.0.to_string().contains(needle)
+        }
+    }
+
+    #[gpui::test]
+    fn search_navigation_opens_the_highlighted_match(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut list = SearchList::<Dummy>::new("Search", cx);
+            list.list = Load::Ready(Page::for_test(
+                vec![Dummy(12), Dummy(8), Dummy(21)],
+                3,
+                None,
+            ));
+            ui::set_input(&list.search, "1", cx);
+            assert_eq!(list.search_event(cx), SearchAction::None);
+            assert_eq!(list.cursor, Some(12));
+            assert_eq!(list.move_cursor(Step::By(1)), Some(21));
+            assert_eq!(list.cursor_or_first(), Some(21));
+            assert_eq!(list.move_cursor(Step::By(-1)), Some(12));
+        });
+    }
+
     #[gpui::test]
     fn auto_pagination_guards_against_error_and_in_flight_loops(cx: &mut gpui::TestAppContext) {
-        struct Dummy(u64);
-        impl Listed for Dummy {
-            fn number(&self) -> u64 {
-                self.0
-            }
-            fn matches(&self, needle: &str) -> bool {
-                self.0.to_string().contains(needle)
-            }
-        }
         struct Holder(SearchList<Dummy>);
 
         let holder = cx.new(|cx| {

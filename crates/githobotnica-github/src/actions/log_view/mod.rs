@@ -118,11 +118,11 @@ enum LogState {
     Unavailable,
     Expired,
     Parsing {
-        text: Arc<String>,
+        text: Arc<str>,
         truncated: bool,
     },
     Ready {
-        text: Arc<String>,
+        text: Arc<str>,
         /// Shared with searches and line wrapping running off the main thread.
         log: Arc<ParsedLog>,
         truncated: bool,
@@ -130,7 +130,7 @@ enum LogState {
 }
 
 impl LogState {
-    fn text(&self) -> Option<(Arc<String>, bool)> {
+    fn text(&self) -> Option<(Arc<str>, bool)> {
         match self {
             Self::Parsing { text, truncated }
             | Self::Ready {
@@ -170,6 +170,15 @@ impl ParsedLog {
     }
 }
 
+/// Enough to return to the same place after discarding a parsed log.
+struct LogPosition {
+    top: usize,
+    matched_line: Option<usize>,
+    selected_line: Option<usize>,
+    active_error: Option<usize>,
+    folded: Vec<bool>,
+}
+
 /// Inspects one workflow job: its steps, annotations and log.
 pub struct JobLogView {
     job: Option<WorkflowJob>,
@@ -183,6 +192,7 @@ pub struct JobLogView {
     /// Folded `##[group]`s; every group starts folded, as on GitHub.
     collapsed: HashSet<usize>,
     groups_folded_once: bool,
+    resume: Option<LogPosition>,
     step_filter: Option<u64>,
     problems_only: bool,
     timestamps: bool,
@@ -270,6 +280,7 @@ impl JobLogView {
             steps_open: true,
             collapsed: HashSet::new(),
             groups_folded_once: false,
+            resume: None,
             step_filter: None,
             problems_only: false,
             timestamps: false,
@@ -352,8 +363,12 @@ impl JobLogView {
                     text: shown,
                     truncated: was,
                     ..
-                } if **shown == text => *was = truncated,
-                _ => self.parse(Arc::new(text), truncated, cx),
+                } if *shown == text => {
+                    // Even an unchanged refresh replaces the cache's allocation.
+                    *shown = text;
+                    *was = truncated;
+                }
+                _ => self.parse(text, truncated, cx),
             },
         }
         cx.notify();
@@ -375,9 +390,27 @@ impl JobLogView {
     }
 
     pub fn set_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
+        if self.suspended == suspended {
+            return;
+        }
         self.suspended = suspended;
         if suspended {
             self.ticker = None;
+            if let LogState::Ready { log, .. } = &self.logs {
+                self.resume = Some(LogPosition {
+                    top: self.top_line(),
+                    matched_line: self.active_match.and_then(|i| self.matches.get(i).copied()),
+                    selected_line: self.selected_line,
+                    active_error: self.active_error,
+                    folded: (0..log.log.groups.len())
+                        .map(|id| self.collapsed.contains(&id))
+                        .collect(),
+                });
+                self.collapsed = HashSet::new();
+            }
+            self.set_log_state(LogState::Idle);
+            self.annotations = Vec::new();
+            self.ink = None;
         } else {
             self.sync_ticker(cx);
             if self.ticker.is_some() {
@@ -391,8 +424,9 @@ impl JobLogView {
         self.annotations.clear();
         self.annotations_open = false;
         self.annotations_user_toggled = false;
-        self.collapsed.clear();
+        self.collapsed = HashSet::new();
         self.groups_folded_once = false;
+        self.resume = None;
         self.step_filter = None;
         self.problems_only = false;
         self.selected_line = None;
@@ -408,18 +442,18 @@ impl JobLogView {
         self.pending_scroll = None;
         self.logs = state;
         self.scope = Arc::default();
-        self.visible.clear();
+        self.visible = Vec::new();
         self.widest_cells = 0;
         self.matcher = None;
-        self.matches.clear();
+        self.matches = Vec::new();
         self.active_match = None;
         self.active_error = None;
         self.selected_line = None;
         self.rows.clear();
-        self.scrollbar_markers.clear();
+        self.scrollbar_markers = Vec::new();
     }
 
-    fn parse(&mut self, text: Arc<String>, truncated: bool, cx: &mut Context<Self>) {
+    fn parse(&mut self, text: Arc<str>, truncated: bool, cx: &mut Context<Self>) {
         self.set_log_state(LogState::Parsing {
             text: text.clone(),
             truncated,
@@ -427,29 +461,33 @@ impl JobLogView {
         let generation = self.parse_generation;
         let windows = self.windows.clone();
         self._parse = Some(cx.spawn(async move |this, cx| {
-            let source = text.clone();
             let log = cx
                 .background_executor()
-                .spawn(async move { Arc::new(ParsedLog::new(&source, &windows)) })
+                .spawn(async move { Arc::new(ParsedLog::new(&text, &windows)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.parse_generation == generation {
-                    this.show_parsed(text, log, cx);
+                    this.show_parsed(log, cx);
                 }
             });
         }));
     }
 
-    fn show_parsed(&mut self, text: Arc<String>, log: Arc<ParsedLog>, cx: &mut Context<Self>) {
-        let truncated = matches!(
-            self.logs,
-            LogState::Parsing {
-                truncated: true,
-                ..
-            }
-        );
+    fn show_parsed(&mut self, log: Arc<ParsedLog>, cx: &mut Context<Self>) {
+        let Some((text, truncated)) = self.logs.text() else {
+            return;
+        };
         let first = !self.groups_folded_once;
-        if first {
+        let resume = self.resume.take();
+        if let Some(position) = &resume {
+            self.collapsed = (0..log.log.groups.len())
+                .filter(|&id| position.folded.get(id).copied().unwrap_or(true))
+                .collect();
+            self.selected_line = position
+                .selected_line
+                .filter(|&line| line < log.log.lines.len());
+            self.active_error = position.active_error;
+        } else if first {
             self.collapsed = log.log.groups.iter().map(|group| group.id).collect();
             self.groups_folded_once = true;
         } else {
@@ -464,12 +502,21 @@ impl JobLogView {
         self.rows.clear();
         self.rescope_lines();
         self.recompute_visible(cx);
-        let reveal = if first {
-            Reveal::MatchOrFailure
+        if let Some(position) = resume {
+            self.scroll_to_logical_line(position.top, ScrollStrategy::Top);
+            self.refresh_matches(
+                position.matched_line.unwrap_or(position.top),
+                Reveal::Nothing,
+                cx,
+            );
         } else {
-            Reveal::Match
-        };
-        self.refresh_matches(0, reveal, cx);
+            let reveal = if first {
+                Reveal::MatchOrFailure
+            } else {
+                Reveal::Match
+            };
+            self.refresh_matches(0, reveal, cx);
+        }
         cx.notify();
     }
 
@@ -2902,6 +2949,51 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn suspension_releases_log_data_and_restores_navigation(cx: &mut TestAppContext) {
+        let raw: Arc<str> = "start\n::group::Tests\ninside\n::endgroup::\nlast".into();
+        let (view, cx) = open_log(cx, &raw);
+        let parsed = view.update_in(cx, |view, _, cx| {
+            let LogState::Ready { log, .. } = &view.logs else {
+                panic!("expected a parsed log");
+            };
+            let parsed = Arc::downgrade(log);
+            view.set_logs(
+                Load::Ready(JobLogResult::Available {
+                    text: raw.clone(),
+                    truncated: true,
+                }),
+                cx,
+            );
+            let (text, truncated) = view.logs.text().unwrap();
+            assert!(Arc::ptr_eq(&text, &raw) && truncated);
+            view.toggle_group(0, cx);
+            view.selected_line = Some(2);
+            view.toggle_wrap(cx);
+            view.query = "inside".into();
+            view.refresh_matches(0, Reveal::Match, cx);
+            view.set_suspended(true, cx);
+            parsed
+        });
+        cx.run_until_parked();
+        assert!(parsed.upgrade().is_none());
+        view.update_in(cx, |view, _, cx| {
+            assert!(matches!(view.logs, LogState::Idle));
+            assert!(view._wrap.is_none() && view._search.is_none() && view._parse.is_none());
+            assert!(view.wrapped.is_none() && view.rows.is_empty() && view.scope.is_empty());
+            assert_eq!((view.visible.capacity(), view.matches.capacity()), (0, 0));
+            view.set_suspended(false, cx);
+            view.set_logs(log_result(&raw), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.collapsed.is_empty());
+            assert_eq!(view.selected_line, Some(2));
+            assert_eq!(view.matches, [2]);
+            assert!(view.wrapped.is_some());
+        });
     }
 
     #[gpui::test]

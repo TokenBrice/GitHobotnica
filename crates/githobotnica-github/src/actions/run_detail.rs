@@ -530,7 +530,13 @@ impl RunDetailView {
                 return;
             }
         }
-        self.apply_run(run, false, cx);
+        if self.suspended {
+            // A cached detail can be retargeted before its first render.
+            // Defer any dependent reads to load().
+            self.run = Load::Ready(run);
+        } else {
+            self.apply_run(run, false, cx);
+        }
         cx.notify();
     }
 
@@ -555,19 +561,20 @@ impl RunDetailView {
             self.reads.contains_key(&Read::Run) || self.reads.contains_key(&Read::Jobs);
     }
 
-    /// Stops reading, polling and repainting while the view is out of sight;
-    /// the next render reads again.
+    /// A cached run keeps its navigation, but releases its job logs and
+    /// annotations. The next render reads the selected job again.
     pub fn suspend_reads(&mut self, cx: &mut Context<Self>) {
         self.reads.clear();
         self.workflow_task = None;
         self.poll = None;
         self.ticker = None;
+        self.job_cache.clear();
         self.log_job = None;
         self.annotation_job = None;
         self.log_retry = None;
         self.refreshing = false;
         self.suspended = true;
-        self.sync_child_tickers(cx);
+        self.sync_child_visibility(cx);
     }
 
     /// Reads everything again, logs included.
@@ -578,12 +585,16 @@ impl RunDetailView {
         self.load(cx);
     }
 
-    /// Only the child in sight repaints on its own: the graph on the
-    /// summary, the log on a job, and neither while the view is hidden.
-    fn sync_child_tickers(&mut self, cx: &mut Context<Self>) {
+    /// Only visible children tick. A hidden job drops its parsed log,
+    /// even when the run itself remains on screen.
+    fn sync_child_visibility(&mut self, cx: &mut Context<Self>) {
         let shown = !self.suspended;
         let summary = shown && self.section == Section::Summary;
-        let job = shown && matches!(self.section, Section::Job(_));
+        let job = shown && matches!(self.section, Section::Job(id) if self.job(id).is_some());
+        if !job {
+            // On return, sync_job_view must restore even the same job id.
+            self.shown_job = None;
+        }
         self.canvas
             .update(cx, |canvas, cx| canvas.set_suspended(!summary, cx));
         self.log_view
@@ -631,7 +642,7 @@ impl RunDetailView {
         self.refreshing = false;
         self.suspended = false;
         self.generation += 1;
-        self.sync_child_tickers(cx);
+        self.sync_child_visibility(cx);
         if self.client(cx).is_none() {
             cx.notify();
             return;
@@ -669,7 +680,7 @@ impl RunDetailView {
             cx,
             move |cancel| work(&client.with_cancel(cancel), &repo),
             move |this, result, cx| {
-                if this.generation != generation {
+                if this.suspended || this.generation != generation {
                     return;
                 }
                 this.reads.remove(&read);
@@ -978,6 +989,7 @@ impl RunDetailView {
             self.refilter_jobs();
             self.rebuild_dag(false, cx);
             self.follow_rerun_job(cx);
+            self.sync_child_visibility(cx);
             self.sync_job_view(cx);
         }
         self.settle(was_live, cx);
@@ -1157,9 +1169,18 @@ impl RunDetailView {
     // Navigation.
 
     fn open_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.section != section {
+            self.reads.remove(&Read::Logs);
+            self.reads.remove(&Read::Annotations);
+            self.log_job = None;
+            self.annotation_job = None;
+            self.log_retry = None;
+        }
         self.section = section;
-        self.sync_child_tickers(cx);
-        if let Section::Job(job_id) = section {
+        self.sync_child_visibility(cx);
+        if !self.suspended
+            && let Section::Job(job_id) = section
+        {
             self.canvas
                 .update(cx, |canvas, cx| canvas.set_selected_job(Some(job_id), cx));
             if self.job(job_id).is_some() {
@@ -1185,8 +1206,7 @@ impl RunDetailView {
         }
         // Every attempt runs jobs of its own.
         if let Section::Job(_) = self.section {
-            self.section = Section::Summary;
-            self.sync_child_tickers(cx);
+            self.open_section(Section::Summary, cx);
         }
         self.show_attempt(attempt, cx);
         cx.notify();
@@ -1198,7 +1218,9 @@ impl RunDetailView {
         self.jobs = Load::Loading;
         self.visible_jobs.clear();
         self.dag_ready = false;
-        self.load_jobs(cx);
+        if !self.suspended {
+            self.load_jobs(cx);
+        }
     }
 
     fn open_attempts(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
@@ -2753,7 +2775,7 @@ mod tests {
     #[test]
     fn job_cache_is_bounded_by_count_and_bytes() {
         let log = |bytes| JobLogResult::Available {
-            text: "x".repeat(bytes),
+            text: "x".repeat(bytes).into(),
             truncated: false,
         };
         let mut cache = JobCache::new(3, 100);
@@ -2940,6 +2962,102 @@ mod tests {
             let shown = Some(run("completed", Some("failure")));
             RunDetailView::new(context, remote, 42, shown, Some(12), window, cx)
         })
+    }
+
+    #[gpui::test]
+    fn leaving_a_job_reuses_raw_text_but_suspending_the_run_releases_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        let (view, cx) = view(cx);
+        let raw: Arc<str> = "a job log".into();
+        let weak = Arc::downgrade(&raw);
+        view.update(cx, |view, cx| {
+            view.job_cache.store_logs(
+                12,
+                JobLogResult::Available {
+                    text: raw,
+                    truncated: false,
+                },
+                false,
+            );
+            view.job_cache.store_annotations(12, Vec::new(), false);
+            view.job_cache.store_logs(13, JobLogResult::Expired, false);
+            view.apply_jobs(vec![job(12, "test", FAILED, "", "")], cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(
+                view.log_view.read(cx).line_range_text(0..1).as_deref(),
+                Some("a job log")
+            );
+            view.open_section(Section::Summary, cx);
+            assert!(view.log_view.read(cx).line_range_text(0..1).is_none());
+            assert_eq!(weak.strong_count(), 1, "only the cache retains the raw log");
+            view.select_job(Some(12), cx);
+            assert_eq!(view.shown_job, Some(12));
+            assert!(view.log_job.is_none() && view.annotation_job.is_none());
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(
+                view.log_view.read(cx).line_range_text(0..1).as_deref(),
+                Some("a job log")
+            );
+            view.suspend_reads(cx);
+            assert!(view.job_cache.entries.is_empty());
+            assert!(weak.upgrade().is_none());
+            assert!(view.log_view.read(cx).line_range_text(0..1).is_none());
+            assert_eq!((view.section, view.shown_job), (Section::Job(12), None));
+            // A cached view can be retargeted before render resumes its reads.
+            view.select_job(Some(12), cx);
+            assert!(view.shown_job.is_none() && view.log_job.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn resuming_requests_the_selected_job_even_when_its_metadata_is_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::auth::{SecretToken, TokenSource};
+        use ureq::http::{Request, Response};
+        use ureq::middleware::MiddlewareNext;
+        use ureq::{Body, SendBody};
+        let (view, cx) = view(cx);
+        view.update(cx, |view, cx| {
+            view.apply_jobs(vec![job(12, "test", FAILED, "", "")], cx);
+            view.suspend_reads(cx);
+            let agent = ureq::Agent::config_builder()
+                .middleware(
+                    |_: Request<SendBody<'_>>,
+                     _: MiddlewareNext<'_>|
+                     -> Result<Response<Body>, ureq::Error> {
+                        panic!("cancelled read reached the API")
+                    },
+                )
+                .build()
+                .into();
+            let client = Client::new(SecretToken::new("test-token".into())).with_test_agent(agent);
+            view.session = Some(client.session());
+            view.github.update(cx, |github, _| {
+                github.account = Account::SignedIn {
+                    client,
+                    login: "octo".into(),
+                    avatar_url: None,
+                    source: TokenSource::GitHubCli,
+                };
+            });
+            view.select_job(Some(12), cx);
+            assert!(view.reads.is_empty());
+            view.load(cx);
+            assert_eq!(view.shown_job, Some(12));
+            assert_eq!((view.log_job, view.annotation_job), (Some(12), Some(12)));
+            assert!(view.reads.contains_key(&Read::Logs));
+            assert!(view.reads.contains_key(&Read::Annotations));
+            // Cancel before any of the queued work runs.
+            view.suspend_reads(cx);
+            assert!(view.reads.is_empty() && view.log_retry.is_none());
+        });
     }
 
     #[gpui::test]

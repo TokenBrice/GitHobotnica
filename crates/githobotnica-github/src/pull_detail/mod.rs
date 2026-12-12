@@ -644,6 +644,7 @@ impl PullDetailView {
             return;
         };
         match key {
+            "r" | "R" | "f5" if !event.is_held => self.reload(true, cx),
             "1" => self.show_tab(Tab::Conversation, cx),
             "2" => self.show_tab(Tab::Files, cx),
             "3" => self.show_tab(Tab::Checks, cx),
@@ -1267,7 +1268,7 @@ impl PullDetailView {
                         scale.scale_f32(14.0),
                     ))
                     .on_click(theme, cx, |this, _, _, cx| this.reload(true, cx))
-                    .gitcomet_tooltip(theme, "Refresh".into()),
+                    .gitcomet_tooltip(theme, "Refresh (R)".into()),
             );
         let title_row = div()
             .flex()

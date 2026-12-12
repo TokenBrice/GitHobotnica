@@ -31,7 +31,6 @@ use gitcomet_ui_kit::search_keys::{SearchKey, on_search_keys};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -622,7 +621,7 @@ impl IssuesView {
             scale,
             height: row_height(scale),
             // The keyboard's row is ringed only while the keyboard drives.
-            focused: self.focus.is_focused(window) && keyboard_focus_shown(),
+            focused: self.rows.cursor_visible(&self.focus, window, cx),
         };
         let host = self.context.window.clone();
         range
