@@ -4,7 +4,23 @@
 //! a single comment or adds one to the pending review. Pending comments are
 //! kept in the workspace until the review is submitted.
 
-mod threads;
+mod recovery;
+mod threads {
+    include!("threads.rs");
+
+    impl DraftView {
+        pub(super) fn draft_text<'a>(&self, cx: &'a App) -> &'a str {
+            self.input.read(cx).text()
+        }
+    }
+
+    impl PendingView {
+        pub(super) fn unsaved_edit<'a>(&self, cx: &'a App) -> Option<&'a str> {
+            let text = self.editor.as_ref()?.read(cx).text();
+            (text != self.comment.body).then_some(text)
+        }
+    }
+}
 
 pub use self::threads::{DraftView, PendingView, ThreadView};
 use crate::api::{Client, DraftComment, FileViewedState, PullDetail, ReviewThread};
@@ -19,8 +35,9 @@ use gitcomet_core::services::ComparisonOptions;
 use gitcomet_extension_api::{
     ChangeSource, CloseDecision, CloseGuard, CloseRequest, CloseScope, DiffAnnotation,
     DiffAnnotations, DiffBar, DiffFileNavigation, DiffHostedView, DiffLineRange, DiffLineSide,
-    DiffPane, DiffPaneOptions, DiffScrollAnchor, DiffSelectionAction, FileList, FileListMarks,
-    HostedAction, NotificationKind, RepositoryViewContext, RowGlyph, RowMark,
+    DiffPane, DiffPaneOptions, DiffScrollAnchor, DiffSelectionAction, FileList, FileListFilterChip,
+    FileListMarks, FileListVisible, HostedAction, NotificationKind, RepositoryViewContext,
+    RowGlyph, RowMark,
 };
 use gitcomet_ui_kit::appearance::TypeScale;
 use gitcomet_ui_kit::components::{
@@ -39,7 +56,7 @@ use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -222,6 +239,10 @@ pub struct FilesView {
     stage: Stage,
     list: Option<FileList>,
     _list: Option<Subscription>,
+    /// Snapshot before any filter chips are installed. Never derive a replacement
+    /// chip from its own filtered results.
+    all_paths: Vec<PathBuf>,
+    bar_position: Option<(usize, usize)>,
     pane: Option<DiffPane>,
     current_path: Option<PathBuf>,
     old_path: Option<PathBuf>,
@@ -239,6 +260,7 @@ pub struct FilesView {
     review_key: Option<ReviewKey>,
     _reviews: Subscription,
     recovery: String,
+    editors: recovery::EditorRecovery,
     next_id: u64,
     marks_revision: u64,
     viewed: HashSet<String>,
@@ -288,6 +310,8 @@ impl FilesView {
             stage: Stage::Fetching,
             list: None,
             _list: None,
+            all_paths: Vec::new(),
+            bar_position: None,
             pane: None,
             current_path: None,
             old_path: None,
@@ -301,6 +325,7 @@ impl FilesView {
             review_key,
             _reviews: reviews,
             recovery: String::new(),
+            editors: recovery::EditorRecovery::default(),
             next_id: 0,
             marks_revision: 0,
             viewed: viewed_files(pull),
@@ -337,6 +362,7 @@ impl FilesView {
     /// Comments that would be lost: pending ones, and boxes with text in them.
     fn unsent(&self, cx: &App) -> usize {
         self.pending.len()
+            + self.editors.uncopied()
             + self
                 .drafts
                 .iter()
@@ -353,6 +379,9 @@ impl FilesView {
         let revision = PullRevision::from(pull);
         let changed = self.revision.head_oid != revision.head_oid
             || self.revision.base_oid != revision.base_oid;
+        if changed {
+            self.recover_editors(cx);
+        }
         self.revision = revision;
         self.head_branch.clone_from(&pull.head_ref_name);
         self.pull_id = pull.id.clone();
@@ -374,6 +403,8 @@ impl FilesView {
             self.old_path = None;
             self.cursor = None;
             self.thread_selection = None;
+            self.all_paths.clear();
+            self.bar_position = None;
             self.list = None;
             self._list = None;
             self.pane = None;
@@ -397,8 +428,8 @@ impl FilesView {
             cx.notify();
             return;
         };
+        // Keep the pending editors alive while fetching this comparison again.
         self.stage = Stage::Fetching;
-        self.sync_pending(cx);
         cx.notify();
         let workdir = self.context.repository.workdir().to_path_buf();
         let remote = self.remote.clone();
@@ -457,6 +488,9 @@ impl FilesView {
     fn sync_pending(&mut self, cx: &mut Context<Self>) {
         let window = self.context.window.clone();
         let comparison = self.comparison();
+        if comparison.is_none() {
+            return;
+        }
         let recovery = self
             .review_key
             .as_ref()
@@ -623,6 +657,17 @@ impl FilesView {
             })
             .collect();
         self.marks_revision += 1;
+        if !self.all_paths.is_empty() {
+            list.set_filter_chips(
+                review_filters(
+                    &self.all_paths,
+                    &self.viewed,
+                    &unresolved,
+                    self.marks_revision,
+                ),
+                cx,
+            );
+        }
         list.set_marks(
             FileListMarks::new(self.marks_revision, viewed).with_trailing(trailing),
             cx,
@@ -714,8 +759,8 @@ impl FilesView {
                     .ok();
             }
         }
-        if let Some((pane, (index, count))) = self.pane.clone().zip(self.position(cx)) {
-            pane.set_bar(DiffBar::new().with_position(index, count), cx);
+        if let Some(list) = &self.list {
+            self.update_position(&list.ordered_paths(cx), cx);
         }
         if self
             .thread_selection
@@ -730,11 +775,22 @@ impl FilesView {
         cx.notify();
     }
 
-    fn position(&self, cx: &App) -> Option<(usize, usize)> {
-        let paths = self.list.as_ref()?.ordered_paths(cx);
-        let current = self.current_path.as_ref()?;
-        let index = paths.iter().position(|path| path == current)?;
-        Some((index, paths.len()))
+    fn update_position(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let (Some(current), Some(pane)) = (&self.current_path, &self.pane) else {
+            return;
+        };
+        let position = paths
+            .iter()
+            .position(|path| path == current)
+            .map(|index| (index, paths.len()));
+        if position != self.bar_position {
+            self.bar_position = position;
+            let mut bar = DiffBar::new();
+            if let Some((index, count)) = position {
+                bar = bar.with_position(index, count);
+            }
+            pane.set_bar(bar, cx);
+        }
     }
 
     fn neighbour(&self, direction: i8, cx: &App) -> Option<(FileList, PathBuf)> {
@@ -1155,18 +1211,24 @@ impl FilesView {
         self.threads.iter().filter(|thread| thread.line.is_none())
     }
 
-    /// Marks the shown file viewed (or not) on GitHub; true once it is viewed.
-    fn toggle_viewed(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Toggle the shown file on GitHub and advance when marking it viewed.
+    fn toggle_viewed(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.current_path.as_deref().map(path_key) else {
-            return false;
+            return;
         };
         let Some(client) = self.client(cx) else {
-            return false;
+            return;
         };
         if !self.viewing.insert(path.clone()) {
-            return false;
+            return;
         }
         let viewed = !self.viewed.contains(&path);
+        // Capture the successor before the Unviewed chip drops this path.
+        if viewed && let Some((list, next)) = self.neighbour(1, cx) {
+            cx.defer(move |cx| {
+                list.select_path(&next, cx);
+            });
+        }
         if viewed {
             self.viewed.insert(path.clone());
         } else {
@@ -1198,7 +1260,6 @@ impl FilesView {
                 cx.notify();
             },
         );
-        viewed
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1214,10 +1275,7 @@ impl FilesView {
                 });
             }
             "v" | "V" if !event.is_held => {
-                if self.toggle_viewed(cx) {
-                    let view = view.downgrade();
-                    window.defer(cx, move |_, cx| step(&view, 1, cx));
-                }
+                self.toggle_viewed(cx);
             }
             "c" | "C" if !event.is_held => {
                 let Some(range) = self.pane.as_ref().and_then(|pane| pane.selection(cx)) else {
@@ -1251,12 +1309,7 @@ impl FilesView {
             .filter(|thread| !thread.is_resolved && thread.line.is_some())
             .count();
         let pending = self.pending.len();
-        let total_files = self
-            .list
-            .as_ref()
-            .map(|list| list.ordered_paths(cx).len())
-            .filter(|count| *count > 0)
-            .unwrap_or(self.changed_files as usize);
+        let total_files = self.changed_files as usize;
         let viewed_count = self.viewed.len().min(total_files);
         let fraction = if total_files > 0 {
             viewed_count as f32 / total_files as f32
@@ -1335,12 +1388,7 @@ impl FilesView {
                 ))
                 .disabled(current_key.is_none() || current_viewing)
                 .busy(current_viewing)
-                .on_click(theme, cx, |this, _, window, cx| {
-                    if this.toggle_viewed(cx) {
-                        let view = cx.weak_entity();
-                        window.defer(cx, move |_, cx| step(&view, 1, cx));
-                    }
-                })
+                .on_click(theme, cx, |this, _, _, cx| this.toggle_viewed(cx))
                 .gitcomet_tooltip(theme, "Toggle current file viewed state (V)".into()),
             )
             .child(shortcut_keys_compact("V", secondary, scale))
@@ -1545,6 +1593,24 @@ impl FilesView {
     }
 }
 
+fn review_filters(
+    paths: &[PathBuf],
+    viewed: &HashSet<String>,
+    unresolved: &BTreeMap<PathBuf, usize>,
+    revision: u64,
+) -> Vec<FileListFilterChip> {
+    let unviewed: BTreeSet<_> = paths
+        .iter()
+        .filter(|path| !viewed.contains(&path_key(path)))
+        .cloned()
+        .collect();
+    let open: BTreeSet<_> = unresolved.keys().cloned().collect();
+    vec![
+        FileListFilterChip::visible("Unviewed", FileListVisible::new(revision * 2, unviewed)),
+        FileListFilterChip::visible("Unresolved", FileListVisible::new(revision * 2 + 1, open)),
+    ]
+}
+
 fn viewed_files(pull: &PullDetail) -> HashSet<String> {
     pull.files
         .iter()
@@ -1578,16 +1644,40 @@ fn list_changed(view: &WeakEntity<FilesView>, cx: &mut App) {
     if list.is_loading(cx) {
         return;
     }
+    let paths = list.ordered_paths(cx);
+    if files.read(cx).all_paths.is_empty() && !paths.is_empty() {
+        files.update(cx, |this, cx| {
+            this.all_paths.clone_from(&paths);
+            this.mark_files(cx);
+        });
+    }
     if let Some((forward, window)) = jump {
         files.update(cx, |this, _| this.pending_jump = None);
         if jump_to_thread_in(&files, forward, window, cx) {
             return;
         }
     }
-    if current.is_none()
-        && let Some(first) = list.ordered_paths(cx).into_iter().next()
-    {
-        list.select_path(&first, cx);
+    if current.as_ref().is_some_and(|path| paths.contains(path)) {
+        files.update(cx, |this, cx| this.update_position(&paths, cx));
+    } else if let Some(first) = paths.first() {
+        // The host defers selection callbacks. Leave an in-flight pick alone.
+        if (current.is_none() && files.read(cx).thread_selection.is_none())
+            || !list
+                .selected(cx)
+                .is_some_and(|file| paths.contains(&file.path))
+        {
+            list.select_path(first, cx);
+        }
+    } else if current.is_some() {
+        files.update(cx, |this, cx| {
+            this.current_path = None;
+            this.old_path = None;
+            this.pane = None;
+            this.bar_position = None;
+            this.thread_selection = None;
+            this.cursor = None;
+            cx.notify();
+        });
     }
 }
 
@@ -1638,7 +1728,8 @@ impl Render for FilesView {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key_down));
+            .on_key_down(cx.listener(Self::key_down))
+            .children(self.recovery_bar(theme, cx));
         match &self.stage {
             Stage::Fetching => return root.child(ui::empty(theme, "Fetching the pull request…")),
             Stage::Failed(error) => {
@@ -1692,6 +1783,41 @@ impl Render for FilesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_chips_follow_viewed_changes_without_losing_other_paths() {
+        let paths = [
+            PathBuf::from("src/a"),
+            PathBuf::from("src/b"),
+            PathBuf::from("src/c"),
+        ];
+        let mut viewed = HashSet::from(["src/a".to_string()]);
+        let unresolved = BTreeMap::from([(paths[0].clone(), 2), (paths[2].clone(), 1)]);
+        let before = review_filters(&paths, &viewed, &unresolved, 1);
+        viewed.insert("src/b".into());
+        let after = review_filters(&paths, &viewed, &unresolved, 2);
+        let visible = |chips: &[FileListFilterChip], index: usize| {
+            let FileListFilterChip::Visible { visible, .. } = &chips[index] else {
+                panic!("expected a path filter");
+            };
+            visible.clone()
+        };
+        assert_eq!(before[0].label(), after[0].label());
+        assert_eq!(before[1].label(), after[1].label());
+        assert_ne!(visible(&before, 0).revision, visible(&after, 0).revision);
+        assert_eq!(
+            *visible(&before, 0).paths,
+            BTreeSet::from([paths[1].clone(), paths[2].clone()])
+        );
+        assert_eq!(
+            *visible(&after, 0).paths,
+            BTreeSet::from([paths[2].clone()])
+        );
+        assert_eq!(
+            *visible(&after, 1).paths,
+            BTreeSet::from([paths[0].clone(), paths[2].clone()])
+        );
+    }
 
     #[test]
     fn a_close_guard_can_be_registered() {

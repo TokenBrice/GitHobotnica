@@ -29,7 +29,6 @@ use gitcomet_ui_kit::search_keys::{SearchKey, on_search_keys};
 use gitcomet_ui_kit::theme::AppTheme;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitcomet_ui_kit::ui_scale::UiScale;
-use gitcomet_ui_kit::window_focus::keyboard_focus_shown;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -610,7 +609,7 @@ impl PullsView {
                 }
             }
             ListKey::Search => self.request_search_focus(cx),
-            ListKey::Refresh => self.reload(true, cx),
+            ListKey::Refresh => self.refresh(cx),
             ListKey::TogglePane => self.toggle_pane(cx),
         }
         cx.stop_propagation();
@@ -808,7 +807,7 @@ impl PullsView {
             scale,
             height: row_height(scale),
             // The keyboard's row is ringed only while the keyboard drives.
-            focused: self.focus.is_focused(window) && keyboard_focus_shown(),
+            focused: self.rows.cursor_visible(&self.focus, window, cx),
         };
         let host = self.context.window.clone();
         range
@@ -1047,6 +1046,9 @@ impl ListHost for PullsView {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.reload(true, cx);
+        if let Some(detail) = &self.detail {
+            detail.update(cx, |detail, cx| detail.reload(false, cx));
+        }
     }
 
     fn toggle_list(&mut self, cx: &mut Context<Self>) {
