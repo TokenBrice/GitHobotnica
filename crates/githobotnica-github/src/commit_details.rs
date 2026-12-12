@@ -1,6 +1,7 @@
 //! Background commit messages, GitHub author avatars, pull requests and
 //! commit checks for History.
 
+mod delivery;
 mod freshness;
 mod routing;
 use freshness::HistoryWindow;
@@ -480,6 +481,7 @@ impl CommitDetails {
             }
         }
         if let Some(window) = state.notifiers.get_mut(&window_id) {
+            row = window.delivery.annotate(row, context, &commit.id, cx);
             if let Some(until) = window.tip_until(&commit.id, now) {
                 let theme = context.window.theme(cx);
                 let color = lifted_mark_color(theme, theme.colors.status.info.foreground, 0.14);

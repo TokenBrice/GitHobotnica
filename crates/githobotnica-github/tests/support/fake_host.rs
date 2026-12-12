@@ -37,12 +37,13 @@ fn github_contributions_register_and_build_on_a_fake_host(cx: &mut TestAppContex
             .iter()
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>(),
-        [id("pulls"), id("issues"), id("actions")]
+        [id("pulls"), id("issues"), id("actions"), id("activity")]
     );
     for command in [
         "show-pulls",
         "show-issues",
         "show-actions",
+        "show-activity",
         "open-branch-pull",
         "go-to-pull",
         "refresh-pulls",
@@ -54,7 +55,7 @@ fn github_contributions_register_and_build_on_a_fake_host(cx: &mut TestAppContex
     ] {
         assert!(registry.command(&id(command)).unwrap().requires_repository);
     }
-    assert_eq!(registry.commands().len(), 11);
+    assert_eq!(registry.commands().len(), 12);
     assert_eq!(
         registry
             .key_bindings()

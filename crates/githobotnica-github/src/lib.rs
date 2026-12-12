@@ -2,6 +2,7 @@
 //! and issues, built on GitComet's public extension API only.
 
 pub mod actions;
+mod activity;
 pub mod api;
 pub mod auth;
 mod commit_details;
@@ -118,6 +119,30 @@ impl Extension for GitHubExtension {
                 })
                 .with_panel_content(PanelArea::Sidebar, PanelContentPolicy::CollapsedByDefault)
                 .with_panel_content(PanelArea::Details, PanelContentPolicy::CollapsedByDefault),
+            )
+            .repository_view(
+                "activity",
+                RepositoryViewDescriptor::new(
+                    "Activity",
+                    "icons/lightning.svg",
+                    |context, window, cx| activity::open(context, window, cx).into(),
+                )
+                .with_focus::<activity::Activity>()
+                .with_action_bar(|context, _, cx| {
+                    cx.new(|cx| activity::Bar::new(context, cx)).into()
+                })
+                .with_panel_content(PanelArea::Sidebar, PanelContentPolicy::CollapsedByDefault)
+                .with_panel_content(PanelArea::Details, PanelContentPolicy::CollapsedByDefault),
+            )
+            .command(
+                "show-activity",
+                CommandDescriptor::new("Show Activity", "GitHub", |context, _, cx| {
+                    if let Some(repository) = &context.repository {
+                        activity::show(&context.window, repository, cx);
+                    }
+                })
+                .with_keywords("agents activity monitor branches pushes checks ci worktrees")
+                .requiring_repository(),
             )
             .status_item(
                 "branch-pull",
@@ -304,6 +329,8 @@ struct GitHubWindow;
 
 impl WindowExtension for GitHubWindow {
     fn on_event(&mut self, event: &ShellEvent, host: &WindowHost, cx: &mut App) {
+        activity::event(host, event, cx);
+        commit_details::history_event(event, host, cx);
         match event {
             ShellEvent::WindowClosed => {
                 github::unregister_main_window(host.id(), cx);
@@ -327,6 +354,7 @@ impl WindowExtension for GitHubWindow {
                 cx.default_global::<hobotnica::Handoffs>()
                     .0
                     .insert(repository.clone(), handoff.clone());
+                commit_details::CommitDetails::new().redraw();
                 if let Some(number) = handoff.pr {
                     router::show_pull(
                         host,
@@ -445,7 +473,7 @@ mod registration_tests {
     fn github_views_collapse_surrounding_panels_by_default() {
         let registered =
             Registry::build(vec![Box::new(GitHubExtension)]).expect("GitHubExtension registers");
-        for local_id in ["pulls", "issues", "actions"] {
+        for local_id in ["pulls", "issues", "actions", "activity"] {
             let expected_id = extension_id().contribution(local_id).unwrap();
             let (_, view) = registered
                 .repository_views()

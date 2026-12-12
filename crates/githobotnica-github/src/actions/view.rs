@@ -210,6 +210,7 @@ pub struct ActionsView {
     refresh_detail: bool,
     visible: bool,
     auto_select: bool,
+    focus_failure: Option<u64>,
     pending_open: Option<OpenActions>,
     pending_dispatch: bool,
     input: Entity<TextInput>,
@@ -328,6 +329,7 @@ impl ActionsView {
             refresh_detail: false,
             visible: false,
             auto_select: false,
+            focus_failure: None,
             pending_open: None,
             pending_dispatch: dispatch,
             input,
@@ -620,10 +622,12 @@ impl ActionsView {
         self.refilter();
         if self.runs.ready().is_some()
             && std::mem::take(&mut self.auto_select)
-            && let Some(&index) = self.filtered.first()
+            && let Some(index) = commit_selection(self.items(), &self.filtered)
         {
             let id = self.items()[index].id;
+            let failed = state_of(&self.items()[index]).is_failure();
             self.show(id, None, false, cx);
+            self.focus_failure = failed.then_some(id);
             if let Some(entry) = self.history.get_mut(self.history_index.saturating_sub(1)) {
                 entry.selection = Some((id, None));
             }
@@ -873,6 +877,7 @@ impl ActionsView {
             job_id,
         };
         self.auto_select = false;
+        self.focus_failure = None;
         if let Some(index) = self.position(run_id) {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
@@ -929,6 +934,14 @@ impl ActionsView {
                 _events: events,
             }
         });
+        if self.focus_failure.take() == Some(run_id)
+            && job_id.is_none()
+            && let Some(detail) = &self.detail
+        {
+            detail
+                .view
+                .update(cx, |view, cx| view.focus_first_failure(cx));
+        }
     }
 
     fn detail_event(
@@ -1669,7 +1682,9 @@ impl ActionsView {
     ) -> Vec<AnyElement> {
         let theme = self.context.window.theme(cx);
         let scale = UiScale::current(cx);
-        let focused = self.focus.is_focused(window) && keyboard_focus_shown();
+        let focused = (self.focus.is_focused(window)
+            || self.input.read(cx).focus_handle().is_focused(window))
+            && keyboard_focus_shown();
         range
             .filter_map(|index| {
                 let run = self.items().get(*self.filtered.get(index)?)?;
@@ -1940,6 +1955,16 @@ fn read_run_pages(
         append_page(&mut page, more);
     }
     Ok(page)
+}
+
+// A commit link is a diagnosis shortcut. Ordinary list navigation keeps
+// the user's selection, even when a later poll reports another failure.
+fn commit_selection(runs: &[WorkflowRun], filtered: &[usize]) -> Option<usize> {
+    filtered
+        .iter()
+        .copied()
+        .find(|&i| state_of(&runs[i]).is_failure())
+        .or_else(|| filtered.first().copied())
 }
 
 fn sort_runs(runs: &mut [WorkflowRun]) {
@@ -2377,6 +2402,16 @@ mod tests {
             [44, 42]
         );
         assert_ne!(page.runs[0].head_sha, SHA);
+    }
+
+    #[test]
+    fn commit_link_prefers_visible_failures_and_falls_back_to_latest() {
+        let mut runs = vec![run(SHA), run(SHA)];
+        runs[1].status = Some("completed".into());
+        runs[1].conclusion = Some("failure".into());
+        assert_eq!(commit_selection(&runs, &[0, 1]), Some(1));
+        assert_eq!(commit_selection(&runs, &[0]), Some(0));
+        assert_eq!(commit_selection(&runs, &[]), None);
     }
 
     #[test]

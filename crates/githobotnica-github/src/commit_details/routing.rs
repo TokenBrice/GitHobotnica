@@ -68,6 +68,9 @@ impl CommitDetails {
         target: &MarkTarget,
         cx: &mut App,
     ) {
+        if delivery::click(context, commit, target, cx) {
+            return;
+        }
         let oid = commit.as_ref().to_ascii_lowercase();
         let Some(marks) = self.current_marks(context, &oid, cx) else {
             return;

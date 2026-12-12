@@ -19,6 +19,7 @@ pub(super) struct HistoryWindow {
     candidates: Arc<Vec<Source>>,
     branches: Option<Arc<Vec<RemoteBranch>>>,
     tips: HashMap<CommitId, Instant>,
+    pub(super) delivery: delivery::Delivery,
 }
 
 impl HistoryWindow {
@@ -32,6 +33,7 @@ impl HistoryWindow {
             candidates: Arc::default(),
             branches: None,
             tips: HashMap::new(),
+            delivery: delivery::Delivery::default(),
         }
     }
 
@@ -50,6 +52,7 @@ impl HistoryWindow {
         self.candidates = Arc::default();
         self.branches = None;
         self.tips.clear();
+        self.delivery = delivery::Delivery::default();
     }
 
     /// Compare two complete observations of the same remote-tracking ref.
@@ -189,12 +192,15 @@ impl State {
             window.candidates = sources.clone();
             update = Some(sources);
         }
+        let delivery_changed = window.delivery.update(repo);
         let tips_changed = !window.candidates.is_empty()
             && repo
                 .remote_branches
                 .ready()
                 .is_some_and(|branches| window.observe(branches, now));
-        tips_changed | update.is_some_and(|sources| self.set_candidates(workdir, sources))
+        delivery_changed
+            | tips_changed
+            | update.is_some_and(|sources| self.set_candidates(workdir, sources))
     }
 }
 

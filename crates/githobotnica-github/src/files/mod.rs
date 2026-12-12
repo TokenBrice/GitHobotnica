@@ -5,22 +5,7 @@
 //! kept in the workspace until the review is submitted.
 
 mod recovery;
-mod threads {
-    include!("threads.rs");
-
-    impl DraftView {
-        pub(super) fn draft_text<'a>(&self, cx: &'a App) -> &'a str {
-            self.input.read(cx).text()
-        }
-    }
-
-    impl PendingView {
-        pub(super) fn unsaved_edit<'a>(&self, cx: &'a App) -> Option<&'a str> {
-            let text = self.editor.as_ref()?.read(cx).text();
-            (text != self.comment.body).then_some(text)
-        }
-    }
-}
+mod threads;
 
 pub use self::threads::{DraftView, PendingView, ThreadView};
 use crate::api::{Client, DraftComment, FileViewedState, PullDetail, ReviewThread};

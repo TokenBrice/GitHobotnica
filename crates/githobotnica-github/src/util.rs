@@ -66,10 +66,14 @@ pub fn ago(timestamp: &str) -> String {
     let Some(then) = parse_timestamp(timestamp) else {
         return String::new();
     };
+    age_of_commit(then)
+}
+
+pub fn age_of_commit(then: i64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(then, |now| now.as_secs() as i64);
-    relative(now - then)
+    relative(now.saturating_sub(then))
 }
 
 fn relative(seconds: i64) -> String {

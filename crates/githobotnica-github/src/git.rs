@@ -67,7 +67,7 @@ pub(crate) fn bounded_output(
     bounded_output_with_limit(command, input, timeout, u64::MAX)
 }
 
-fn bounded_output_with_limit(
+pub(crate) fn bounded_output_with_limit(
     mut command: Command,
     input: Option<&[u8]>,
     timeout: Duration,

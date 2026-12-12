@@ -369,6 +369,7 @@ pub struct RunDetailView {
     workflow_task: Option<Task<()>>,
     highlights: HighlightCache,
     section: Section,
+    focus_failure: bool,
     canvas: Entity<FlowCanvas>,
     /// Whether the canvas has a real layout yet; the first one is fitted.
     dag_ready: bool,
@@ -470,6 +471,7 @@ impl RunDetailView {
             workflow_task: None,
             highlights: HighlightCache::default(),
             section: initial_job_id.map_or(Section::Summary, Section::Job),
+            focus_failure: false,
             canvas,
             dag_ready: false,
             log_view,
@@ -971,6 +973,15 @@ impl RunDetailView {
         self.settle(was_live, cx);
     }
 
+    /// The next list of jobs is authoritative, including after resuming a
+    /// cached run. A manual section or attempt selection cancels this request.
+    pub(super) fn focus_first_failure(&mut self, cx: &mut Context<Self>) {
+        if self.attempt.is_some() {
+            self.show_attempt(None, cx);
+        }
+        self.focus_failure = true;
+    }
+
     fn apply_jobs(&mut self, jobs: Vec<WorkflowJob>, cx: &mut Context<Self>) {
         let was_live = self.is_live();
         if self.jobs.ready() != Some(&jobs) {
@@ -991,6 +1002,15 @@ impl RunDetailView {
             self.follow_rerun_job(cx);
             self.sync_child_visibility(cx);
             self.sync_job_view(cx);
+        }
+        if std::mem::take(&mut self.focus_failure)
+            && self.section == Section::Summary
+            && let Some(job) = self
+                .jobs
+                .ready()
+                .and_then(|jobs| jobs.iter().find(|job| job_state(job).is_failure()))
+        {
+            self.open_section(Section::Job(job.id), cx);
         }
         self.settle(was_live, cx);
     }
@@ -1169,6 +1189,7 @@ impl RunDetailView {
     // Navigation.
 
     fn open_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.focus_failure = false;
         if self.section != section {
             self.reads.remove(&Read::Logs);
             self.reads.remove(&Read::Annotations);
@@ -1214,6 +1235,7 @@ impl RunDetailView {
 
     /// Reads and shows the jobs of `attempt`, `None` for the latest.
     fn show_attempt(&mut self, attempt: Option<u32>, cx: &mut Context<Self>) {
+        self.focus_failure = false;
         self.attempt = attempt;
         self.jobs = Load::Loading;
         self.visible_jobs.clear();
@@ -2984,6 +3006,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn failure_shortcut_is_one_shot_and_respects_manual_navigation(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = view(cx);
+        view.update(cx, |view, cx| {
+            let jobs = vec![
+                job(11, "build", OK, "", ""),
+                job(12, "lint", FAILED, "", ""),
+            ];
+            view.select_job(None, cx);
+            view.focus_first_failure(cx);
+            view.apply_jobs(jobs.clone(), cx);
+            assert_eq!(view.section, Section::Job(12));
+            view.select_job(None, cx);
+            view.apply_jobs(jobs.clone(), cx);
+            assert_eq!(view.section, Section::Summary);
+            view.focus_first_failure(cx);
+            view.select_job(Some(11), cx);
+            view.apply_jobs(jobs, cx);
+            assert_eq!(view.section, Section::Job(11));
+        });
+    }
+
+    #[gpui::test]
     fn leaving_a_job_reuses_raw_text_but_suspending_the_run_releases_it(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3076,6 +3120,11 @@ mod tests {
             // Cancel before any of the queued work runs.
             view.suspend_reads(cx);
             assert!(view.reads.is_empty() && view.log_retry.is_none());
+            // This fixture remains mounted. Its next render resumes the view,
+            // so restore the signed-out fixture before leaving the update.
+            view.github.update(cx, |github, _| {
+                github.account = Account::SignedOut("fixture".into());
+            });
         });
     }
 

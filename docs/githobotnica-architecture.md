@@ -12,7 +12,7 @@ executable and directory identifiers, links, icons, and backdrops through
 The shared launcher handles window startup, CLI modes, and crash reporting.
 
 [`crates/githobotnica-github`](../crates/githobotnica-github) registers
-repository views for Pull requests and Issues, a branch status item, the GitHub
+repository views for Pull requests, Issues, Actions and Activity, a branch status item, the GitHub
 settings page, commands, ref menu items, a close guard, and a History annotator.
 The `secondary-alt-p` and `secondary-alt-i` bindings open Pull requests and
 Issues, respectively. The `open-ref-on-github` and `copy-permalink` entries
@@ -68,6 +68,47 @@ head and base. They compare the merge base and head through GitComet's diff
 surface. Comparison refs live under `refs/pull/` so ordinary History can
 hide them. Local Git actions use noninteractive subprocesses.
 
+## Activity and Actions
+
+The Activity view shares one monitor across repository tabs in a window.
+It reads validated tab handles from `WindowHost::open_repositories`, groups
+worktrees by their common Git directory and reads branch metadata with
+`git for-each-ref` on the Git pool. Each scan selects up to 20 local branch
+tips per clone, with the current branch and linked checkouts first. Remote-only
+branches and detached worktree heads are outside this view. No hook or Git
+configuration changes are required.
+
+The comparison uses Git’s reported push remote and ref when available,
+then upstream tracking, with origin or a sole GitHub remote as a fallback
+for untracked branches. The displayed remote ref is the one compared.
+The extension sends branch names as GraphQL variables and batches up to
+20 distinct refs per repository request. It checks the source repository,
+branch and head SHA before displaying an associated PR. A PR targeting
+another configured remote opens there. If that destination has no local
+remote, the link opens on GitHub. Tab changes wait for the host’s active
+repository event before revealing a commit, PR or run.
+
+Activity scans about every 20 seconds while visible and focused. Pending
+checks are eligible at each scan, other results after one minute. Changes to
+host refs trigger a debounced scan. The visible but unfocused view and the
+optional background watch use a two-minute cadence. Leaving Activity
+without background watch cancels its tasks. Account changes clear remote
+data. Refresh and returning to a stale view request fresh data. GitHub
+rate-limit pauses take precedence over polling.
+
+The Actions list polls every 15 seconds while runs are live and every minute
+when idle. A rotating budget of three additional run reads covers active
+rows outside page one and linked runs on PR merge commits. Hidden lists
+suspend their reads. The log cache and display share raw text. Hidden job
+panes release parsed lines, and suspended runs release cached jobs. Returning
+to a previous run can therefore require another download.
+
+The failed-job action sends a user-requested draft through the existing
+Hobotnica bridge. It selects plain log lines around a failure, indicates
+omissions and marks external content as untrusted. A thread binding requires
+a matching branch. Thread links come only from a repository handoff.
+A commit author by itself does not identify an agent.
+
 ## History annotator
 
 The host calls each registered
@@ -75,8 +116,11 @@ The host calls each registered
 with the repository view context and commit. The callback returns
 `HistoryRowAnnotation` synchronously. It can provide an avatar, commit
 detail text, and trailing pull request and CI marks. The pull request mark
-shows the number and state, and the CI mark shows a passed or failed result
-when available. History owns row rendering and can render immediately while
+shows the number and state, and the CI mark can appear even without a PR. Pending checks and missing
+associations use finite retry deadlines. A single timer per visible History
+window invalidates cached rows at the next deadline. Remote changes invalidate
+previous associations and in-flight responses. A five-minute **New tip** mark
+indicates movement of a previously observed remote-tracking branch. History owns row rendering and can render immediately while
 the annotation is empty or partially available.
 
 The GitHub annotator keeps bounded in-memory caches for commit details

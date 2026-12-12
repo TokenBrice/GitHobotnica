@@ -7,6 +7,37 @@ GitHobotnica is a desktop Git client for GitHub.com pull requests, reviews,
 checks, and issues alongside local Git history. It extends GitComet's Git
 and diff tools. Open a local clone that has a GitHub.com remote to get started.
 
+## Track agent work
+
+Open **Activity** beside Actions, or choose **Show Activity** in the
+command palette. It collects local branch tips from the open repositories
+in this window, including branches checked out in linked worktrees. It
+shows up to 20 branches per clone, prioritizing checked-out branches.
+GitHobotnica reads Git metadata and queries GitHub without fetching,
+pushing or switching your checkout.
+
+- **New** shows local or remote tip changes observed in this window since
+  the first scan or **Mark seen**. Click a local commit ID to inspect it in
+  History. A **Thread** link appears when a Hobotnica handoff explicitly
+  associates the branch with a thread.
+- **Pushed** means the local tip matched the displayed GitHub branch at
+  the last check. **Out of sync** includes missing refs and different tips.
+  A different tip can mean the remote is ahead, behind or divergent.
+  The CI result belongs to the **GitHub commit** shown on the right.
+- Use **Failed** or **Running** to triage checks. Click a check to see
+  Actions for that commit. A failed run and its first failing job take
+  priority when available. **Send failure to Hobotnica** prepares a draft
+  with nearby log lines, the job link, the branch and the commit.
+- Press **R** to refresh. Turn on **Watch in background** to keep checking
+  while using other views in this window. Activity shows in-app notices
+  for new failures and for checks that finish successfully or recover.
+  Monitoring starts when you first open Activity. The watch option and
+  seen indicators last for the current monitor session.
+
+Activity uses local branch names to query corresponding GitHub refs.
+Without a GitHub account you can still inspect local commits. The GitHub
+results require access to the repositories, pull requests and checks.
+
 ## GitHub inside your repository
 
 - **Pull requests** sit beside History. Browse open, closed, or your own
@@ -22,7 +53,9 @@ and diff tools. Open a local clone that has a GitHub.com remote to get started.
   `pr/<number>` or create a request from a branch menu or the command palette.
 - **Issues** support browsing, filing, commenting, closing, and reopening.
   Use **Load more** in the issue and pull request lists.
-- **History** shows commit message details and available GitHub author avatars.
+- **History** shows commit message details, author avatars, PRs and CI.
+  The checked-out branch’s tracking status uses the last local fetch.
+  Click it to check GitHub in Activity.
 
 ## Sign in to GitHub
 
