@@ -9,6 +9,7 @@
 //! row, Page Up/Down a screen, Home/g and End/G to either end, `/` searches,
 //! and Alt+Up/Down steps between errors.
 
+mod failure;
 mod rows;
 mod search;
 
@@ -98,6 +99,8 @@ pub enum JobLogEvent {
     OpenUrl(String),
     /// The log went to the clipboard; worth a toast.
     CopyNotice(SharedString),
+    /// The user requested a draft for the failure in this job's log.
+    SendFailure { job_id: u64, excerpt: String },
     /// Open a context menu for a log line (Copy line, Copy step log, Send to Hobotnica).
     LineContextMenu {
         anchor: Point<Pixels>,
@@ -1107,6 +1110,21 @@ impl JobLogView {
             .map_or(px(0.0), |size| size.item.height)
     }
 
+    fn failed_job(&self) -> Option<&WorkflowJob> {
+        self.job.as_ref().filter(|job| {
+            ActionState::from_api(&job.status, job.conclusion.as_deref()).is_failure()
+        })
+    }
+
+    fn send_failure(&self, job_id: u64, cx: &mut Context<Self>) {
+        if let Some(job) = self.failed_job().filter(|job| job.id == job_id)
+            && let LogState::Ready { log, truncated, .. } = &self.logs
+            && let Some(excerpt) = failure::excerpt(&log.log, &job.steps, *truncated)
+        {
+            cx.emit(JobLogEvent::SendFailure { job_id, excerpt });
+        }
+    }
+
     fn copy_log(&mut self, cx: &mut Context<Self>) {
         let LogState::Ready { log, .. } = &self.logs else {
             return;
@@ -1822,11 +1840,12 @@ impl JobLogView {
     }
 
     fn toolbar(&self, theme: AppTheme, scale: UiScale, cx: &mut Context<Self>) -> Option<Div> {
-        let LogState::Ready { log, .. } = &self.logs else {
+        let LogState::Ready { log, truncated, .. } = &self.logs else {
             return None;
         };
         let quiet = theme.colors.foreground.secondary;
         let icon_size = scale.scale_f32(13.0);
+        let failed_job = self.failed_job().filter(|_| !log.log.lines.is_empty());
         let has_query = !self.query.is_empty();
         let found = !self.matches.is_empty();
         let counter = has_query.then(|| match self.active_match {
@@ -1958,6 +1977,17 @@ impl JobLogView {
                             .on_click(theme, cx, |this, _, _, cx| this.toggle_all_groups(cx)),
                     )
                 })
+                .children(failed_job.map(|job| {
+                    let id = job.id;
+                    let tip = if *truncated {
+                        "Create a Hobotnica draft with the error and nearby lines from the truncated log"
+                    } else {
+                        "Create a Hobotnica draft with the error and nearby lines from this job"
+                    };
+                    Button::new("gh-job-log-send-failure", "Send failure to Hobotnica")
+                        .on_click(theme, cx, move |this, _, _, cx| this.send_failure(id, cx))
+                        .gitcomet_tooltip(theme, tip.into())
+                }))
                 .child(
                     Button::new("gh-job-log-copy", "Copy log")
                         .start_slot(ui::icon(ICON_COPY, quiet, icon_size))
@@ -2902,6 +2932,38 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn only_clicking_a_failed_jobs_action_requests_a_draft(cx: &mut TestAppContext) {
+        let (view, cx) = open_log(cx, "context\n::error::broken\nexit 1");
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update({
+            let requests = requests.clone();
+            |_, app| {
+                app.subscribe(&view, move |_, event: &JobLogEvent, _| {
+                    if let JobLogEvent::SendFailure { job_id, excerpt } = event {
+                        requests.borrow_mut().push((*job_id, excerpt.clone()));
+                    }
+                })
+                .detach();
+            }
+        });
+        refresh_and_draw(cx);
+        assert!(cx.debug_bounds("gh-job-log-send-failure").is_none());
+        view.update_in(cx, |view, _, cx| {
+            view.set_job(job("completed", Some("failure"), Vec::new()), false, cx);
+            view.toggle_problems(cx);
+            view.send_failure(99, cx);
+        });
+        refresh_and_draw(cx);
+        assert!(requests.borrow().is_empty());
+        let button = cx.debug_bounds("gh-job-log-send-failure").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, 7);
+        assert!(requests[0].1.contains("L1 context\nL2 broken\nL3 exit 1"));
     }
 
     #[gpui::test]

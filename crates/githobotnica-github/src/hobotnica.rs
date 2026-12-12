@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::actions::api::{WorkflowJob, WorkflowRun};
+use crate::api::RepoRef;
 use crate::github::{IoPool, spawn_git_then_api};
 
 pub(crate) const SEND_LABEL: &str = "Send to Hobotnica";
@@ -23,6 +25,10 @@ const ENDPOINT: &str = "/api/integrations/githobotnica/draft";
 pub(crate) struct Handoffs(pub HashMap<RepositoryHandle, RepositoryHandoff>);
 
 impl Global for Handoffs {}
+
+fn handoff_for<'a>(repository: &RepositoryHandle, cx: &'a App) -> Option<&'a RepositoryHandoff> {
+    cx.try_global::<Handoffs>()?.0.get(repository)
+}
 
 pub(crate) fn forget(window: WindowId, repository: Option<&RepositoryHandle>, cx: &mut App) {
     if cx.has_global::<Handoffs>() {
@@ -87,9 +93,7 @@ impl Draft {
         kind: DraftKind,
         cx: &App,
     ) -> Self {
-        let handoff = cx
-            .try_global::<Handoffs>()
-            .and_then(|handoffs| handoffs.0.get(&context.repository));
+        let handoff = handoff_for(&context.repository, cx);
         let branch = handoff
             .and_then(|handoff| handoff.branch.clone())
             .or_else(|| {
@@ -513,7 +517,7 @@ fn build_log_snippet_draft(
     content: String,
     branch: Option<&str>,
     commit_sha: &str,
-    cx: &mut App,
+    cx: &App,
 ) -> Draft {
     let mut draft = Draft::new(
         context,
@@ -526,6 +530,12 @@ fn build_log_snippet_draft(
     );
     draft.untrusted_external = true;
     if let Some(branch) = branch {
+        // The checkout can change after a thread opens its worktree. Only
+        // the original handoff can establish which branch that thread owns.
+        let bound = handoff_for(&context.repository, cx).and_then(|h| h.branch.as_deref());
+        if bound != Some(branch) {
+            draft.thread_id = None;
+        }
         draft.branch = Some(branch.to_owned());
     }
     draft
@@ -541,6 +551,67 @@ pub(crate) fn send_log_snippet(
 ) {
     let draft = build_log_snippet_draft(context, title, content, branch, commit_sha, cx);
     dispatch(context.window.clone(), draft, cx);
+}
+
+pub(crate) struct JobFailure<'a> {
+    pub repo: &'a RepoRef,
+    pub run: &'a WorkflowRun,
+    pub job: &'a WorkflowJob,
+    pub attempt: u32,
+    pub excerpt: &'a str,
+}
+
+impl JobFailure<'_> {
+    fn draft(&self, context: &RepositoryViewContext, cx: &App) -> Draft {
+        // Keep room for the excerpt even for long matrix job names.
+        fn label(text: &str) -> String {
+            if text.len() > 256 {
+                format!("{}… [truncated]", &text[..text.floor_char_boundary(256)])
+            } else {
+                text.to_owned()
+            }
+        }
+        let run = self.run;
+        let workflow = label(
+            run.name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&run.path),
+        );
+        let job = label(&self.job.name);
+        let branch = run.head_branch.as_deref().filter(|s| !s.is_empty());
+        let content = format!(
+            "Repository: {}\nWorkflow: {workflow} #{} (attempt {})\nJob: {job}\n\
+             {}/actions/runs/{}/job/{}\nBranch: {}\nCommit: {}\n\n{}",
+            self.repo.slug(),
+            run.run_number,
+            self.attempt,
+            self.repo.web_url(),
+            run.id,
+            self.job.id,
+            branch.unwrap_or("unknown"),
+            run.head_sha,
+            self.excerpt,
+        );
+        let mut draft = build_log_snippet_draft(
+            context,
+            format!("CI failure: {job} (run #{})", run.run_number),
+            content,
+            branch,
+            &run.head_sha,
+            cx,
+        );
+        // A run without a head branch must not inherit the tab's branch.
+        if branch.is_none() {
+            draft.branch = None;
+            draft.thread_id = None;
+        }
+        draft
+    }
+
+    pub(crate) fn send(self, context: &RepositoryViewContext, cx: &App) {
+        dispatch(context.window.clone(), self.draft(context, cx), cx);
+    }
 }
 
 #[cfg(test)]
