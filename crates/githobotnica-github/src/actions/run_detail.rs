@@ -1436,6 +1436,25 @@ impl RunDetailView {
         match event {
             JobLogEvent::RerunJob(job_id) => self.mutate(Mutation::RerunJob(job_id), cx),
             JobLogEvent::OpenUrl(url) => open_https_url(&self.context.window, &url, cx),
+            JobLogEvent::SendFailure { job_id, excerpt } => {
+                let (Some(run), Some(job)) = (self.run.ready(), self.job(job_id)) else {
+                    return;
+                };
+                if self.section != Section::Job(job_id)
+                    || job.run_id != run.id
+                    || !job_state(job).is_failure()
+                {
+                    return;
+                }
+                crate::hobotnica::JobFailure {
+                    repo: &self.remote.repo,
+                    run,
+                    job,
+                    attempt: job.run_attempt.or(self.attempt).unwrap_or(run.run_attempt),
+                    excerpt: &excerpt,
+                }
+                .send(&self.context, cx);
+            }
             JobLogEvent::CopyNotice(notice) => {
                 let _ =
                     self.context

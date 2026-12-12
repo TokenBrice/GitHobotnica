@@ -352,6 +352,7 @@ fn log_snippet_draft_marks_untrusted_external_and_keeps_branch_fallback(
                 repository.clone(),
                 RepositoryHandoff {
                     branch: Some("main".into()),
+                    thread_id: Some("main-thread".into()),
                     ..Default::default()
                 },
             ),
@@ -383,5 +384,70 @@ fn log_snippet_draft_marks_untrusted_external_and_keeps_branch_fallback(
         );
         assert!(explicit.untrusted_external);
         assert_eq!(explicit.branch.as_deref(), Some("feature/ci"));
+        assert!(explicit.thread_id.is_none());
+    });
+}
+
+#[gpui::test]
+fn job_failure_draft_uses_run_metadata_and_only_a_matching_thread(cx: &mut gpui::TestAppContext) {
+    use gitcomet_extension_api::fake_host::FakeWindowHost;
+
+    let fake = FakeWindowHost::new(WindowId::from(10));
+    let context = RepositoryViewContext {
+        repository: fake.open_repository(std::env::temp_dir().join("failed-job-worktree")),
+        window: fake.host(),
+    };
+    let repo = RepoRef::new("octo", "repo");
+    let job: WorkflowJob = serde_json::from_value(json!({
+        "id": 7, "run_id": 42, "name": "Linux", "status": "completed",
+        "conclusion": "failure", "html_url": "https://other.example/job"
+    }))
+    .unwrap();
+    let mut run: WorkflowRun = serde_json::from_value(json!({
+        "id": 42, "name": "CI", "run_number": 8, "display_title": "Check changes",
+        "event": "push", "workflow_id": 5, "path": ".github/workflows/ci.yml",
+        "head_branch": "other", "head_sha": "deadbeef", "html_url": "",
+        "created_at": "", "updated_at": ""
+    }))
+    .unwrap();
+    cx.update(|app| {
+        app.default_global::<Handoffs>().0.insert(
+            context.repository.clone(),
+            RepositoryHandoff {
+                branch: Some("main".into()),
+                thread_id: Some("main-thread".into()),
+                hobotnica_state_dir: Some("/origin".into()),
+                ..Default::default()
+            },
+        );
+        let build = |run: &WorkflowRun| {
+            JobFailure {
+                repo: &repo,
+                run,
+                job: &job,
+                attempt: 2,
+                excerpt: "L2 broken",
+            }
+            .draft(&context, app)
+        };
+        let draft = build(&run);
+        assert_eq!(draft.hobotnica_state_dir.as_deref(), Some("/origin"));
+        let body: Value = serde_json::from_slice(&draft.body().unwrap()).unwrap();
+        assert_eq!(body["kind"], "commit");
+        assert_eq!(body["commitSha"], "deadbeef");
+        assert_eq!(body["branch"], "other");
+        assert_eq!(body["untrustedExternal"], true);
+        assert!(body.get("threadId").is_none());
+        assert_eq!(
+            body["content"],
+            "Repository: octo/repo\nWorkflow: CI #8 (attempt 2)\nJob: Linux\n\
+             https://github.com/octo/repo/actions/runs/42/job/7\nBranch: other\nCommit: deadbeef\n\nL2 broken"
+        );
+
+        run.head_branch = Some("main".into());
+        assert_eq!(build(&run).thread_id.as_deref(), Some("main-thread"));
+        run.head_branch = None;
+        let unknown = build(&run);
+        assert!(unknown.thread_id.is_none() && unknown.branch.is_none());
     });
 }
