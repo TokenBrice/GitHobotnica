@@ -1,5 +1,10 @@
-//! Background commit messages, GitHub author avatars, and the pull request
-//! and checks each commit came in by, for History.
+//! Background commit messages, GitHub author avatars, pull requests and
+//! commit checks for History.
+
+mod freshness;
+mod routing;
+use freshness::HistoryWindow;
+pub(crate) use freshness::history_event;
 
 use crate::api::{AssociatedPull, CheckOutcome, Client, Nodes, RepoRef, RollupState};
 use crate::git::is_oid;
@@ -31,8 +36,9 @@ const COMMIT_BATCH: usize = 200;
 const PULL_BATCH: usize = 50;
 const DETAIL_RETRY: Duration = Duration::from_secs(5 * 60);
 const MISSING_AVATAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long to wait before refreshing an open pull request or pending checks.
-const PULL_TTL: Duration = Duration::from_secs(10 * 60);
+const PENDING_TTL: Duration = Duration::from_secs(45);
+const PULL_TTL: Duration = Duration::from_secs(2 * 60);
+const MISS_TTL: Duration = Duration::from_secs(5 * 60);
 /// Trailers Git and its tools add to a message, which say nothing a History
 /// row needs; matched without regard to case.
 const TRAILERS: [&str; 8] = [
@@ -92,53 +98,89 @@ impl AvatarState {
     }
 }
 
-/// The pull request a commit came in by, on the GitHub remote it was found
-/// on, with the commit's own checks.
-#[derive(Clone, Debug, PartialEq)]
-struct CommitPull {
-    number: u64,
-    url: String,
-    /// OPEN, CLOSED or MERGED.
-    state: String,
-    draft: bool,
+/// The same SHA can have checks on a fork and a PR on its upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Source {
     remote: String,
     repo: RepoRef,
-    checks: Option<CheckOutcome>,
 }
 
-impl CommitPull {
-    /// Whether asking GitHub again could change it.
-    fn settled(&self) -> bool {
-        self.state != "OPEN" && self.checks != Some(CheckOutcome::Pending)
+impl Source {
+    fn key(&self, kind: &str, id: impl std::fmt::Display) -> String {
+        format!(
+            "{kind}-{id}@{}/{}:{}",
+            self.repo.host,
+            self.repo.slug(),
+            self.remote
+        )
     }
 }
 
-/// What GitHub last said of a commit's pull request, kept through a failed
-/// refresh so its mark does not flicker away.
-struct PullLookup {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommitPull {
+    number: u64,
+    url: String,
+    state: String,
+    draft: bool,
+    source: Source,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CommitMarks {
     pull: Option<CommitPull>,
-    /// When to ask again; never for a pull request that cannot change.
+    checks: Option<(Source, CheckOutcome)>,
+}
+
+impl CommitMarks {
+    /// Keep the first answer for each mark in remote preference order.
+    fn fill(&mut self, other: Self) {
+        self.pull = self.pull.take().or(other.pull);
+        self.checks = self.checks.take().or(other.checks);
+    }
+
+    fn complete(&self) -> bool {
+        self.pull.is_some() && self.checks.is_some()
+    }
+
+    fn ttl(&self) -> Option<Duration> {
+        match (&self.pull, &self.checks) {
+            (_, Some((_, CheckOutcome::Pending))) => Some(PENDING_TTL),
+            (Some(pull), Some(_)) if pull.state == "MERGED" => None,
+            (Some(_), _) => Some(PULL_TTL),
+            _ => Some(MISS_TTL),
+        }
+    }
+
+    fn actions_source(&self) -> Option<&Source> {
+        self.checks
+            .as_ref()
+            .map(|(source, _)| source)
+            .or_else(|| self.pull.as_ref().map(|pull| &pull.source))
+    }
+}
+
+struct PullLookup {
+    marks: CommitMarks,
     retry_after: Option<Instant>,
     failures: u32,
 }
 
 impl PullLookup {
-    fn found(pull: Option<CommitPull>, now: Instant) -> Self {
-        let retry_after = pull
-            .as_ref()
-            .filter(|pull| !pull.settled())
-            .map(|_| now + PULL_TTL);
+    fn found(marks: CommitMarks, now: Instant) -> Self {
         Self {
-            pull,
-            retry_after,
+            retry_after: marks.ttl().map(|ttl| now + ttl),
+            marks,
             failures: 0,
         }
     }
 
-    fn failed(previous: Option<&Self>, now: Instant) -> Self {
+    fn failed(mut marks: CommitMarks, previous: Option<&Self>, now: Instant) -> Self {
         let failures = previous.map_or(0, |previous| previous.failures).min(7) + 1;
+        if let Some(previous) = previous {
+            marks.fill(previous.marks.clone());
+        }
         Self {
-            pull: previous.and_then(|previous| previous.pull.clone()),
+            marks,
             retry_after: Some(now + Duration::from_secs(15 * (1 << (failures - 1)))),
             failures,
         }
@@ -151,15 +193,9 @@ impl PullLookup {
 }
 
 struct Repos {
-    remotes: Arc<Vec<Remote>>,
     /// Each GitHub repository the remotes name, with the first remote that
     /// names it.
-    candidates: Arc<Vec<(String, RepoRef)>>,
-}
-
-struct HistoryWindow {
-    notifier: HostNotifier,
-    workdirs: HashSet<PathBuf>,
+    candidates: Arc<Vec<Source>>,
 }
 
 struct State {
@@ -224,13 +260,15 @@ impl State {
     }
 
     fn evict(&mut self, workdir: &Path) {
-        if self.in_use(workdir) {
+        if !self.in_use(workdir) {
+            self.repos.pop(workdir);
+            forget_workdir(&mut self.commits, workdir);
+            forget_workdir(&mut self.pulls, workdir);
+        }
+        if self.visible(workdir) {
             return;
         }
-        self.repos.pop(workdir);
-        forget_workdir(&mut self.commits, workdir);
         forget_workdir(&mut self.pending, workdir);
-        forget_workdir(&mut self.pulls, workdir);
         forget_workdir(&mut self.pull_queue, workdir);
         let lookups: Vec<_> = self
             .lookups
@@ -279,24 +317,19 @@ static DETAILS: OnceLock<CommitDetails> = OnceLock::new();
 
 pub fn account_changed(client: Option<Client>) {
     if let Some(details) = DETAILS.get() {
-        let has_authors = {
+        {
             let mut state = details.lock();
             *details
                 .client
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
-            // Another account may see other pull requests.
-            let has_authors = !state.lookups.is_empty()
-                || !state.avatars.is_empty()
-                || !state.pulls.is_empty()
-                || !state.pull_queue.is_empty();
             state.avatars.clear();
+            state.lookups.clear();
             state.pulls.clear();
-            has_authors
-        };
-        if has_authors {
-            details.redraw();
+            state.pull_queue.clear();
         }
+        // Even the only batch may still be in flight under the previous session.
+        details.redraw();
     }
 }
 
@@ -349,6 +382,9 @@ impl CommitDetails {
         let mut state = self.lock();
         if let Some(window) = state.notifiers.get_mut(&window) {
             window.workdirs.remove(workdir);
+            if window.visible.as_deref() == Some(workdir) {
+                window.hide();
+            }
         }
         state.evict(workdir);
     }
@@ -366,105 +402,6 @@ impl CommitDetails {
         .with_mark_click(move |context, commit, target, cx| {
             click.mark_click(context, commit, target, cx)
         })
-    }
-
-    fn mark_click(
-        &self,
-        context: &RepositoryViewContext,
-        commit: &CommitId,
-        target: &MarkTarget,
-        cx: &mut App,
-    ) {
-        let key = (
-            context.repository.workdir().to_path_buf(),
-            commit.as_ref().to_ascii_lowercase(),
-        );
-        let pull = self
-            .lock()
-            .pulls
-            .peek(&key)
-            .and_then(|lookup| lookup.pull.clone());
-        let clicked_checks = target.keys.iter().any(|key| key.starts_with("checks-"));
-        if clicked_checks {
-            let remote = pull.as_ref().map(|pull| pull.remote.clone()).or_else(|| {
-                let state = context.window.state(cx).ok()?;
-                github_remotes(&state, context.repository.repo_id())
-                    .into_iter()
-                    .next()
-                    .map(|remote| remote.remote)
-            });
-            router::show_commit_actions(&context.window, &context.repository, remote, key.1, cx);
-            return;
-        }
-        if let Some(pull) = pull {
-            router::show_pull(
-                &context.window,
-                &context.repository,
-                Open {
-                    remote: Some(pull.remote),
-                    number: pull.number,
-                },
-                cx,
-            );
-        }
-    }
-
-    fn mark_menu(
-        &self,
-        context: &RepositoryViewContext,
-        commit: &Commit,
-        target: &MarkTarget,
-        cx: &App,
-    ) -> Vec<HostedMenuItem> {
-        let key = (
-            context.repository.workdir().to_path_buf(),
-            commit.id.as_ref().to_ascii_lowercase(),
-        );
-        let pull = self
-            .lock()
-            .pulls
-            .peek(&key)
-            .and_then(|lookup| lookup.pull.clone());
-        let remote = pull.as_ref().map(|pull| pull.remote.clone()).or_else(|| {
-            let state = context.window.state(cx).ok()?;
-            github_remotes(&state, context.repository.repo_id())
-                .into_iter()
-                .next()
-                .map(|remote| remote.remote)
-        });
-        let pull_items = pull.map_or_else(Vec::new, |pull| pull_menu(context, &pull, &key.1));
-        let actions_item = remote.map(|remote| {
-            let window = context.window.clone();
-            let repository = context.repository.clone();
-            let oid = key.1;
-            HostedMenuItem::action(HostedAction::new(
-                "View Actions runs for commit",
-                move |cx| {
-                    router::show_commit_actions(
-                        &window,
-                        &repository,
-                        Some(remote.clone()),
-                        oid.clone(),
-                        cx,
-                    );
-                },
-            ))
-            .with_icon(ui::ICON_ACTIONS)
-        });
-        let clicked_checks = target.keys.iter().any(|key| key.starts_with("checks-"));
-        let mut items = Vec::with_capacity(pull_items.len() + usize::from(actions_item.is_some()));
-        if clicked_checks {
-            if let Some(actions) = actions_item {
-                items.push(actions);
-            }
-            items.extend(pull_items);
-        } else {
-            items.extend(pull_items);
-            if let Some(actions) = actions_item {
-                items.push(actions);
-            }
-        }
-        items
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -493,48 +430,15 @@ impl CommitDetails {
         let app = context.window.state(cx).ok();
         let repo_id = context.repository.repo_id();
         let mut state = self.lock();
-        state
+        let window_id = context.window.id();
+        let window = state
             .notifiers
-            .entry(context.window.id())
-            .or_insert_with(|| HistoryWindow {
-                notifier: context.window.notifier(),
-                workdirs: HashSet::new(),
-            })
-            .workdirs
-            .insert(workdir.to_path_buf());
-        if let Some(app) = app
-            && let Some(remotes) = app
-                .repos
-                .iter()
-                .find(|repo| repo.id == repo_id)
-                .and_then(|repo| repo.remotes.ready())
-        {
-            let cached = state.repos.get(workdir);
-            if cached.is_none_or(|cached| !Arc::ptr_eq(&cached.remotes, remotes)) {
-                let mut candidates: Vec<(String, RepoRef)> = Vec::new();
-                for remote in github_remotes(&app, repo_id) {
-                    if !candidates.iter().any(|(_, repo)| *repo == remote.repo) {
-                        candidates.push((remote.remote, remote.repo));
-                    }
-                }
-                let candidates = match cached {
-                    Some(cached) if *cached.candidates == candidates => cached.candidates.clone(),
-                    cached => {
-                        if cached.is_some() {
-                            state.forget_missing_avatars();
-                        }
-                        Arc::new(candidates)
-                    }
-                };
-                state.repos.put(
-                    key.0.clone(),
-                    Repos {
-                        remotes: remotes.clone(),
-                        candidates,
-                    },
-                );
-            }
-        }
+            .entry(window_id)
+            .or_insert_with(|| HistoryWindow::new(context.window.notifier()));
+        window.show(workdir);
+        let changed = app
+            .as_deref()
+            .is_some_and(|app| state.sync_repo(window_id, workdir, app, repo_id, now));
         let prefs = self.preferences.get();
         let mut row = HistoryRowAnnotation::default();
         match state.commits.get(&key).cloned() {
@@ -556,34 +460,42 @@ impl CommitDetails {
         if prefs.always_show_avatars {
             row = row.with_avatar_on_every_row(true);
         }
-        let want_pull_marks = prefs.show_pr_badges || prefs.show_ci_marks;
-        let pull = state
-            .pulls
-            .get(&key)
-            .map(|lookup| (lookup.pull.clone(), lookup.retry_due(now)));
-        let ask = match pull {
-            Some((pull, retry_due)) => {
-                if want_pull_marks && let Some(pull) = pull {
-                    for mark in pull_marks(&pull, &key.1, prefs, context.window.theme(cx)) {
-                        row = row.with_trailing(mark);
-                    }
+        let mut wake = None;
+        let client = self.latest_client();
+        if (prefs.show_pr_badges || prefs.show_ci_marks)
+            && is_oid(&key.1)
+            && !commit.id.is_uncommitted()
+            && let Some(client) = &client
+            && state.can_query(window_id, workdir, client)
+        {
+            let lookup = state.pulls.get(&key);
+            if let Some(lookup) = lookup {
+                for mark in pull_marks(&lookup.marks, &key.1, prefs, context.window.theme(cx)) {
+                    row = row.with_trailing(mark);
                 }
-                want_pull_marks && retry_due
+                wake = lookup.retry_after.filter(|at| *at > now);
             }
-            None => {
-                want_pull_marks
-                    && state
-                        .repos
-                        .peek(&key.0)
-                        .is_some_and(|repos| !repos.candidates.is_empty())
+            if lookup.is_none_or(|lookup| lookup.retry_due(now)) {
+                state.pull_queue.put(key, ());
             }
-        };
-        if ask {
-            state.pull_queue.put(key, ());
+        }
+        if let Some(window) = state.notifiers.get_mut(&window_id) {
+            if let Some(until) = window.tip_until(&commit.id, now) {
+                let theme = context.window.theme(cx);
+                let color = lifted_mark_color(theme, theme.colors.status.info.foreground, 0.14);
+                row = row.with_leading(
+                    RowMark::new(rgb_to_hsla(color))
+                        .with_label("New tip")
+                        .with_tooltip("A remote-tracking branch recently moved to this commit"),
+                );
+                wake = Some(wake.map_or(until, |at| at.min(until)));
+            }
+            if let Some(at) = wake {
+                self.schedule(window_id, window, at, cx.background_executor());
+            }
         }
         let has_api_work = !state.lookups.is_empty() || !state.pull_queue.is_empty();
-        let has_work =
-            !state.pending.is_empty() || (has_api_work && self.latest_client().is_some());
+        let has_work = !state.pending.is_empty() || (has_api_work && client.is_some());
         if !state.working && has_work {
             state.working = true;
             let details = self.clone();
@@ -592,17 +504,27 @@ impl CommitDetails {
                 .spawn(async move { details.work(&executor).await })
                 .detach();
         }
+        drop(state);
+        if changed {
+            // Other rows may still carry the previous remote's cached marks.
+            self.redraw();
+        }
         row
     }
 
     pub(crate) fn redraw(&self) {
+        let mut state = self.lock();
         self.signal.bump();
-        let notifiers: Vec<_> = self
-            .lock()
+        let notifiers: Vec<_> = state
             .notifiers
-            .values()
-            .map(|window| window.notifier.clone())
+            .values_mut()
+            .filter(|window| window.visible.is_some())
+            .map(|window| {
+                window.refresh = None;
+                window.notifier.clone()
+            })
             .collect();
+        drop(state);
         for notifier in notifiers {
             notifier.notify(Slot::History);
         }
@@ -668,7 +590,7 @@ impl CommitDetails {
         let changed = !pending.is_empty();
         for (workdir, ids) in pending {
             for chunk in ids.chunks(COMMIT_BATCH) {
-                if !self.lock().in_use(&workdir) {
+                if !self.lock().visible(&workdir) {
                     break;
                 }
                 self.read(&workdir, chunk);
@@ -690,7 +612,7 @@ impl CommitDetails {
         };
         let now = Instant::now();
         let mut state = self.lock();
-        if !state.in_use(workdir) {
+        if !state.visible(workdir) {
             return;
         }
         for id in ids {
@@ -746,14 +668,15 @@ impl CommitDetails {
             };
             let mut avatars = HashMap::new();
             let mut errors = HashSet::new();
-            for (_, repo) in repos.iter().filter(|(_, repo)| client.supports(repo)) {
+            for source in repos.iter().filter(|source| client.supports(&source.repo)) {
+                let repo = &source.repo;
                 if left.is_empty() {
                     break;
                 }
                 let mut missing = Vec::new();
                 for chunk in left.chunks(AVATAR_BATCH) {
                     if self.latest_client().as_ref().map(Client::session) != Some(client.session())
-                        || !self.lock().in_use(&workdir)
+                        || !self.lock().current(&workdir, &repos)
                     {
                         missing.extend_from_slice(chunk);
                         continue;
@@ -782,7 +705,7 @@ impl CommitDetails {
                 left = missing;
             }
             let mut state = self.lock();
-            if !state.in_use(&workdir) {
+            if !state.visible(&workdir) {
                 continue;
             }
             if self.latest_client().as_ref().map(Client::session) != Some(client.session())
@@ -829,10 +752,10 @@ impl CommitDetails {
         changed
     }
 
-    /// Asks GitHub for the pull requests of the queued commits, a batch per
-    /// request, trying each GitHub remote in turn for those not found yet.
+    /// Try remotes in preference order until both marks are accounted for.
     fn look_up_pulls(&self) -> bool {
-        let mut by_workdir: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        type Batch = (Arc<Vec<Source>>, Vec<String>);
+        let mut by_workdir: HashMap<PathBuf, Batch> = HashMap::new();
         let client = {
             let mut state = self.lock();
             let Some(client) = self
@@ -847,8 +770,13 @@ impl CommitDetails {
                     .pulls
                     .peek(&key)
                     .is_none_or(|lookup| lookup.retry_due(now))
+                    && let Some(repos) = state.repos.peek(&key.0)
                 {
-                    by_workdir.entry(key.0).or_default().push(key.1);
+                    by_workdir
+                        .entry(key.0)
+                        .or_insert_with(|| (repos.candidates.clone(), Vec::new()))
+                        .1
+                        .push(key.1);
                 }
             }
             client
@@ -856,84 +784,54 @@ impl CommitDetails {
         let same_session =
             || self.latest_client().as_ref().map(Client::session) == Some(client.session());
         let mut changed = false;
-        for (workdir, ids) in by_workdir {
-            let remotes = self
-                .lock()
-                .repos
-                .peek(&workdir)
-                .map(|repos| repos.candidates.clone());
-            let Some(remotes) = remotes else {
-                continue;
-            };
-            let mut left = ids;
-            let mut found = HashMap::new();
+        for (workdir, (remotes, ids)) in by_workdir {
+            let mut found: HashMap<String, CommitMarks> = HashMap::new();
             let mut errors = HashSet::new();
-            for (remote, repo) in remotes.iter().filter(|(_, repo)| client.supports(repo)) {
+            let mut left = ids.clone();
+            for source in remotes
+                .iter()
+                .filter(|source| client.supports(&source.repo))
+            {
                 if left.is_empty() {
                     break;
                 }
-                let mut missing = Vec::new();
                 for chunk in left.chunks(PULL_BATCH) {
-                    if !same_session()
-                        || !self.lock().in_use(&workdir)
-                        || client.background_paused()
-                    {
+                    if !same_session() || !self.lock().current(&workdir, &remotes) {
+                        break;
+                    }
+                    if client.background_paused() {
                         errors.extend(chunk.iter().cloned());
-                        missing.extend_from_slice(chunk);
                         continue;
                     }
-                    match lookup_pulls(&client, repo, chunk) {
-                        Ok(mut pulls) => {
-                            for id in chunk {
-                                match pulls.remove(id) {
-                                    Some((pull, checks)) => {
-                                        let pull = CommitPull {
-                                            number: pull.number,
-                                            url: pull.url,
-                                            state: pull.state,
-                                            draft: pull.is_draft,
-                                            remote: remote.clone(),
-                                            repo: repo.clone(),
-                                            checks,
-                                        };
-                                        found.insert(id.clone(), Some(pull));
-                                    }
-                                    None => missing.push(id.clone()),
-                                }
+                    match lookup_pulls(&client, source, chunk) {
+                        Ok(results) => {
+                            for (id, marks) in results {
+                                found.entry(id).or_default().fill(marks);
                             }
                         }
-                        Err(_) => {
-                            errors.extend(chunk.iter().cloned());
-                            missing.extend_from_slice(chunk);
-                        }
+                        Err(_) => errors.extend(chunk.iter().cloned()),
                     }
                 }
-                left = missing;
+                left.retain(|id| !found.get(id).is_some_and(CommitMarks::complete));
             }
             let mut state = self.lock();
-            if !state.in_use(&workdir) || !same_session() {
+            if !state.current(&workdir, &remotes) || !same_session() {
                 continue;
             }
             let now = Instant::now();
-            let paused = client.background_paused();
-            for id in left {
-                if !errors.contains(&id) {
-                    found.insert(id, None);
-                } else if paused {
-                    state.pull_queue.put((workdir.clone(), id), ());
-                } else {
-                    let key = (workdir.clone(), id);
-                    let failed = PullLookup::failed(state.pulls.peek(&key), now);
-                    state.pulls.put(key, failed);
-                }
-            }
-            for (id, pull) in found {
+            for id in ids {
+                let marks = found.remove(&id).unwrap_or_default();
+                let failed = errors.contains(&id);
                 let key = (workdir.clone(), id);
-                changed |= state
-                    .pulls
-                    .peek(&key)
-                    .is_none_or(|previous| previous.pull != pull);
-                state.pulls.put(key, PullLookup::found(pull, now));
+                let lookup = if failed {
+                    PullLookup::failed(marks, state.pulls.peek(&key), now)
+                } else {
+                    PullLookup::found(marks, now)
+                };
+                // A new deadline also needs a render so visible rows can arm
+                // the next wake, even if the answer was unchanged or empty.
+                state.pulls.put(key, lookup);
+                changed = true;
             }
         }
         changed
@@ -964,9 +862,7 @@ fn is_trailer(line: &str) -> bool {
     })
 }
 
-/// A commit's pull request as History marks: its number in the colour of its
-/// state, and its checks outcome (passed, failed, or running) as a borderless
-/// icon beside it.
+/// Keep text and icons readable against both normal and selected rows.
 fn lifted_mark_color(
     theme: AppTheme,
     color: gitcomet_ui_kit::gpui::Rgba,
@@ -988,64 +884,46 @@ fn lifted_mark_color(
 }
 
 fn pull_marks(
-    pull: &CommitPull,
+    result: &CommitMarks,
     sha: &str,
     prefs: GitHubPreferences,
     theme: AppTheme,
 ) -> Vec<RowMark> {
     let mut marks = Vec::new();
-    if prefs.show_pr_badges {
+    if prefs.show_pr_badges
+        && let Some(pull) = &result.pull
+    {
         let (icon, color, state_label) = ui::pull_state(theme, &pull.state, pull.draft);
         marks.push(
             RowMark::new(rgb_to_hsla(lifted_mark_color(theme, color, 0.14)))
                 .with_glyph(RowGlyph::Icon(icon.into()))
                 .with_label(format!("#{}", pull.number))
-                .with_key(format!("pull-{}", pull.number))
+                .with_key(pull.source.key("pull", pull.number))
                 .with_tooltip(format!("PR #{} · {state_label}", pull.number)),
         );
     }
     if prefs.show_ci_marks
-        && let Some(outcome @ (CheckOutcome::Passed | CheckOutcome::Failed | CheckOutcome::Pending)) =
-            pull.checks
+        && let Some((source, outcome)) = &result.checks
     {
-        let (icon, color, check_label) = ui::check_look(theme, outcome);
+        let (icon, color, check_label) = ui::check_look(theme, *outcome);
+        let tooltip: SharedString = if result
+            .pull
+            .as_ref()
+            .is_some_and(|pull| pull.source != *source)
+        {
+            format!("{check_label} · {}", source.repo.slug()).into()
+        } else {
+            check_label.into()
+        };
         marks.push(
             RowMark::new(rgb_to_hsla(lifted_mark_color(theme, color, 0.0)))
                 .with_glyph(RowGlyph::Icon(icon.into()))
-                .with_key(format!("checks-{sha}"))
-                .with_tooltip(check_label)
+                .with_key(source.key("checks", sha))
+                .with_tooltip(tooltip)
                 .borderless(),
         );
     }
     marks
-}
-
-/// What a right-click on a commit's pull request chip offers.
-fn pull_menu(context: &RepositoryViewContext, pull: &CommitPull, oid: &str) -> Vec<HostedMenuItem> {
-    let number = pull.number;
-    let (window, repository) = (context.window.clone(), context.repository.clone());
-    let remote = pull.remote.clone();
-    let open_here = HostedAction::new(format!("Open PR #{number} in GitHobotnica"), move |cx| {
-        let open = Open {
-            remote: Some(remote.clone()),
-            number,
-        };
-        router::show_pull(&window, &repository, open, cx);
-    });
-    let (window, url) = (context.window.clone(), pull.url.clone());
-    let open_on_github = HostedAction::new("Open PR on GitHub", move |cx| {
-        util::open_https_url(&window, &url, cx);
-    });
-    let permalink = format!("{}/commit/{oid}", pull.repo.web_url());
-    let copy_permalink = HostedAction::new("Copy GitHub Permalink", move |cx| {
-        clipboard::write_text(cx, permalink.clone(), CopySource::Extension);
-    });
-    vec![
-        HostedMenuItem::action(open_here).with_icon(ui::ICON_PULL),
-        HostedMenuItem::action(open_on_github),
-        HostedMenuItem::action(copy_permalink)
-            .with_tooltip("Copies a link to this commit on GitHub"),
-    ]
 }
 
 /// The avatar of a GitHub noreply address, which names its account.
@@ -1136,14 +1014,52 @@ fn lookup_avatars(
         .collect())
 }
 
-/// The pull request each commit came in by on `repo`, with the commit's
-/// checks: absent for a commit the repository does not have or that came in
-/// by none. A merged pull request is preferred, then an open one.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Associations {
+    associated_pull_requests: Option<Nodes<AssociatedPull>>,
+    status_check_rollup: Option<RollupState>,
+}
+
+impl Associations {
+    fn marks(self, source: &Source) -> CommitMarks {
+        let pull = self
+            .associated_pull_requests
+            .and_then(|mut pulls| {
+                // A fork may report a PR belonging to another repository.
+                // Never route its number to the queried repository.
+                pulls.nodes.retain(|node| {
+                    node.as_ref().is_some_and(|pull| {
+                        pull.url.eq_ignore_ascii_case(&format!(
+                            "{}/pull/{}",
+                            source.repo.web_url(),
+                            pull.number
+                        ))
+                    })
+                });
+                preferred_pull(pulls)
+            })
+            .map(|pull| CommitPull {
+                number: pull.number,
+                url: pull.url,
+                state: pull.state,
+                draft: pull.is_draft,
+                source: source.clone(),
+            });
+        let checks = self
+            .status_check_rollup
+            .map(|rollup| (source.clone(), CheckOutcome::of_rollup(&rollup.state)));
+        CommitMarks { pull, checks }
+    }
+}
+
+/// Both associations are optional, including on a commit GitHub knows about.
 fn lookup_pulls(
     client: &Client,
-    repo: &RepoRef,
+    source: &Source,
     ids: &[String],
-) -> crate::api::Result<HashMap<String, (AssociatedPull, Option<CheckOutcome>)>> {
+) -> crate::api::Result<HashMap<String, CommitMarks>> {
+    let repo = &source.repo;
     let fields: String = ids
         .iter()
         .enumerate()
@@ -1166,12 +1082,6 @@ fn lookup_pulls(
     struct Data {
         repository: Option<HashMap<String, Option<Associations>>>,
     }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Associations {
-        associated_pull_requests: Option<Nodes<AssociatedPull>>,
-        status_check_rollup: Option<RollupState>,
-    }
     let data: Data = client.query(
         repo,
         &query,
@@ -1185,11 +1095,7 @@ fn lookup_pulls(
         .enumerate()
         .filter_map(|(index, id)| {
             let commit = repository.remove(&format!("c{index}"))??;
-            let pull = preferred_pull(commit.associated_pull_requests?)?;
-            let checks = commit
-                .status_check_rollup
-                .map(|rollup| CheckOutcome::of_rollup(&rollup.state));
-            Some((id.clone(), (pull, checks)))
+            Some((id.clone(), commit.marks(source)))
         })
         .collect())
 }
@@ -1276,20 +1182,17 @@ mod tests {
         {
             let mut state = details.lock();
             for window in [first, second] {
-                state.notifiers.insert(
-                    window,
-                    HistoryWindow {
-                        notifier: HostNotifier::new(|| {}),
-                        workdirs: HashSet::from([workdir.clone()]),
-                    },
-                );
+                let mut history = HistoryWindow::new(HostNotifier::new(|| {}));
+                history.show(&workdir);
+                state.notifiers.insert(window, history);
             }
             state.pending.put(key.clone(), ());
             state.lookups.put("email".into(), key.clone());
             state.pull_queue.put(key.clone(), ());
-            state
-                .pulls
-                .put(key.clone(), PullLookup::found(None, Instant::now()));
+            state.pulls.put(
+                key.clone(),
+                PullLookup::found(CommitMarks::default(), Instant::now()),
+            );
             state.commits.put(
                 key,
                 DetailState::Unavailable {
@@ -1355,16 +1258,74 @@ mod tests {
         );
     }
 
-    fn pull(state: &str, draft: bool, checks: Option<CheckOutcome>) -> CommitPull {
-        CommitPull {
-            number: 123,
-            url: "https://github.com/owner/repo/pull/123".into(),
-            state: state.into(),
-            draft,
+    fn source() -> Source {
+        Source {
             remote: "origin".into(),
             repo: RepoRef::new("owner", "repo"),
-            checks,
         }
+    }
+
+    fn pull(state: &str, draft: bool, checks: Option<CheckOutcome>) -> CommitMarks {
+        CommitMarks {
+            pull: Some(CommitPull {
+                number: 123,
+                url: "https://github.com/owner/repo/pull/123".into(),
+                state: state.into(),
+                draft,
+                source: source(),
+            }),
+            checks: checks.map(|outcome| (source(), outcome)),
+        }
+    }
+
+    #[test]
+    fn rollups_survive_missing_associations_and_keep_their_own_source() {
+        for associations in [json!(null), json!({"nodes":[]}), json!({"nodes":[null]})] {
+            let response: Associations = serde_json::from_value(json!({
+                "associatedPullRequests": associations,
+                "statusCheckRollup": {"state":"PENDING"},
+            }))
+            .unwrap();
+            let mut result = response.marks(&source());
+            let marks = pull_marks(
+                &result,
+                "sha",
+                GitHubPreferences::default(),
+                AppTheme::gitcomet_dark(),
+            );
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0].tooltip.as_deref(), Some("Checks running"));
+            assert!(
+                pull_marks(
+                    &result,
+                    "sha",
+                    GitHubPreferences {
+                        show_ci_marks: false,
+                        ..Default::default()
+                    },
+                    AppTheme::gitcomet_dark()
+                )
+                .is_empty()
+            );
+            let mut upstream = pull("OPEN", false, Some(CheckOutcome::Passed));
+            upstream.pull.as_mut().unwrap().source.remote = "upstream".into();
+            result.fill(upstream);
+            assert!(result.complete());
+            assert_eq!(result.actions_source(), Some(&source()));
+            assert_eq!(result.checks.as_ref().unwrap().1, CheckOutcome::Pending);
+            assert_eq!(result.pull.unwrap().source.remote, "upstream");
+        }
+    }
+
+    #[test]
+    fn a_forks_associated_pr_cannot_route_to_a_different_repository() {
+        let response: Associations = serde_json::from_value(json!({
+            "associatedPullRequests": {"nodes": [
+                {"number": 1, "title":"other", "url":"https://github.com/other/repo/pull/1", "state":"MERGED","isDraft":false},
+                {"number": 2, "title":"ours", "url":"https://github.com/OWNER/repo/pull/2", "state":"OPEN","isDraft":false}
+            ]},
+        })).unwrap();
+        assert_eq!(response.marks(&source()).pull.unwrap().number, 2);
     }
 
     #[test]
@@ -1381,13 +1342,16 @@ mod tests {
         assert_eq!(marks.len(), 2);
         assert_eq!(marks[0].label.as_deref(), Some("#123"));
         assert_eq!(marks[0].glyph, Some(RowGlyph::Icon(ui::ICON_MERGED.into())));
-        assert_eq!(marks[0].key.as_deref(), Some("pull-123"));
+        assert_eq!(
+            marks[0].key.as_deref(),
+            Some("pull-123@github.com/owner/repo:origin")
+        );
         assert_eq!(marks[0].tooltip.as_deref(), Some("PR #123 · Merged"));
         assert!(!marks[0].borderless);
         assert_eq!(marks[1].label, None);
         assert_eq!(
             marks[1].key.as_deref(),
-            Some("checks-abcdef1234567890abcdef1234567890abcdef12")
+            Some("checks-abcdef1234567890abcdef1234567890abcdef12@github.com/owner/repo:origin")
         );
         assert_eq!(marks[1].tooltip.as_deref(), Some("Checks failed"));
         assert!(marks[1].borderless);
@@ -1480,7 +1444,10 @@ mod tests {
             theme,
         );
         assert_eq!(pr_only.len(), 1);
-        assert_eq!(pr_only[0].key.as_deref(), Some("pull-123"));
+        assert_eq!(
+            pr_only[0].key.as_deref(),
+            Some("pull-123@github.com/owner/repo:origin")
+        );
         let ci_only = pull_marks(
             &pull("MERGED", false, Some(CheckOutcome::Passed)),
             sha,
@@ -1497,31 +1464,40 @@ mod tests {
     #[test]
     fn settled_pull_requests_are_not_asked_again_and_failures_keep_the_last_answer() {
         let now = Instant::now();
-        let merged =
-            PullLookup::found(Some(pull("MERGED", false, Some(CheckOutcome::Passed))), now);
+        let merged = PullLookup::found(pull("MERGED", false, Some(CheckOutcome::Passed)), now);
         assert!(!merged.retry_due(now + PULL_TTL * 10));
-        assert!(!PullLookup::found(None, now).retry_due(now + PULL_TTL * 10));
-        for lookup in [
-            PullLookup::found(Some(pull("OPEN", false, None)), now),
-            PullLookup::found(
-                Some(pull("MERGED", false, Some(CheckOutcome::Pending))),
-                now,
+        for (result, ttl) in [
+            (CommitMarks::default(), MISS_TTL),
+            (
+                CommitMarks {
+                    checks: Some((source(), CheckOutcome::Passed)),
+                    pull: None,
+                },
+                MISS_TTL,
+            ),
+            (pull("OPEN", false, None), PULL_TTL),
+            (pull("CLOSED", false, Some(CheckOutcome::Failed)), PULL_TTL),
+            (pull("MERGED", false, None), PULL_TTL),
+            (
+                pull("MERGED", false, Some(CheckOutcome::Pending)),
+                PENDING_TTL,
             ),
         ] {
-            assert!(!lookup.retry_due(now));
-            assert!(lookup.retry_due(now + PULL_TTL));
+            let lookup = PullLookup::found(result, now);
+            assert!(!lookup.retry_due(now + ttl - Duration::from_millis(1)));
+            assert!(lookup.retry_due(now + ttl));
         }
-        let open = PullLookup::found(Some(pull("OPEN", false, None)), now);
-        let first = PullLookup::failed(Some(&open), now);
-        assert_eq!(first.pull, open.pull);
+        let open = PullLookup::found(pull("OPEN", false, None), now);
+        let first = PullLookup::failed(CommitMarks::default(), Some(&open), now);
+        assert_eq!(first.marks, open.marks);
         assert!(!first.retry_due(now));
         assert!(first.retry_due(now + Duration::from_secs(15)));
-        let second = PullLookup::failed(Some(&first), now);
+        let second = PullLookup::failed(CommitMarks::default(), Some(&first), now);
         assert!(!second.retry_due(now + Duration::from_secs(15)));
         assert!(second.retry_due(now + Duration::from_secs(30)));
         let mut last = second;
         for _ in 0..20 {
-            last = PullLookup::failed(Some(&last), now);
+            last = PullLookup::failed(CommitMarks::default(), Some(&last), now);
         }
         assert_eq!(last.failures, 8, "the backoff stops growing");
     }
@@ -1546,9 +1522,8 @@ mod tests {
     #[test]
     fn invalid_commit_ids_do_not_ask_for_pull_requests() {
         let client = Client::new(crate::auth::SecretToken::new("test".into()));
-        let repo = RepoRef::new("owner", "repo");
         let ids = ["not an oid".to_string()];
-        assert!(lookup_pulls(&client, &repo, &ids).unwrap().is_empty());
+        assert!(lookup_pulls(&client, &source(), &ids).unwrap().is_empty());
     }
 
     #[test]
