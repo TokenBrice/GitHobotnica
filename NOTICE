@@ -82,5 +82,10 @@ details_collapsed layout state:
 - crates/gitcomet-ui-kit/src/{appearance.rs,bundled_fonts.rs,elevation.rs,font_preferences.rs,icons.rs,interaction.rs,interaction_tests.rs,lib.rs,linux_gui_env.rs,motion.rs,scrollbar.rs,smooth_scroll.rs,text_input/render.rs,theme.rs,theme/tests.rs,theme/window.rs,tooltip.rs,tooltip_host.rs,window_chrome/mod.rs,window_chrome/tests.rs}
 - crates/gitcomet-ui-kit/src/components/{action_button.rs,avatar.rs,badge.rs,banner.rs,button.rs,checkbox.rs,containers.rs,diff_stat.rs,interstitial.rs,mod.rs,modal.rs,navigation.rs,panel_tab.rs,quick_search_bar.rs,resize_grip.rs,segmented_control.rs,settings_rows.rs,shortcut_keys.rs,skeleton.rs,sliding_indicator.rs,split_button.rs,split_pane.rs,tab.rs,tab_bar.rs,toast.rs,tokens.rs}
 
+Modified on December 12, 2026 to expose lifetime-scoped handles for open
+repository tabs, including restored tabs, through the public extension API:
+
+- crates/gitcomet-extension-api/src/host.rs
+
 These modifications are licensed under the same AGPL-3.0-only terms.
 GitHobotnica is not affiliated with or endorsed by AutoExplore Oy.

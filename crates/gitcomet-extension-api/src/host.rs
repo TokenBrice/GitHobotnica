@@ -738,6 +738,27 @@ impl WindowHost {
         self.0.is_open(cx)
     }
 
+    /// Handles for the window's open repository tabs, including tabs restored
+    /// before the extension subscribed to lifecycle events. Skip provisional
+    /// drops and unvalidated repositories. A handle still needs checking after
+    /// an asynchronous read, just like the active repository.
+    pub fn open_repositories(&self, cx: &App) -> Result<Vec<RepositoryHandle>, HostError> {
+        let state = self.state(cx)?;
+        Ok(state
+            .repos
+            .iter()
+            .filter(|repo| !repo.is_provisional_external_drop_open() && repo.open.ready().is_some())
+            .map(|repo| {
+                RepositoryHandle::new(
+                    self.id(),
+                    repo.id,
+                    repo.lifetime(),
+                    repo.spec.workdir.clone(),
+                )
+            })
+            .collect())
+    }
+
     pub fn active_repository(&self, cx: &App) -> Result<Option<RepositoryHandle>, HostError> {
         self.0.active_repository(cx)
     }
@@ -1231,5 +1252,44 @@ impl fmt::Debug for WindowHost {
 impl PartialEq for WindowHost {
     fn eq(&self, other: &Self) -> bool {
         self.id() == other.id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fake_host::FakeWindowHost;
+    use gitcomet_core::domain::RepoSpec;
+    use gitcomet_state::model::{AppState, Loadable, RepoId, RepoState};
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn open_repositories_includes_inactive_tabs_with_their_current_lifetimes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = FakeWindowHost::new(gpui::WindowId::from(7));
+        let mut state = AppState::default();
+        for id in 1..=3 {
+            let mut repo = RepoState::new_opening(
+                RepoId(id),
+                RepoSpec {
+                    workdir: format!("/test/{id}").into(),
+                },
+            );
+            if id != 2 {
+                repo.open = Loadable::Ready(());
+            }
+            state.repos.push(repo);
+        }
+        state.active_repo = Some(RepoId(3));
+        let expected = state.repos[0].lifetime();
+        cx.update(|cx| {
+            fake.set_state(Arc::new(state), cx);
+            let tabs = fake.host().open_repositories(cx).unwrap();
+            assert_eq!(tabs.len(), 2);
+            assert_eq!(tabs[0].repo_id(), RepoId(1));
+            assert_eq!(tabs[0].lifetime(), expected);
+            assert_eq!(tabs[1].repo_id(), RepoId(3));
+            assert_eq!(tabs[1].window(), fake.host().id());
+        });
     }
 }
